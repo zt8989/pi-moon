@@ -1111,7 +1111,6 @@ async fn run(args : CliArgs) -> Unit {
   // 终端中断就是杀进程，不需要软中断。
   let web_abort : @ref.Ref[Bool] = @ref.Ref(false)
   let web_mode = args.interactive
-  eprintln("[debug] interactive=" + args.interactive.to_string())
   let hooks : @provider.ProviderHooks = {
     on_content: async fn(text) {
       // Web 模式下流式增量走 SSE（agent.observe 里发的 action），不写 stdout。
