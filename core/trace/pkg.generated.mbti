@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/trace"
 
 import {
@@ -43,6 +43,7 @@ pub fn trace_stats(TraceTree) -> TraceStats
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct TraceNode {
   id : String
   parent_id : String?
@@ -54,8 +55,9 @@ pub(all) struct TraceNode {
   message : @message.Message?
   created_at : Int64
   ended_at : Int64?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum TraceNodeKind {
   User
   TurnStart
@@ -75,25 +77,28 @@ pub(all) enum TraceNodeKind {
   ModelInit
   ModelChanged
   ExtensionEvent
-} derive(Eq, @debug.Debug)
+}
 pub fn TraceNodeKind::from_name(String) -> Self?
 pub fn TraceNodeKind::name(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) enum TraceNodeStatus {
   Pending
   Ok
   Errored
   Aborted
-} derive(Eq, @debug.Debug)
+}
 pub fn TraceNodeStatus::from_name(String) -> Self?
 pub fn TraceNodeStatus::name(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct TraceRow {
   node : TraceNode
   prefix : String
   text : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct TraceStats {
   turns : Int32
   steps : Int32
@@ -101,15 +106,16 @@ pub(all) struct TraceStats {
   errors : Int32
   retries : Int32
   duration_ms : Int64
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct TraceTree {
   nodes : @hashmap.HashMap[String, TraceNode]
   order : Array[String]
   tip_id : String?
   next_seq : Int32
   session_id : String
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

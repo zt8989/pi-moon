@@ -51,53 +51,28 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 - **上下文压缩**：`compact.request / done / failed` 三个 action + pi 的切点算法；
   三种触发（手动 `/compact` / 超阈值 / provider 报溢出），摘要是**一条普通消息**，
   落盘后可恢复（见 [docs/compact.md](docs/compact.md)）；
+- **async safety（中断与取消的显式性质）**：`abort.request` 是内核一等 action——
+  Esc 中断后不再起新的 LLM 调用、队列不被自动投递、回合以 TurnAborted 收尾；
+  运行中的 shell 进程响应中断（杀进程 + 部分输出保留）；性质与竞态场景语料见
+  [docs/async-safety.md](docs/async-safety.md)；
 - **项目上下文与技能**：`AGENTS.md` 一族（家目录 + 祖先链）拼进 system prompt 的
   `<project_context>` 段；`SKILL.md` 扫 `~/.pi/agent/skills`、`~/.agents/skills`、
   `<cwd>/.pi/skills` 与祖先链的 `.agents/skills`（`--skill` 可加），清单进
   `<skills>` 段、正文模型按需自己 read，`/skill:<名字>` 显式展开；启动横幅报
   `[Context]` / `[Skills]` / `[Skill conflicts]`
   （见 [docs/context.md](docs/context.md)）；
-- **全屏 TUI**：默认交互模式（不带 `-p`，stdin / stdout 都是终端）。布局与
-  ela 同形：顶行页签 + 统计 / 中间页（对话或轨迹，`Ctrl+R`）/ 队列面板 + 空隙 +
-  composer（工作状态嵌在上框线）+ 两行底栏；生成中 Enter 进 steer、Alt+Enter
-  followUp、Ctrl+U 取回队列，Esc 中断或取回，Ctrl+C×2 退出，工具块折叠；
-  **文字默认能拖选 / 复制**（鼠标捕获默认关，Ctrl+T 才接管滚轮翻页）；
-  `Ctrl+L` / `/thinking` / `/resume` 的模型、思考级别、会话面板覆盖 composer；
-  assistant / user 文本走 markdown（AST 解析 + 终端渲染：标题、列表、任务列表、
-  引用、表格、围栏代码、```diff 上色、行内 code/bold/link）；**界面颜色全部来自
-  pi 的主题**（`settings.json` 的 `theme`，含 light / 自定义主题），24-bit 终端
-  用原值，只有 256 色时面板底色退回 16 色名字。
-  一次性与管道行为不变（见 [docs/tui.md](docs/tui.md)）。
-
-- **工具块渲染器**：bash 留尾 5 行、edit 彩色 diff，每工具折叠预算不同（见 [docs/tui.md](docs/tui.md)）。
-
-- **pi 扩展（宿主进程）**：发现 `~/.pi/agent/extensions` 与 `<cwd>/.pi/extensions`，
-  交给**独立的 bun 进程**装载（形状照 magpie）：bun 自己转译 TS、用 pi 装机的
-  node_modules 解析依赖，`Bun.build` 产物按内容哈希缓存，缓存未命中才打包。
-  宿主**常驻**（`--mode serve`）：扩展注册的工具走与内置工具同一条 `run_tools`
-  effect 真被执行，`turn_start` / `turn_end` / `tool_execution_*` 钩子按行协议派发。
-  Node API 可用，文件系统访问按 cwd / agent 目录 / 配置目录 / 临时目录白名单卡。
-  pi 官方 70 个单文件示例全部装载成功（见 [docs/extensions.md](docs/extensions.md)）。
-
-- **远程工具（RemoteReActAgent）**：`--remote-tools <host:port>` 把**内置工具的
-  执行**搬进一个独立的工具宿主守护进程（bun + pi 装机，TCP 行协议，与扩展宿主
-  同一套协议心智）。事件环不动 —— 模型声明来自宿主注册表，工具调用经 RPC 在
-  宿主侧按它自己的 cwd 真执行，开关全家桶（`-t` / `defaultTools` / `--no-tools` /
-  `/tools`）与本地同口径，失败折成 `is_error` 结果、环照常走。手脚机器只需要
-  bun 和 pi 装机，**不需要任何模型密钥**（见 [docs/remote-tools.md](docs/remote-tools.md)）。
-
-**还没有**（下一步逐步接）：Web 界面、扩展钩子的改写 / 阻断语义（现在只能「听见」
-不能「插手」）、扩展斜杠命令、TUI 的 POSIX 粘贴丢字 / 图片块占位
-（见 [docs/tui.md](docs/tui.md) 的「与 ela 的差距」，以及 [docs/extensions.md](docs/extensions.md)
-的「还没接」）。
-
-## 跑起来
+- **Web UI**：交互模式的唯一界面。pi-moon 起本地 HTTP 服务（moonbitlang/async/http，
+  默认 `127.0.0.1:8787`，占用则顺移），浏览器打开即用；单文件页面内嵌在二进制里，
+  无构建步骤。SSE 推 action 流：流式 Markdown、思考折叠、工具卡片（运行中/成功/失败、
+  输出可折叠）、中断按钮（Esc）、steer / followUp 队列、斜杠命令
+  （`/compact`、`/continue`、`/tools x,y`、`/new`、`/skill:<名字>`）、侧栏会话列表。
+  headless 不变：`-p` / 管道输入走一次性输出。
 
 ```bash
-moon test                        # 纯表 + 整环 + 轨迹树 + provider + 工具 + 会话 + 压缩 + TUI
+moon test                        # 纯表 + 整环 + 轨迹树 + provider + 工具 + 会话 + 压缩
 
 # 真实模型：读 ~/.pi/agent/ 下与 pi 同一份配置
-moon run cmd/pi-moon                    # 全屏 TUI（默认落盘，可 -c 恢复）
+moon run cmd/pi-moon                    # Web UI（默认落盘，可 -c 恢复）
 moon run cmd/pi-moon -- -p "用一句话说明什么是 Elm 架构"   # 一次性模式
 moon run cmd/pi-moon -- --list-models
 moon run cmd/pi-moon -- -P deepseek -m deepseek-chat --thinking low -p "..."
@@ -115,8 +90,8 @@ moon run cmd/pi-moon -- -t bash --show-tool-progress \
 # 会话：新建 / 恢复最新 / 交互
 moon run cmd/pi-moon -- -p "记住 42"
 moon run cmd/pi-moon -- -c -p "我刚才让你记住什么？"
-moon run cmd/pi-moon -- -i -s logs/today.jsonl  # -i 与不带参数同义（TUI）
-moon run cmd/pi-moon -- -i        # TUI 里 /tools 换工具；/compact 压缩上下文
+moon run cmd/pi-moon -- -i -s logs/today.jsonl  # -i 与不带参数同义（Web UI）
+moon run cmd/pi-moon -- -i        # Web UI 里 /tools 换工具；/compact 压缩上下文
 moon run cmd/pi-moon -- --no-session -p "..."
 
 # 远程工具：内置工具交给工具宿主执行（手脚机器只需 bun + pi 装机，无模型密钥）
@@ -148,8 +123,9 @@ moon test --target native && moon test --target js
 （文件 / 子进程 / 标准流 / 终端）收成一套 API，`*_native.mbt` 走
 `moonbitlang/async`，`*_js.mbt` 走 Node 内建模块（`node:fs`、
 `node:child_process`、`process.stdout`）。上层（session / tools / provider / context /
-TUI）只认这些函数名，所以 `--target js` 编出来的 CLI 是完整的那一个：真模型、
-八个工具（bash / powershell 走 `child_process`）、会话落盘与恢复、全屏 TUI。
+TUI）只认这些函数名，所以 `--target js` 编出来的 CLI 是完整的 headless：真模型、
+八个工具（bash / powershell 走 `child_process`）、会话落盘与恢复；Web UI 仅
+native（http server 无 js 实现，js 上 `-i` 会提示退回 headless）。
 细节与坑见 [docs/platform.md](docs/platform.md)。
 
 已知差异：js 端没有 `tty.c` 的 Windows 代码页切换（Node 自己按控制台 API 写
@@ -159,8 +135,14 @@ UTF-16，不需要），VT 输出开关也是空操作（libuv 已经打开）�
 `pi-moon` 的 **stdout 只有模型回答**（流式逐字），banner / 轨迹 / tokens 全在 stderr，
 所以 `pi-moon -p ... > answer.txt` 拿到的是干净的回答。
 
-工具链：`moon 0.1.20261023`；native 是默认后端（`preferred_target = "native"`），
-`--target js` 为第二后端，两端都跑同一套测试。
+工具链：始终跟随 moon 最新版（不钉版本；当前 0.1.20261218 验证通过，依赖也
+全部取最新，见 `moon.mod`）。native 是默认后端（`preferred_target = "native"`），
+`--target js` 为第二后端，两端都跑同一套测试。日常命令走 `scripts/moon.sh`：
+本机（WSL Ubuntu 20.04，glibc 2.31）的 native 链接需要补 `-lpthread -ldl`，脚本
+用 `MOON_CC` 指到仓库里的包装 cc（`scripts/cc-glibc231/`）；glibc >= 2.34
+的机器直接用 moon 即可。升级依赖后跑 `moon update` 与 `scripts/moon.sh check`；
+moon 自身升级的迁移点（隐式 trait 方法调用被移除、`json.Json` 的
+`Boolean(b)` 拆成 `True` / `False`）按编译器提示改即可。
 
 演示输出（节选）：
 
@@ -207,7 +189,7 @@ UTF-16，不需要），VT 输出开关也是空操作（libuv 已经打开）�
 | `core/sys` | 平台层：文件 / 子进程 / 标准流 / 终端，按目标分流（native ↔ js，见 [docs/platform.md](docs/platform.md)） |
 | `core/tools` | 八个内置工具：定义 / 执行 / 与 pi 一致的启用状态 |
 | `core/session` | JSONL 会话：增量落盘、回放成 messages / trace / 装载段 |
-| `cmd/pi-moon` | 命令行 + 全屏 TUI：参数解析、会话落盘、`tui_*.mbt`（输入 / 排版 / 渲染 / 驱动） |
+| `cmd/pi-moon` | 命令行 + Web UI：参数解析、会话落盘、`webui.mbt`（HTTP 服务 / SSE / API）与内嵌单文件页面 |
 | `cmd/main` | 离线演示（假 provider / 假工具） |
 
 依赖方向是一条直线：
@@ -321,7 +303,7 @@ fs（发现与渲染都不碰环）；`core/tools` 只依赖 `action` / `message
 
 ## 下一步（按顺序）
 
-1. **TUI 迭代**：POSIX 粘贴丢字、图片块占位渲染（差距清单见 [docs/tui.md](docs/tui.md)）。
+1. **Web UI 迭代**：Markdown 富渲染（表格 / diff / 公式）、会话切换与历史只读视图、附件上传（对齐 deepseek-harness packages/client 的功能面）。
 2. **Web 界面**：rabbita 与终端共用同一份 state；跨包只碰 `Agent` 的
    `state` / `send`。
 3. **pi 扩展**：钩子的改写 / 阻断语义（`tool_call` 改参数、`tool_result` 改输出、

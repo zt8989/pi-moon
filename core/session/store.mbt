@@ -78,7 +78,7 @@ pub fn SessionWriter::new(
     model_key: "",
     compaction_epoch: 0,
     node_cursor: 0,
-    open_nodes: @ihm.HashMap::new(),
+    open_nodes: @ihm.HashMap::empty(),
     trace_prompt_written: false,
     trace_tools_key: "",
     trace_model_key: "",
@@ -92,12 +92,12 @@ pub fn SessionWriter::restored(
   trace_path : String,
   loaded : LoadedSession,
 ) -> SessionWriter {
-  let mut open_nodes = @ihm.HashMap::new()
+  let mut open_nodes = @ihm.HashMap::empty()
   for id in loaded.trace.order {
     match loaded.trace.nodes.get(id) {
       Some(node) =>
         if node.status == @trace.Pending || node.ended_at is None {
-          open_nodes = open_nodes.add(id, true)
+          open_nodes = open_nodes.insert(id, true)
         }
       None => ()
     }
@@ -296,7 +296,7 @@ pub async fn SessionWriter::flush(
         if seq > node_cursor {
           trace_lines.push(add_record(node, seq))
           if node.status == @trace.Pending || node.ended_at is None {
-            open_nodes = open_nodes.add(id, true)
+            open_nodes = open_nodes.insert(id, true)
           }
           node_cursor = seq
         } else if open_nodes.contains(id) &&

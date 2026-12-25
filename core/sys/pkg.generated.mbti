@@ -1,9 +1,8 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/sys"
 
 import {
   "moonbitlang/async",
-  "moonbitlang/async/pipe",
   "moonbitlang/async/process",
   "moonbitlang/async/socket",
   "moonbitlang/core/debug",
@@ -70,7 +69,7 @@ pub async fn write_out(String) -> Unit raise SysError
 
 pub async fn write_text(String, String, append? : Bool) -> Unit raise SysError
 
-pub async fn write_to_process() -> InputPipe raise SysError
+pub fn write_to_process() -> InputPipe raise SysError
 
 // Errors
 pub suberror SysError {
@@ -89,17 +88,18 @@ pub fn Capture::stderr(Self) -> String
 pub fn Capture::stdout(Self) -> String
 
 pub(all) struct InputPipe {
-  reader : @pipe.PipeRead
-  writer : @pipe.PipeWrite
+  reader : &@process.ProcessInput
+  writer : @process.WriteToProcess
 }
 pub fn InputPipe::close(Self) -> Unit
 pub async fn InputPipe::write(Self, String) -> Unit raise SysError
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Kind {
   Regular
   Directory
   Other
-} derive(Eq, @debug.Debug)
+}
 
 pub(all) struct OutputPipe {
   reader : @process.ReadFromProcess

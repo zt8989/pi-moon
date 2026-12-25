@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/packages"
 
 import {
@@ -11,13 +11,14 @@ pub async fn resolve(String) -> (Array[Package], Array[String])
 // Errors
 
 // Types and methods
+#derive(@debug.Debug)
 pub(all) struct Package {
   name : String
   dir : String
   extensions : Array[String]
   skills : Array[String]
   prompts : Array[String]
-} derive(@debug.Debug)
+}
 
 // Type aliases
 

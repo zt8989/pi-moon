@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/action"
 
 import {
@@ -15,6 +15,7 @@ pub let no_capabilities : ModelCapabilities
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) enum AgentAction {
   PromptInit(PromptInitData)
   ModelInit(ModelSpec)
@@ -27,6 +28,7 @@ pub(all) enum AgentAction {
   TurnStart
   TurnEnd
   TurnContinue
+  AbortRequest
   StepStart
   StepEnd(StepEndData)
   AgentRun(String?)
@@ -50,9 +52,10 @@ pub(all) enum AgentAction {
   CompactFailed(CompactFailedData)
   CompactSettingsChanged(@compact.Settings)
   Ui(UiAction)
-} derive(Eq, @debug.Debug)
+}
 pub fn AgentAction::name(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CompactDoneData {
   messages : Array[@message.Message]
   summary : String
@@ -60,34 +63,40 @@ pub(all) struct CompactDoneData {
   summarized_count : Int32
   kept_count : Int32
   usage : @message.Usage?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CompactFailedData {
   error : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ConversationResetData {
   session_id : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct LlmDoneData {
   message : @message.AssistantPart
   node_id : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct LlmFailedData {
   error : String
   kind : @common.LlmErrorKind
   node_id : String?
   cause : @common.StopCause?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ModelCapabilities {
   mid_convo_system_messages : Bool
   mid_convo_tool_additions : Bool
   developer_role : Bool
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ModelSpec {
   provider : String
   model_id : String
@@ -95,25 +104,29 @@ pub(all) struct ModelSpec {
   reasoning : Bool
   capabilities : ModelCapabilities
   context_window : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PromptInitData {
   system_prompt : String
   tools : Array[PromptToolDefinition]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PromptToolDefinition {
   name : String
   description : String
   parameters : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct QueuedInputAction {
   text : String
   content : Array[@message.Content]
   kind : @common.QueueKind
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct SessionRestoredData {
   prompt : PromptInitData
   tools : Array[PromptToolDefinition]
@@ -121,19 +134,22 @@ pub(all) struct SessionRestoredData {
   messages : Array[@message.Message]
   trace : @trace.TraceTree
   persisted_seq : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct StepEndData {
   step_index : Int32
   status : @trace.TraceNodeStatus
   tool_calls : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolProgressData {
   tool_call_id : String
   content : Array[@message.Content]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum UiAction {
   PageToggled
   ExpandToggled
@@ -143,21 +159,24 @@ pub(all) enum UiAction {
   PickerOpened(UiPickerData)
   PickerClosed
   PickerMoved(Int32)
-} derive(Eq, @debug.Debug)
+}
 pub fn UiAction::name(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) enum UiPane {
   UiChat
   UiTrace
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct UiPickerData {
   kind : UiPickerKind
   title : String
   items : Array[UiPickerItem]
   selected : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct UiPickerItem {
   label : String
   detail : String
@@ -165,18 +184,20 @@ pub(all) struct UiPickerItem {
   model_id : String
   level : String
   path : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum UiPickerKind {
   ModelPicker
   ThinkingPicker
   SessionPicker
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct UserInput {
   text : String
   content : Array[@message.Content]
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

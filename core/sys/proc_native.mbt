@@ -35,14 +35,18 @@ pub fn OutputPipe::close(self : OutputPipe) -> Unit {
 ///|
 /// 子进程的 stdin：`reader` 交给 `spawn`，`writer` 留给宿主写。
 /// 与 `OutputPipe` 对称 —— 「一根管道，两端各一半」。
+///
+/// 必须用 `@process.write_to_process()`（进程专用管道）：generic 的
+/// `@pipe` 事件循环管道是非阻塞的，子进程那端继承 O_NONBLOCK，
+/// `cat` 一读 stdin 就 EAGAIN（resource temporarily unavailable）。
 pub(all) struct InputPipe {
-  reader : @pipe.PipeRead
-  writer : @pipe.PipeWrite
+  reader : &@process.ProcessInput
+  writer : @process.WriteToProcess
 }
 
 ///|
-pub async fn write_to_process() -> InputPipe raise SysError {
-  let (reader, writer) = @pipe.pipe() catch {
+pub fn write_to_process() -> InputPipe raise SysError {
+  let (reader, writer) = @process.write_to_process() catch {
     err => raise SysError(err.to_string())
   }
   { reader, writer }

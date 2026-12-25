@@ -386,6 +386,12 @@ pub fn transition(
       if state.open_turn_node_id is Some(_) {
         return state
       }
+      // 空闲时来的 turn.start 是过期消息：回合流程里（user.message /
+      // queue.delivered / turn.continue）相位都会先推到 thinking。
+      // 乱开回合容器会让 idle 状态留尾巴。
+      if state.phase == @common.Idle {
+        return state
+      }
       let turn_index = state.turn_index + 1
       // 「换过模型 / 档位」那一笔要在容器**之前**落下 ——
       // 树上的 model.init 说的是「这一轮用的是这个」，所以必须在 turn.start 上面。
@@ -440,6 +446,14 @@ pub fn transition(
       // followUp 优先；**没有 followUp 时也要投递 steer**：steer 的正常时机是
       // `tool.batch.done`，但模型可能直接说完（没有工具批次），那条话就永远卡在
       // 队列里。对用户来说它是「生成中说的下一句」，与 followUp 同一个落点。
+      //
+      // 但**中断时不投**：用户按了 Esc，说「这一回合到此为止」——自动把队列里
+      // 的话变成新回合等于取消被撤销。队列原封不动地留着：闲时 Esc 会把话
+      // 还回输入框，`/continue` 能重新开跑。这是 async safety 的「撤销完整性」：
+      // 取消不仅要停当前动作，也不能放出本来排在这个动作后面的动作。
+      if state.aborted {
+        return { ..closed, step_index: 0, turn_steps: state.turn_steps, }
+      }
       let kind = match queue_head(state.follow_up_queue) {
         Some(_) => @common.FollowUp
         None => @common.Steer
@@ -575,6 +589,11 @@ pub fn transition(
       if state.open_step_node_id is Some(_) {
         return state
       }
+      // 空闲时来的 step.start 是过期消息（接线只会在回合流程里发它）——
+      // 开一个没有回合的孤儿容器会打破「idle 不留尾巴」。
+      if state.phase == @common.Idle && state.open_turn_node_id is None {
+        return state
+      }
       let mut base = state
       // **先把上一个回合收尾（幂等）。**
       //
@@ -611,6 +630,14 @@ pub fn transition(
       let closed = close_step_node(state, now, data.status)
       { ..closed, turn_steps: state.turn_steps, }
     }
+    @action.AbortRequest => {
+      // 只记标志：真的掐断（网络流 / 杀进程）由 effect 侧的 should_abort 闭包做，
+      // 那边轮询到的是同一个事实。内核在这里只负责「知道」——之后
+      // tool.batch.done 会看到 aborted 并直接收回合，不再起下一步。
+      // 不清 executing / pending_tool_calls：每个 toolCall 必须有一条结果
+      // （消息序列合法性），它们的收尾在 tool.result / 批次收尾路径上完成。
+      { ..state, aborted: true, }
+    }
     @action.AgentRun(_text) => {
       // 请求即将发起 —— 工具集的变化要**在这一刻**声明出去（只追加消息）。
       //
@@ -625,6 +652,13 @@ pub fn transition(
       }
       // 防重入：上一次 step 还开着时不要再重开（声明已经补上）。
       if state.phase == @common.Thinking && state.open_step_node_id is Some(_) {
+        return with_declarations
+      }
+      // **相位守卫**：agent.run 只属于 thinking 相位。工具批次进行中
+      // （calling-tools）穿进来的 agent.run 会把相位重置、清掉在跑的批次账目
+      // —— 孤儿调用就是这么来的。接线对被忽略的 action 也会发命令，所以
+      // 内核必须自己拒收，不能依赖发送方的自觉。
+      if state.phase != @common.Thinking {
         return with_declarations
       }
       {
@@ -665,7 +699,10 @@ pub fn transition(
       { ..state, thinking_text: state.thinking_text + delta, }
     }
     @action.LlmDone(data) => {
-      if state.phase == @common.Idle {
+      // 只在 thinking 相位接受模型回复。CallingTools 期间又到的 llm.done 是
+      // 过期消息（abort 后迟到的响应、重放的旧响应）：此时接手工具调用或
+      // 收回合都会把正在进行的批次账目搅乱，还会留下无结果的调用。
+      if state.phase != @common.Thinking {
         return state
       }
       let (part, tool_calls) = dedupe_tool_call_ids(state, data.message)
@@ -755,6 +792,12 @@ pub fn transition(
     @action.LlmFailed(data) => {
       let kind = data.kind
       let cause = @common.cause_from_kind(kind, data.cause)
+      // **内核侧撤销**：失败落在工具批次中间时（宿主没来得及补结果——
+      // 没有 should_abort 钩子的 effect 表、远程宿主、或单纯时序），内核
+      // 自己为每个孤儿调用合成一条失败结果。消息序列的合法性（每个
+      // toolCall 必须有结果）由内核保证，不依赖 effect 侧的自觉。
+      let resolved_messages = resolve_orphan_tool_calls(state, now)
+      let with_resolved = { ..state, messages: resolved_messages }
       // 只有一个确实在跑的 step 才谈得上「重试」；工具批次的失败走这里时
       // open_step_node_id 已是 None。
       let was_llm_attempt = state.open_step_node_id is Some(_)
@@ -762,7 +805,7 @@ pub fn transition(
         @common.is_retryable(kind) &&
         state.llm_attempts < state.max_llm_attempts
       let closed = close_llm_failure(
-        state,
+        with_resolved,
         now,
         data.error,
         kind,
@@ -784,6 +827,7 @@ pub fn transition(
           streaming_text: "",
           thinking_text: "",
           executing: [],
+          pending_tool_calls: [],
           aborted: false,
           // 还要重试 = 这一轮**没停**，别让界面以为收工了。
           stop_reason: None,
@@ -811,6 +855,7 @@ pub fn transition(
           streaming_text: "",
           thinking_text: "",
           executing: [],
+          pending_tool_calls: [],
           aborted: kind == @common.LlmErrorKind::Aborted,
           stop_reason: if kind == @common.LlmErrorKind::Aborted {
             Some(@common.StopReason::Aborted)
@@ -824,6 +869,9 @@ pub fn transition(
     }
     @action.LlmGiveup(data) => {
       let cause = @common.cause_from_kind(data.kind, data.cause)
+      // 与 LlmFailed 同一纪律：批次中间的重试耗尽也要先回收孤儿调用。
+      let resolved_messages = resolve_orphan_tool_calls(state, now)
+      let state = { ..state, messages: resolved_messages }
       // stop 节点挂在 **turn 容器**下面（与 step 同理：回合是它们共同的父）。
       let parent_id = match state.open_turn_node_id {
         Some(id) => Some(id)
@@ -861,6 +909,7 @@ pub fn transition(
         streaming_text: "",
         thinking_text: "",
         executing: [],
+          pending_tool_calls: [],
         stop_reason: if data.kind == @common.LlmErrorKind::Aborted {
           Some(@common.StopReason::Aborted)
         } else {
@@ -880,6 +929,18 @@ pub fn transition(
       { ..state, phase: @common.CallingTools, pending_tool_calls: calls, }
     }
     @action.ToolStart(call) => {
+      // **无主工具调用拒收**：id 不在当前批次里（宿主时序错乱 / 过期消息）
+      // 就不开执行账 —— 否则 idle 状态会留下执行中的工具，两份账也不一致。
+      let mut matched = false
+      for pending in state.pending_tool_calls {
+        if pending.id == call.id {
+          matched = true
+          break
+        }
+      }
+      if !matched {
+        return state
+      }
       let (tree, node) = @trace.append_node(
         state.trace,
         state.trace.tip_id,
@@ -893,7 +954,7 @@ pub fn transition(
       {
         ..state,
         trace: tree,
-        open_tool_node_ids: state.open_tool_node_ids.add(call.id, node.id),
+        open_tool_node_ids: state.open_tool_node_ids.insert(call.id, node.id),
         executing: state.executing.add([{ call, started_at: now, }]),
       }
     }
@@ -904,7 +965,7 @@ pub fn transition(
       }
       {
         ..state,
-        tool_progress: state.tool_progress.add(data.tool_call_id, {
+        tool_progress: state.tool_progress.insert(data.tool_call_id, {
           tool_call_id: data.tool_call_id,
           content: data.content,
         }),
@@ -921,6 +982,19 @@ pub fn transition(
         }
       }
       if duplicate {
+        return state
+      }
+      // **无主结果拒收**：id 不在当前批次的待配对清单里（宿主发错了 id、
+      // 过期消息、或恶意注入）——追加进 messages 会让下一轮请求变成
+      // 「有结果无调用」的非法序列。P4 的内核侧执行点：宁丢勿错。
+      let mut matched = false
+      for call in state.pending_tool_calls {
+        if call.id == result.tool_call_id {
+          matched = true
+          break
+        }
+      }
+      if !matched {
         return state
       }
       let open_id = state.open_tool_node_ids.get(result.tool_call_id)
@@ -980,7 +1054,7 @@ pub fn transition(
       let tool_timings = match started_at {
         Some(start) =>
           if now >= start {
-            state.tool_timings.add(result.tool_call_id, now - start)
+            state.tool_timings.insert(result.tool_call_id, now - start)
           } else {
             state.tool_timings
           }
@@ -1013,8 +1087,67 @@ pub fn transition(
       if state.phase != @common.CallingTools {
         return state
       }
+      // **内核侧撤销（批次收尾）**：宿主报告批次结束，但还有没交结果的调用
+      // （宿主崩溃 / 无钩子的 effect 表 / 时序错乱）——内核为孤儿合成失败
+      // 结果。P1/P4 不依赖宿主自觉。
+      let resolved_messages = resolve_orphan_tool_calls(state, now)
+      let mut open_tools = state.open_tool_node_ids
+      let mut progress = state.tool_progress
+      for call in state.pending_tool_calls {
+        open_tools = open_tools.remove(call.id)
+        progress = progress.remove(call.id)
+      }
+      let with_resolved = {
+        ..state,
+        messages: resolved_messages,
+        pending_tool_calls: [],
+        executing: [],
+        open_tool_node_ids: open_tools,
+        tool_progress: progress,
+      }
+      // **用户中断贯穿到了批次末尾**：abort.request 已把标志立起来，但工具批次
+      // 还是正常跑完了（effect 侧没有 should_abort 钩子，或中断点恰好落在最后
+      // 一条工具之后）。这里内核显式收工：不再起下一步 LLM 调用 —— 那一步反正
+      // 会被 should_abort 立刻掐断，只会多烧一次请求、树上多一个 aborted 节点。
+      // 撤销语义（每个 toolCall 都有结果）已由 tool.result 层保证。
+      if state.aborted {
+        let closed = close_step_node(with_resolved, now, @trace.Aborted)
+        let parent_id = match state.open_turn_node_id {
+          Some(id) => Some(id)
+          None => closed.trace.tip_id
+        }
+        let (tree, _node) = @trace.append_node(
+          closed.trace,
+          parent_id,
+          @trace.StopNode,
+          @trace.Ok,
+          "用户中断",
+          now,
+          detail="用户在工具批次执行期间中断，批次跑完后收工。",
+          meta=[
+            ("kind", @common.LlmErrorKind::Aborted.name()),
+            ("cause", @common.CauseUser.name()),
+          ],
+          ended_at=now,
+        )
+        return {
+          ..closed,
+          trace: tree,
+          phase: @common.Idle,
+          error: Some("用户中断"),
+          error_kind: Some(@common.Aborted),
+          retrying: false,
+          streaming_text: "",
+          thinking_text: "",
+          executing: [],
+          stop_reason: Some(@common.StopReason::Aborted),
+          stop_cause: Some(@common.CauseUser),
+          stop_cause_detail: Some(@common.stop_cause_text(@common.CauseUser)),
+          llm_attempts: 0,
+        }
+      }
       // 工具跑完 = 这个 step 的区间结束了（LLM 调用 + 它的工具批次都齐了）。
-      let closed = close_step_node(state, now, @trace.Ok)
+      let closed = close_step_node(with_resolved, now, @trace.Ok)
       if max_turns_reached(state) {
         // 撞上限：留一个 stop 节点（推进 tip），这样「为什么停了」也在树上。
         let parent_id = match state.open_turn_node_id {
@@ -1320,4 +1453,42 @@ pub fn transition(
     // 「不落轨迹文件」的实现方式，落盘器按树写，树上没有的东西写不出来。
     @action.Ui(event) => transition_ui(state, event)
   }
+}
+
+///|
+/// LLM 失败落在工具批次中间时，为每个**还没有结果**的孤儿调用合成一条
+/// 失败 toolResult 并追加进 messages；返回修补后的消息数组。
+/// 非 CallingTools 阶段（或没有孤儿）原样返回。
+/// 
+/// 这是 P1/P4（结果配对与协议合法）的内核侧执行点：无论宿主 effect 是否
+/// 补过结果，经过这条迁移后 messages 都不会留下无主调用。
+fn resolve_orphan_tool_calls(
+  state : @state.AgentState,
+  now : Int64,
+) -> Array[@message.Message] {
+  if state.phase != @common.CallingTools {
+    return state.messages
+  }
+  let mut messages = state.messages
+  for call in state.pending_tool_calls {
+    let mut has_result = false
+    for message in state.messages {
+      match message.tool_result_id() {
+        Some(id) => if id == call.id { has_result = true }
+        None => ()
+      }
+    }
+    if !has_result {
+      messages = messages.add([
+        @message.ToolResultMsg({
+          tool_call_id: call.id,
+          tool_name: call.name,
+          content: [@message.Text("中断，未执行")],
+          is_error: true,
+          timestamp: now,
+        }),
+      ])
+    }
+  }
+  messages
 }

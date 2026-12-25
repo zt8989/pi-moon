@@ -61,8 +61,13 @@ pub async fn execute(
   call : @message.ToolCall,
   env? : Map[String, String],
   enabled? : Array[String],
+  should_abort? : () -> Bool,
   on_progress? : async (Array[@message.Content]) -> Unit,
 ) -> ToolOutcome {
+  let should_abort : () -> Bool = match should_abort {
+    Some(check) => check
+    None => fn() { false }
+  }
   let on_progress : async (Array[@message.Content]) -> Unit = match
     on_progress {
     Some(callback) => callback
@@ -82,8 +87,9 @@ pub async fn execute(
       "read" => execute_read(cwd, args)
       "write" => execute_write(cwd, args)
       "edit" => execute_edit(cwd, args)
-      "bash" => execute_shell(cwd, args, "bash", env, on_progress)
-      "powershell" => execute_shell(cwd, args, "powershell", env, on_progress)
+      "bash" => execute_shell(cwd, args, "bash", env, should_abort, on_progress)
+      "powershell" =>
+        execute_shell(cwd, args, "powershell", env, should_abort, on_progress)
       "grep" => execute_grep(cwd, args)
       "find" => execute_find(cwd, args)
       "ls" => execute_ls(cwd, args)
@@ -528,9 +534,11 @@ async fn collect_shell_stream(
   cwd : String,
   extra_env : Map[String, String],
   collected : Array[Byte],
+  should_abort : () -> Bool,
   on_progress : async (Array[@message.Content]) -> Unit,
-) -> Int32 {
+) -> (Int32, Bool) {
   let mut exit_code = -1
+  let cancelled : @ref.Ref[Bool] = @ref.Ref(false)
   @async.with_task_group(group => {
     let pipe = @sys.read_from_process() catch {
       err => raise Failed("Failed to create output pipe: " + err.to_string())
@@ -544,6 +552,23 @@ async fn collect_shell_stream(
       pipe~,
       cwd~,
     )
+    // **运行中的进程也响应中断**：读管道是阻塞的，轮询必须放在并行任务里，
+    // 否则一个 10 分钟无输出的 `sleep` 会让 Esc 失效。查到中断就杀进程；
+    // 主循环随后从读到 EOF / 错误退出。
+    let done : @ref.Ref[Bool] = @ref.Ref(false)
+    group.spawn_bg(async fn() {
+      while !should_abort() {
+        if done.val {
+          return
+        }
+        @async.sleep(50)
+      }
+      if done.val {
+        return
+      }
+      cancelled.val = true
+      process.cancel()
+    })
     let mut last_emit = 0L
     let mut emitted = false
     let mut reading = true
@@ -584,9 +609,10 @@ async fn collect_shell_stream(
         }
       }
     }
+    done.val = true
     exit_code = process.wait()
   })
-  exit_code
+  (exit_code, cancelled.val)
 }
 
 ///|
@@ -600,6 +626,7 @@ async fn execute_shell(
   args : Map[String, Json],
   kind : String,
   extra_env : Map[String, String],
+  should_abort : () -> Bool,
   on_progress : async (Array[@message.Content]) -> Unit,
 ) -> ToolOutcome {
   let command = arg_string(args, "command")
@@ -635,18 +662,35 @@ async fn execute_shell(
     with_command
   }
   // 边跑边读：stdout / stderr 走同一个管道，顺序就是命令实际写的顺序（pi 同形）。
+  // 起跑之前先查一次中断：用户在上一条工具结束的那一瞬间按了 Esc，这条
+  // 就不该再跑 —— 进程起来再杀会留下半截文件（比如 write 类脚本）。
+  if should_abort() {
+    return error_text("用户中断，未执行")
+  }
   let collected : Array[Byte] = []
-  let exit_code = try {
+  let (exit_code, cancelled) = try {
     match timeout_ms {
       Some(milliseconds) =>
         @async.with_timeout(milliseconds, async fn() {
           collect_shell_stream(
-            program, arguments, cwd, extra_env, collected, on_progress,
+            program,
+            arguments,
+            cwd,
+            extra_env,
+            collected,
+            should_abort,
+            on_progress,
           )
         })
       None =>
         collect_shell_stream(
-          program, arguments, cwd, extra_env, collected, on_progress,
+          program,
+          arguments,
+          cwd,
+          extra_env,
+          collected,
+          should_abort,
+          on_progress,
         )
     }
   } catch {
@@ -666,8 +710,32 @@ async fn execute_shell(
         ),
       )
     }
-    err =>
+    err => {
+      // 杀进程常让管道读以取消错误收场（read_some 在阻塞中被拽断）。只要
+      // should_abort 已为真，这就是中断而不是工具故障：给「用户中断」文案，
+      // 并保留已产出的部分输出。
+      if should_abort() {
+        let partial = decode_bytes(collected)
+        let partial_text = if partial.is_empty() {
+          "(no output)"
+        } else {
+          truncate_tail(partial).content
+        }
+        return error_text(append_status(partial_text, "用户中断（进程已终止）"))
+      }
       return error_text("Failed to run " + program + ": " + err.to_string())
+    }
+  }
+  if cancelled {
+    // 中断收工：已产出的部分输出保留（用户能看到它停在哪），状态标注是
+    // 被用户杀掉的 —— 与 pi 的「工具被中断返回 aborted」同口径。
+    let partial = decode_bytes(collected)
+    let partial_text = if partial.is_empty() {
+      "(no output)"
+    } else {
+      truncate_tail(partial).content
+    }
+    return error_text(append_status(partial_text, "用户中断（进程已终止）"))
   }
   let combined = decode_bytes(collected)
   let truncated = truncate_tail(combined)
@@ -1280,34 +1348,32 @@ fn image_mime(path : String) -> String? {
 /// 共用的 —— 扩展宿主（core/ext）与远程工具宿主（core/rtools）拿到的都是 pi
 /// 形状的 JSON，折叠口径只有这一份。
 pub fn outcome_of(result : Json) -> ToolOutcome {
-  let fields = match result.as_object() {
-    Some(fields) => fields
-    None =>
-      // 有些工具直接返回字符串；不是对象就当作一段文本。
-      return {
-        content: [
-          @message.Text(
-            match result.as_string() {
-              Some(text) => text
-              None => result.stringify()
-            },
-          ),
-        ],
-        is_error: false,
-      }
+  let fields = if result is Object(fields) {
+    fields
+  } else {
+    // 有些工具直接返回字符串；不是对象就当作一段文本。
+    return {
+      content: [
+        @message.Text(
+          match result {
+            String(text) => text
+            _ => result.stringify()
+          },
+        ),
+      ],
+      is_error: false,
+    }
   }
   let content : Array[@message.Content] = []
   match fields.get("content") {
     Some(value) =>
-      match value.as_array() {
-        Some(blocks) =>
-          for block in blocks {
-            match content_block(block) {
-              Some(block) => content.push(block)
-              None => ()
-            }
+      if value is Array(blocks) {
+        for block in blocks {
+          match content_block(block) {
+            Some(block) => content.push(block)
+            None => ()
           }
-        None => ()
+        }
       }
     None => ()
   }
@@ -1329,9 +1395,10 @@ pub fn outcome_of(result : Json) -> ToolOutcome {
 
 ///|
 fn content_block(block : Json) -> @message.Content? {
-  let fields = match block.as_object() {
-    Some(fields) => fields
-    None => return None
+  let fields = if block is Object(fields) {
+    fields
+  } else {
+    return None
   }
   let kind = match fields.get("type") {
     Some(kind) if kind is String(text) => text

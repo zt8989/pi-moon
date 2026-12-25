@@ -1,8 +1,9 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/tools"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
   "pi-moon/core/action",
   "pi-moon/core/message",
 }
@@ -32,7 +33,7 @@ pub fn env_get(Map[String, String], String) -> String?
 
 pub fn exclude_tools(Array[String], Array[String]) -> Array[String]
 
-pub async fn execute(String, @message.ToolCall, env? : Map[String, String], enabled? : Array[String], on_progress? : async (Array[@message.Content]) -> Unit) -> ToolOutcome
+pub async fn execute(String, @message.ToolCall, env? : Map[String, String], enabled? : Array[String], should_abort? : () -> Bool, on_progress? : async (Array[@message.Content]) -> Unit) -> ToolOutcome
 
 pub fn format_size(Int32) -> String
 
@@ -50,7 +51,7 @@ pub fn is_windows_env(Map[String, String]) -> Bool
 
 pub fn normalize_segments(String) -> String
 
-pub fn outcome_of(Json) -> ToolOutcome
+pub fn outcome_of(@json.Json) -> ToolOutcome
 
 pub fn parent_dir(String) -> String
 
@@ -80,11 +81,13 @@ pub suberror ToolFailure {
 }
 
 // Types and methods
+#derive(@debug.Debug)
 pub(all) struct ToolOutcome {
   content : Array[@message.Content]
   is_error : Bool
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct TruncatedText {
   content : String
   truncated : Bool
@@ -95,7 +98,7 @@ pub(all) struct TruncatedText {
   output_bytes : Int32
   last_line_partial : Bool
   first_line_exceeds_limit : Bool
-} derive(@debug.Debug)
+}
 
 // Type aliases
 

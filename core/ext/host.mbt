@@ -233,9 +233,10 @@ pub fn parse_load(text : String) -> HostLoad raise HostError {
   let parsed = @json.parse(text) catch {
     _ => raise HostFailure("宿主输出不是合法 JSON：" + text[:200].to_owned())
   }
-  let object = match parsed.as_object() {
-    Some(fields) => fields
-    None => raise HostFailure("宿主输出不是对象")
+  let object = if parsed is Object(fields) {
+    fields
+  } else {
+    raise HostFailure("宿主输出不是对象")
   }
   parse_fields(object)
 }
@@ -247,118 +248,74 @@ pub fn parse_load(text : String) -> HostLoad raise HostError {
 /// （后者只是多一个 `event` 字段，其余形状完全相同）。
 fn parse_fields(object : Map[String, Json]) -> HostLoad raise HostError {
   let ok = match object.get("ok") {
-    Some(value) =>
-      match value.as_bool() {
-        Some(flag) => flag
-        None => false
-      }
-    None => false
+    Some(True) => true
+    _ => false
   }
   if !ok {
     let reason = match object.get("error") {
-      Some(value) =>
-        match value.as_string() {
-          Some(text) => text
-          None => "未知错误"
-        }
-      None => "未知错误"
+      Some(String(text)) => text
+      _ => "未知错误"
     }
     raise HostFailure(reason)
   }
   let registry = match object.get("registry") {
-    Some(value) =>
-      match value.as_object() {
-        Some(fields) => fields
-        None => Map([])
-      }
-    None => Map([])
+    Some(Object(fields)) => fields
+    _ => Map([])
   }
   let policy = match object.get("policy") {
-    Some(value) =>
-      match value.as_object() {
-        Some(fields) => fields
-        None => Map([])
-      }
-    None => Map([])
+    Some(Object(fields)) => fields
+    _ => Map([])
   }
   let read_strings = fn(fields : Map[String, Json], key : String) -> Array[String] {
     let out : Array[String] = []
     match fields.get(key) {
-      Some(value) =>
-        match value.as_array() {
-          Some(items) =>
-            for item in items {
-              match item.as_string() {
-                Some(text) => out.push(text)
-                None => ()
-              }
-            }
-          None => ()
+      Some(Array(items)) =>
+        for item in items {
+          if item is String(text) {
+            out.push(text)
+          }
         }
-      None => ()
+      _ => ()
     }
     out
   }
   let number = fn(fields : Map[String, Json], key : String) -> Int {
     match fields.get(key) {
-      Some(value) =>
-        match value.as_number() {
-          Some(text) => text.to_int()
-          None => 0
-        }
-      None => 0
+      Some(Number(text, ..)) => text.to_int()
+      _ => 0
     }
   }
   let tool_definitions : Array[ExtToolDefinition] = []
   match object.get("toolDefinitions") {
-    Some(value) =>
-      match value.as_array() {
-        Some(items) =>
-          for item in items {
-            let fields = match item.as_object() {
-              Some(fields) => fields
-              None => continue
-            }
-            let name = match fields.get("name") {
-              Some(value) =>
-                match value.as_string() {
-                  Some(text) => text
-                  None => continue
-                }
-              None => continue
-            }
-            let description = match fields.get("description") {
-              Some(value) =>
-                match value.as_string() {
-                  Some(text) => text
-                  None => ""
-                }
-              None => ""
-            }
-            // 宿主回传的是 schema 对象，这里转成 JSON 文本（provider 只认文本）；
-            // 没声明参数的工具（`null`）给个空对象，模型看到的 schema 才是合法的。
-            let parameters = match fields.get("parameters") {
-              Some(value) =>
-                match value.as_null() {
-                  Some(_) => "{}"
-                  None => value.stringify()
-                }
-              None => "{}"
-            }
-            tool_definitions.push({ name, description, parameters, })
-          }
-        None => ()
+    Some(Array(items)) =>
+      for item in items {
+        let fields = match item {
+          Object(fields) => fields
+          _ => continue
+        }
+        let name = match fields.get("name") {
+          Some(String(text)) => text
+          _ => continue
+        }
+        let description = match fields.get("description") {
+          Some(String(text)) => text
+          _ => ""
+        }
+        // 宿主回传的是 schema 对象，这里转成 JSON 文本（provider 只认文本）；
+        // 没声明参数的工具（`null`）给个空对象，模型看到的 schema 才是合法的。
+        let parameters = match fields.get("parameters") {
+          Some(Null) => "{}"
+          Some(value) => value.stringify()
+          None => "{}"
+        }
+        tool_definitions.push({ name, description, parameters, })
       }
-    None => ()
+    _ => ()
   }
   let flag = fn(fields : Map[String, Json], key : String) -> Bool {
     match fields.get(key) {
-      Some(value) =>
-        match value.as_bool() {
-          Some(actual) => actual
-          None => false
-        }
-      None => false
+      Some(True) => true
+      _ => false
     }
   }
   {

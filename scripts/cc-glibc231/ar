@@ -1,0 +1,3 @@
+#!/bin/sh
+# moon 会从 MOON_CC 所在目录找同目录的 ar（见 scripts/moon.sh）。
+exec /usr/bin/ar "$@"

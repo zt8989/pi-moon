@@ -84,7 +84,7 @@ pub async fn load_context_files(
   match load_context_file_from_dir(agent_dir) {
     Some(file) => {
       out.push(file)
-      seen.add(file.path.to_lower())
+      seen.insert(file.path.to_lower())
     }
     None => ()
   }
@@ -98,7 +98,7 @@ pub async fn load_context_files(
         let key = file.path.to_lower()
         if !seen.contains(key) {
           found.push(file)
-          seen.add(key)
+          seen.insert(key)
         }
       }
       None => ()

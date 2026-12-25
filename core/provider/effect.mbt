@@ -542,14 +542,19 @@ pub async fn run_tools_with_hooks(
           }
         }
       None =>
-        @tools.execute(state.cwd, call, env~, enabled~, on_progress=async fn(
-          blocks,
-        ) {
-          (hooks.on_tool_progress)(call.name, blocks)
-          dispatch.send(
-            @action.ToolProgress({ tool_call_id: call.id, content: blocks, }),
-          )
-        })
+        @tools.execute(
+          state.cwd,
+          call,
+          env~,
+          enabled~,
+          should_abort=hooks.should_abort,
+          on_progress=async fn(blocks) {
+            (hooks.on_tool_progress)(call.name, blocks)
+            dispatch.send(
+              @action.ToolProgress({ tool_call_id: call.id, content: blocks, }),
+            )
+          },
+        )
     }
     match external {
       Some(runner) =>
@@ -569,6 +574,26 @@ pub async fn run_tools_with_hooks(
       }),
     )
     index = index + 1
+    // **正在跑的那一条被中断收掉**（should_abort 在执行期间变真）：杀进程的
+    // 那条结果已经发出（带「用户中断」），从这里起剩余的补失败结果再收工 ——
+    // 每个 toolCall 都必须有结果，收工方式与「批次间中断」同一套。
+    if (hooks.should_abort)() {
+      while index < calls.length() {
+        let skipped = calls[index]
+        dispatch.send(
+          @action.ToolResult({
+            tool_call_id: skipped.id,
+            tool_name: skipped.name,
+            content: [@message.Text("用户中断，未执行")],
+            is_error: true,
+            timestamp: @sys.now(),
+          }),
+        )
+        index = index + 1
+      }
+      dispatch.send(abort_failure())
+      return
+    }
   }
   dispatch.send(@action.ToolBatchDone(calls.length()))
 }

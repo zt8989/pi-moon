@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/loop"
 
 import {
@@ -17,6 +17,8 @@ pub fn append_model_node(@trace.TraceTree, @state.ModelState, Int64, @trace.Trac
 pub fn append_prompt_nodes(@trace.TraceTree, @state.PromptState, Int64) -> @trace.TraceTree
 
 pub fn apply_model_spec(@state.AgentState, @action.ModelSpec) -> @state.AgentState
+
+pub fn async_safety_violations(@state.AgentState) -> Array[String]
 
 pub fn begin_trace(@state.AgentState, Int64) -> @trace.TraceTree
 
@@ -52,6 +54,8 @@ pub fn repair_tail_tool_calls(Array[@message.Message], Int64) -> Array[@message.
 
 pub fn start_step_cmd() -> Cmd
 
+pub fn state_fingerprint(@state.AgentState) -> String
+
 pub fn transition(@state.AgentState, @action.AgentAction, Int64) -> @state.AgentState
 
 pub fn wiring(@action.AgentAction, @state.AgentState) -> Array[Cmd]
@@ -61,6 +65,7 @@ pub fn with_tool_declarations(@state.AgentState, Int64) -> (Array[@message.Messa
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) enum Cmd {
   Noop
   Batch(Array[Cmd])
@@ -68,22 +73,24 @@ pub(all) enum Cmd {
   RunAgent(String?)
   RunTools(Array[@message.ToolCall])
   RunCompact
-} derive(Eq, @debug.Debug)
+}
 pub fn Cmd::batch(Array[Self]) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CompactDecision {
   should : Bool
   reason : @compact.CompactReason?
   context_tokens : Int32?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct TurnCounters {
   turns : Int32
   llm_attempts : Int32
   retrying : Bool
   step_index : Int32
   turn_steps : Int32
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

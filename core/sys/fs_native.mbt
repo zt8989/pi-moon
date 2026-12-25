@@ -69,13 +69,21 @@ pub async fn readdir(
 ///|
 pub async fn mkdir_p(path : String) -> Unit raise SysError {
   // `mkdir -p` 的语义：目录已经在那儿不算错。`@fs.mkdir(recursive=true)` 在
-  // 目标是已存在的目录时仍然报 EEXIST，所以先问一次。
+  // 目标是已存在的目录时仍然报 EEXIST；新版 @fs.exists 对目录还可能返回
+  // false —— 所以两条防线都要：先问一次，mkdir 报 EEXIST / File exists 时
+  // 也当作成功（这正是 mkdir -p 的定义，不依赖任何一版 @fs 的怪癖）。
   let exists = @fs.exists(path) catch { _ => false }
   if exists {
     return
   }
   @fs.mkdir(path, recursive=true) catch {
-    err => raise SysError(err.to_string())
+    err => {
+      let text = err.to_string()
+      if text.contains("EEXIST") || text.contains("File exists") {
+        return
+      }
+      raise SysError(text)
+    }
   }
 }
 

@@ -365,7 +365,7 @@ async test "会话路径：时间戳命名、--continue 取最新、id 从文件
     "abc",
   )
   // cwd 编码与 pi 同一规则。
-  let sep = Char::from_int(92).to_string()
+  let _sep = Char::from_int(92).to_string()
   let sep = Char::from_int(92).to_string()
   assert_eq(
     encode_cwd("C:" + sep + "Users" + sep + "me" + sep + "proj"),

@@ -13,3 +13,7 @@ import {
 } for "wbtest"
 
 warnings = "-79-67"
+
+import {
+  "moonbitlang/core/ref",
+} for "wbtest"

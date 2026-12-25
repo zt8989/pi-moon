@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/state"
 
 import {
@@ -21,6 +21,7 @@ pub fn default_ui_state() -> UiState
 // Errors
 
 // Types and methods
+#derive(@debug.Debug)
 pub(all) struct AgentState {
   phase : @common.Phase
   session_id : String
@@ -82,20 +83,23 @@ pub(all) struct AgentState {
   max_llm_attempts : Int32
   llm_timeout_ms : Int64
   persisted_seq : Int32
-} derive(@debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CompactionRecord {
   reason : @compact.CompactReason
   summarized_count : Int32
   kept_count : Int32
   tokens_before : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ExecutingTool {
   call : @message.ToolCall
   started_at : Int64
-} derive(Eq, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct InitialStateOptions {
   system_prompt : String
   provider_name : String
@@ -108,9 +112,10 @@ pub(all) struct InitialStateOptions {
   session_id : String
   cwd : String
   trace : @trace.TraceTree?
-} derive(@debug.Debug)
+}
 pub fn InitialStateOptions::defaults(String, String) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ModelState {
   provider : String
   model_id : String
@@ -119,41 +124,46 @@ pub(all) struct ModelState {
   capabilities : @action.ModelCapabilities
   context_window : Int32
   seeded : Bool
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PromptState {
   system_prompt : String
   tools : Array[@action.PromptToolDefinition]
   head_tools : Array[@action.PromptToolDefinition]?
   declared_tools : Array[@action.PromptToolDefinition]
   seeded : Bool
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct QueuedInput {
   text : String
   content : Array[@message.Content]
   at : Int64
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolProgress {
   tool_call_id : String
   content : Array[@message.Content]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct UiPicker {
   kind : @action.UiPickerKind
   title : String
   items : Array[@action.UiPickerItem]
   selected : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct UiState {
   page : @action.UiPane
   expanded : Bool
   chat_scroll : Int32
   trace_scroll : Int32
   picker : UiPicker?
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

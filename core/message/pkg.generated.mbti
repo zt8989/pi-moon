@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/message"
 
 import {
@@ -21,28 +21,31 @@ pub let zero_usage : Usage
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct AssistantPart {
   content : Array[Content]
   stop_reason : String
   error_message : String?
   usage : Usage?
   timestamp : Int64
-} derive(Eq, @debug.Debug)
+}
 pub fn AssistantPart::tool_calls(Self) -> Array[ToolCall]
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Content {
   Text(String)
   Thinking(String)
   ToolCallBlock(ToolCall)
   Image(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Message {
   UserMsg(UserPart)
   AssistantMsg(AssistantPart)
   ToolResultMsg(ToolResultPart)
   SystemMsg(SystemPart)
-} derive(Eq, @debug.Debug)
+}
 pub fn Message::content(Self) -> Array[Content]
 pub fn Message::role(Self) -> String
 pub fn Message::text(Self) -> String
@@ -50,41 +53,46 @@ pub fn Message::timestamp(Self) -> Int64
 pub fn Message::tool_calls(Self) -> Array[ToolCall]
 pub fn Message::tool_result_id(Self) -> String?
 
+#derive(Eq, @debug.Debug)
 pub(all) struct SystemPart {
   role : String
   content : String
   sections : Array[(String, String)]
   source : String?
   timestamp : Int64
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolCall {
   id : String
   name : String
   arguments : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolResultPart {
   tool_call_id : String
   tool_name : String
   content : Array[Content]
   is_error : Bool
   timestamp : Int64
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Usage {
   input_tokens : Int32
   output_tokens : Int32
   total_tokens : Int32
   cost_total : Double
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct UserPart {
   content : Array[Content]
   timestamp : Int64
   compaction_summary : Bool
   tokens_before : Int32
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

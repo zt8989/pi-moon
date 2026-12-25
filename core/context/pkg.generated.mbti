@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/context"
 
 import {
@@ -25,18 +25,21 @@ pub fn render_skills_prompt(Array[Skill], String) -> String
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct ContextFile {
   path : String
   content : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PromptTemplate {
   name : String
   description : String
   path : String
   scope : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Skill {
   name : String
   description : String
@@ -44,12 +47,13 @@ pub(all) struct Skill {
   base_dir : String
   disable_model_invocation : Bool
   scope : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct SkillRegistry {
   skills : Array[Skill]
   diagnostics : Array[String]
-} derive(@debug.Debug)
+}
 
 // Type aliases
 

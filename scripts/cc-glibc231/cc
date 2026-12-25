@@ -1,0 +1,6 @@
+#!/bin/sh
+# glibc < 2.34（如 Ubuntu 20.04）上 pthread / dl 还没并入 libc，而最新 moon 的
+# native 链接行不带 -lpthread -ldl：libmoonbitrun.o 的 pthread_* 与
+# moonbitlang/async tls 的 dlopen/dlsym 都会解不到。
+# 由 scripts/moon.sh 通过 MOON_CC 启用；glibc >= 2.34 上这两个旗子是无害的。
+exec /usr/bin/cc "$@" -lpthread -ldl

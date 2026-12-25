@@ -110,7 +110,7 @@ fn parse_frontmatter(text : String) -> Frontmatter {
         let value = line[index + 1:].trim().to_owned()
         if key == "disable-model-invocation" {
           if value == "true" {
-            flags.add(key)
+            flags.insert(key)
           }
         } else if !key.is_empty() {
           let value = strip_quotes(value)

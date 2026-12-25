@@ -37,7 +37,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "  -s, --session <file|id>  会话文件路径或会话 id（存在则恢复，否则新建）\n" +
   "  -c, --continue           恢复 sessions 目录里最新的会话\n" +
   "      --no-session         不落盘 / 不恢复\n" +
-  "  -i, --interactive        全屏 TUI（与不带参数相同；管道输入时退回逐行 REPL）\n" +
+  "  -i, --interactive        Web UI（默认交互模式；浏览器打开提示的地址）\n" +
   "                             TUI 里 /tools 换工具，/compact 压缩上下文，/exit 退出\n" +
   "      --no-trace           不打印轨迹树\n" +
   "  -h, --help               显示这段文字"
@@ -161,6 +161,13 @@ fn option_value(
 /// 手写解析（参数不多，且需要与 pi 的 `-P` / `-m` 对齐）。
 fn parse_args(argv : Array[String]) -> CliArgs raise CliError {
   let args = default_args()
+  // 默认交互 = Web UI：没给 -p 且 stdin / stdout 都是终端。管道输入走
+  // headless（stdin 整段当 prompt），与 pi 的判定一致。
+  if !@sys.stdin_is_tty() || !@sys.stdout_is_tty() {
+    args.interactive = false
+  } else {
+    args.interactive = true
+  }
   let mut index = 0
   while index < argv.length() {
     let arg = argv[index]
@@ -251,6 +258,10 @@ fn parse_args(argv : Array[String]) -> CliArgs raise CliError {
       _ => raise UnknownFlag(flag~)
     }
     index = index + 1
+  }
+  // 显式给了 -p（或 --no-session 等 headless 语义）就不进 Web UI。
+  if args.prompt is Some(_) {
+    args.interactive = false
   }
   args
 }
@@ -1095,30 +1106,30 @@ async fn run(args : CliArgs) -> Unit {
     }
     None => None
   }
-  // 界面状态要在 hooks **之前**建：Esc 的中断标志就住在它里面。
-  let tui_mode = wants_tui(args)
-  let tui : TuiState? = if tui_mode { Some(TuiState::new()) } else { None }
-  // `on_tick` 需要读 agent 的队列（取回排队消息），而 agent 要等 effect 表建好
-  // 才能建 —— 先留一个可后填的引用格。
-  let bridge = TuiBridge::new()
+  // Web 模式（交互）的中断标志：浏览器点「中断」/按 Esc 时置真，provider 与
+  // 工具的 should_abort 闭包轮询它。headless（-p / 管道）下永远为假 ——
+  // 终端中断就是杀进程，不需要软中断。
+  let web_abort : @ref.Ref[Bool] = @ref.Ref(false)
+  let web_mode = args.interactive
+  eprintln("[debug] interactive=" + args.interactive.to_string())
   let hooks : @provider.ProviderHooks = {
     on_content: async fn(text) {
-      // TUI 下不往 stdout 写字：整帧由渲染循环统一画，这里再写就成两路输出。
-      if !tui_mode {
+      // Web 模式下流式增量走 SSE（agent.observe 里发的 action），不写 stdout。
+      if !web_mode {
         @sys.write_out(text) catch {
           _ => ()
         }
       }
     },
     on_thinking: async fn(text) {
-      if !tui_mode && args.show_thinking {
+      if !web_mode && args.show_thinking {
         @sys.write_err(text) catch {
           _ => ()
         }
       }
     },
     on_tool_progress: async fn(tool_name, blocks) {
-      if !tui_mode && args.show_tool_progress {
+      if !web_mode && args.show_tool_progress {
         let text = @message.contents_text(blocks)
         let line = match text.rev_find("\n") {
           Some(index) => text[index + 1:].to_owned()
@@ -1131,17 +1142,9 @@ async fn run(args : CliArgs) -> Unit {
       }
     },
     should_abort: fn() {
-      match tui {
-        Some(tui) => tui.abort
-        None => false
-      }
+      web_abort.val
     },
-    on_tick: async fn(dispatch) {
-      match tui {
-        Some(tui) => flush_ui_actions(tui, dispatch, bridge)
-        None => ()
-      }
-    },
+    on_tick: async fn(_dispatch) { () },
   }
   // 扩展注册的工具接进同一条工具 effect：名字归扩展就交给宿主跑，归远程
   // 注册表就交远程宿主跑，其余照旧本地执行（路由链见 `run_tools_with_hooks`）。
@@ -1196,8 +1199,6 @@ async fn run(args : CliArgs) -> Unit {
     table,
     fn() { @sys.now() },
   )
-  bridge.agent = Some(agent)
-  bridge.skills = skill_registry.skills
   // 扩展的事件钩子：`turn_start` / `turn_end` 由环上的 action 流送出去
   // （送达推迟到下一个 effect 边界，见 `@runtime.EventSink`）。
   if !ext_runtime.is_empty() {
@@ -1219,15 +1220,6 @@ async fn run(args : CliArgs) -> Unit {
   // stdout 只留给模型回答：诊断与工具日志全走 stderr（先收集，跑完再打）。
   let notices : Array[String] = []
   agent.observe(action => {
-    // 每归约一条 action 就标脏：流式 token 到达时下一帧就会带上它。
-    // 同时记下消息条数 —— 反馈卡的锚点（`at`）用它。
-    match tui {
-      Some(tui) => {
-        tui.dirty = true
-        tui.message_count = agent.state.messages.length()
-      }
-      None => ()
-    }
     match action {
       @action.LlmFailed(data) =>
         notices.push("[llm failed: " + data.kind.name() + "] " + data.error)
@@ -1292,7 +1284,7 @@ async fn run(args : CliArgs) -> Unit {
       return
     }
   }
-  if !tui_mode {
+  if !web_mode {
     eprintln(
       "[" +
       agent.state.provider_name +
@@ -1314,42 +1306,22 @@ async fn run(args : CliArgs) -> Unit {
       "  按 Ctrl-C 中断（流式输出在 stdout，诊断在 stderr）",
     )
   }
-  // 交互模式：终端上没人给 `-p` 就是全屏 TUI（与 pi 的默认行为一致）。
-  // 管道进来的 stdin 不算交互（`wants_tui` 只问 stdin 本身）。
-  if tui_mode {
-    match tui {
-      Some(tui) => {
-        tui.writer = writer
-        tui.banner = build_banner(
-          cwd,
-          context_files,
-          skill_registry.skills,
-          prompt_templates.0,
-          ext_startup.labels,
-          skill_registry.diagnostics,
-          prompt_data.system_prompt,
-          remote_banner=remote_banner,
-        )
-        run_tui(
-          agent,
-          tui,
-          config,
-          config.compaction.enabled,
-          match paths {
-            Some(paths) => paths.session
-            None => ""
-          },
-          match paths {
-            Some(paths) => paths.id
-            None => ""
-          },
-          skill_registry.skills,
-          tool_lookup,
-        )
-        return
-      }
-      None => ()
-    }
+  // 交互模式 = Web UI：起本地 HTTP 服务，浏览器就是唯一的界面。
+  if web_mode {
+    run_webui(
+      agent,
+      config,
+      web_abort,
+      writer,
+      paths,
+      cwd,
+      active_tool_names,
+      prompt_data.system_prompt,
+      skill_registry.skills,
+      tool_lookup,
+      ext_tools,
+    )
+    return
   }
   // 一次性 prompt：`-p` 给了就跑；没给且不是交互模式则把 stdin 整段当 prompt。
   let one_shot : String? = match args.prompt {
@@ -1388,103 +1360,6 @@ async fn run(args : CliArgs) -> Unit {
       }
     None => ()
   }
-  // 多轮 REPL。
-  if args.interactive {
-    while true {
-      @sys.write_err("\n> ") catch {
-        _ => ()
-      }
-      let line = @sys.read_stdin_until("\n") catch { _ => None }
-      let line = match line {
-        Some(line) => line
-        None => break
-      }
-      let text = line.trim(chars=" \t\r\n").to_owned()
-      if text.is_empty() {
-        continue
-      }
-      if text == "/tools" {
-        eprintln(
-          "tools: " +
-          (if agent.state.tool_names.is_empty() {
-            "(none)"
-          } else {
-            agent.state.tool_names.join(",")
-          }),
-        )
-        continue
-      }
-      if text.has_prefix("/tools ") {
-        let list = text[7:].trim().to_owned()
-        let names = if list == "none" || list == "off" {
-          []
-        } else {
-          split_tool_list(list)
-        }
-        let tools = with_ext_tools(tool_lookup(names), ext_tools)
-        let applied : Array[String] = []
-        for tool in tools {
-          applied.push(tool.name)
-        }
-        agent.send(@action.ToolsChanged(tools)) catch {
-          err => {
-            eprintln("[error] " + err.to_string())
-            break
-          }
-        }
-        eprintln(
-          "tools -> " +
-          (if applied.is_empty() { "(none)" } else { applied.join(",") }) +
-          "（下一轮请求起生效）",
-        )
-        // 立刻落盘：用户可能改完工具就退出，下一轮不一定发生。
-        writer = persist(writer, agent)
-        continue
-      }
-      if text == "/exit" || text == "/quit" {
-        break
-      }
-      if text == "/compact" {
-        let before = compact_snapshot(agent.state)
-        agent.send(@action.CompactRequest(@compact.Manual)) catch {
-          err => {
-            eprintln("[error] " + err.to_string())
-            break
-          }
-        }
-        report_compaction(agent, before)
-        // 压缩换过历史：立刻落盘，否则用户压完就退出时文件还是旧的。
-        writer = persist(writer, agent)
-        continue
-      }
-      if text == "/continue" {
-        agent.send(@action.TurnContinue) catch {
-          err => {
-            eprintln("[error] " + err.to_string())
-            break
-          }
-        }
-      } else {
-        let text = expand_skill_input(text, skill_registry.skills) catch {
-          err => {
-            eprintln("[error] " + err.to_string())
-            break
-          }
-        }
-        agent.send(@action.UserMessage({ text, content: [], })) catch {
-          err => {
-            eprintln("[error] " + err.to_string())
-            break
-          }
-        }
-      }
-      @sys.write_out("\n") catch {
-        _ => ()
-      }
-      maybe_auto_compact(agent, config.compaction.enabled)
-      writer = persist(writer, agent)
-    }
-  }
   // 工具进度是原地刷新的一行；收尾时擦掉它，别把后面的报告弄脏。
   if args.show_tool_progress {
     @sys.write_err("\r\u{001b}[2K") catch {
@@ -1508,6 +1383,23 @@ async fn run(args : CliArgs) -> Unit {
 }
 
 ///|
+
+///|
+/// 输入里的 `/skill:<name>` 展开成 XML 块（只在开头匹配时才读文件）。
+/// 原 TUI 侧函数，TUI 移除后由 Web UI 与 -p 共用。
+async fn expand_skill_input(
+  text : String,
+  skills : Array[@context.Skill],
+) -> String {
+  if !text.has_prefix("/skill:") {
+    return text
+  }
+  @context.expand_skill_command(text, skills, async fn(path : String) -> String {
+    @sys.read_text_lossy(path) catch {
+      err => abort("read: " + err.to_string())
+    }
+  })
+}
 
 ///|
 /// 参数错误：打用法。

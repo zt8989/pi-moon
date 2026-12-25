@@ -1,9 +1,10 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/session"
 
 import {
   "moonbitlang/core/debug",
   "moonbitlang/core/immut/hashmap",
+  "moonbitlang/core/json",
   "pi-moon/core/action",
   "pi-moon/core/message",
   "pi-moon/core/state",
@@ -11,31 +12,31 @@ import {
 }
 
 // Values
-pub fn decode_compaction(Json) -> Array[@message.Message]?
+pub fn decode_compaction(@json.Json) -> Array[@message.Message]?
 
-pub fn decode_message(Json) -> @message.Message?
+pub fn decode_message(@json.Json) -> @message.Message?
 
-pub fn decode_model_init(Json) -> @action.ModelSpec?
+pub fn decode_model_init(@json.Json) -> @action.ModelSpec?
 
-pub fn decode_node(Json) -> @trace.TraceNode?
+pub fn decode_node(@json.Json) -> @trace.TraceNode?
 
-pub fn decode_prompt_init(Json) -> @action.PromptInitData?
+pub fn decode_prompt_init(@json.Json) -> @action.PromptInitData?
 
-pub fn decode_tools_changed(Json) -> Array[@action.PromptToolDefinition]?
+pub fn decode_tools_changed(@json.Json) -> Array[@action.PromptToolDefinition]?
 
-pub fn encode_compaction(Array[@message.Message]) -> Json
+pub fn encode_compaction(Array[@message.Message]) -> @json.Json
 
 pub fn encode_cwd(String) -> String
 
-pub fn encode_message(@message.Message) -> Json
+pub fn encode_message(@message.Message) -> @json.Json
 
-pub fn encode_model_init(@state.ModelState) -> Json
+pub fn encode_model_init(@state.ModelState) -> @json.Json
 
-pub fn encode_node(@trace.TraceNode) -> Json
+pub fn encode_node(@trace.TraceNode) -> @json.Json
 
-pub fn encode_prompt_init(@state.PromptState) -> Json
+pub fn encode_prompt_init(@state.PromptState) -> @json.Json
 
-pub fn encode_tools_changed(Array[@action.PromptToolDefinition]) -> Json
+pub fn encode_tools_changed(Array[@action.PromptToolDefinition]) -> @json.Json
 
 pub fn file_timestamp(Int64) -> String
 
@@ -76,11 +77,12 @@ pub(all) struct LoadedSession {
   cwd : String
 }
 
+#derive(@debug.Debug)
 pub(all) struct SessionPaths {
   session : String
   trace : String
   id : String
-} derive(@debug.Debug)
+}
 
 pub(all) struct SessionWriter {
   path : String

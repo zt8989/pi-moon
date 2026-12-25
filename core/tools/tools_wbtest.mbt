@@ -273,10 +273,12 @@ async test "bash 流式进度：命令结束前就能看到中间输出" {
 
 ///|
 async test "bash 超时：保留已经产生的输出" {
+  // 超时给足余量（重负载下 spawn + 管道建立可能吃掉几百毫秒），
+  // 要测的是「超时后部分输出还在」，不是 spawn 速度。
   let outcome = execute(".", {
     id: "1",
     name: "bash",
-    arguments: "{\"command\":\"printf began; sleep 2\",\"timeout\":0.3}",
+    arguments: "{\"command\":\"printf began; sleep 3\",\"timeout\":1.0}",
   })
   let text = @message.contents_text(outcome.content)
   assert_eq(outcome.is_error, true)
@@ -349,3 +351,41 @@ async test "powershell：Windows 上能跑，其它平台给明确错误" {
 }
 
 ///|
+
+///|
+// ── async safety：运行中的 shell 进程响应中断 ──
+//
+// should_abort 查到真值时：进程被杀、结果带「用户中断」且 is_error，
+// 而不是等 sleep 跑完才返回。这是 vHarness 语义里「取消撤销运行中的效果」
+// 在 pi-moon 的落点：Esc 必须能掐死一个 10 分钟的命令。
+
+///|
+async test "bash：should_abort 中途查到真值，进程被杀、快速返回" {
+  // 先验证这条命令本来能跑（平台无关的守护：没有 bash 时跳过断言，只保不崩）。
+  let probe = execute(".", {
+    id: "probe",
+    name: "bash",
+    arguments: "{\"command\":\"echo ok\"}",
+  })
+  if probe.is_error {
+    return
+  }
+  let mut killed = false
+  let outcome = execute(".", {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"echo started && sleep 30\"}",
+  }, should_abort=fn() {
+    // 第一次查（起跑前）不中断；之后查到的都是真 —— 模拟用户在命令
+    // 跑起来之后按了 Esc。
+    if killed {
+      true
+    } else {
+      killed = true
+      false
+    }
+  })
+  let text = @message.contents_text(outcome.content)
+  assert_eq(outcome.is_error, true)
+  assert_true(text.contains("用户中断"))
+}

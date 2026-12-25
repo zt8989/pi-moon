@@ -1,12 +1,16 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/rpc"
 
+import {
+  "moonbitlang/core/json",
+}
+
 // Values
-pub fn field_bool(Map[String, Json], String) -> Bool?
+pub fn field_bool(Map[String, @json.Json], String) -> Bool?
 
-pub fn field_int(Map[String, Json], String) -> Int32?
+pub fn field_int(Map[String, @json.Json], String) -> Int32?
 
-pub fn field_string(Map[String, Json], String) -> String?
+pub fn field_string(Map[String, @json.Json], String) -> String?
 
 // Errors
 pub suberror RpcError {
@@ -35,9 +39,9 @@ pub struct Session {
 pub fn Session::close(Self) -> Unit
 pub fn Session::is_dead(Self) -> Bool
 pub fn Session::new(Duplex) -> Self
-pub async fn Session::next_message(Self) -> Result[Map[String, Json]?, RpcError]
+pub async fn Session::next_message(Self) -> Result[Map[String, @json.Json]?, RpcError]
 pub fn Session::noise_text(Self) -> String
-pub async fn Session::request(Self, Map[String, Json]) -> Result[Map[String, Json], RpcError]
+pub async fn Session::request(Self, Map[String, @json.Json]) -> Result[Map[String, @json.Json], RpcError]
 
 // Type aliases
 

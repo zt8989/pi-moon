@@ -159,7 +159,7 @@ pub(all) struct TraceTree {
 ///|
 pub fn create_trace_tree(session_id : String) -> TraceTree {
   {
-    nodes: @ihm.HashMap::new(),
+    nodes: @ihm.HashMap::empty(),
     order: [],
     tip_id: None,
     next_seq: 1,
@@ -220,7 +220,7 @@ pub fn append_node(
   }
   let tree : TraceTree = {
     ..tree,
-    nodes: tree.nodes.add(id, node),
+    nodes: tree.nodes.insert(id, node),
     order: tree.order.add([id]),
     next_seq: seq + 1,
     tip_id: if advances_tip(node) {
@@ -275,7 +275,7 @@ pub fn patch_node(
   }
   {
     ..tree,
-    nodes: tree.nodes.add(id, node),
+    nodes: tree.nodes.insert(id, node),
     tip_id: if advances_tip(node) {
       Some(id)
     } else {
@@ -301,7 +301,7 @@ pub fn restore_node(
   }
   {
     ..tree,
-    nodes: tree.nodes.add(node.id, node),
+    nodes: tree.nodes.insert(node.id, node),
     order,
     next_seq: if seq >= tree.next_seq {
       seq + 1
@@ -418,7 +418,7 @@ pub fn trace_stats(tree : TraceTree) -> TraceStats {
   let mut errors = 0
   let mut duration_ms : Int64 = 0L
   // error 按 parent 分桶，再逐个 step 容器汇总。
-  let errors_by_parent : @ihm.HashMap[String, Int32] = @ihm.HashMap::new()
+  let errors_by_parent : @ihm.HashMap[String, Int32] = @ihm.HashMap::empty()
   let mut errors_by_parent = errors_by_parent
   for id in tree.order {
     match tree.nodes.get(id) {
@@ -431,7 +431,7 @@ pub fn trace_stats(tree : TraceTree) -> TraceStats {
             errors = errors + 1
             match node.parent_id {
               Some(parent) =>
-                errors_by_parent = errors_by_parent.add(
+                errors_by_parent = errors_by_parent.insert(
                   parent,
                   errors_by_parent.get(parent).unwrap_or(0) + 1,
                 )

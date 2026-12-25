@@ -183,6 +183,14 @@ pub(all) enum AgentAction {
   TurnEnd
   /// 续跑当前回合（`/continue`）：不插 user 消息，直接开一个新回合。
   TurnContinue
+  /// 用户请求中断（Esc / Ctrl+C）。
+  ///
+  /// 这是**内核可见**的取消事件：effect 侧的 `should_abort` 闭包负责真的掐断
+  /// 网络 / 杀进程，而这条 action 让 reducer 也知道「用户按了停」—— 于是
+  /// `tool.batch.done` 在 aborted 时直接收回合，而不是再起一步 LLM 调用。
+  /// 没有它的话，「工具批次正常跑完 + 用户已经按了 Esc」只能靠 effect 侧
+  /// 再发一条 llm.failed 才能停下来，内核对取消全程失明。
+  AbortRequest
   /// 一次 LLM 调用 + 它触发的工具批次。
   StepStart
   StepEnd(StepEndData)
@@ -321,6 +329,7 @@ pub fn AgentAction::name(self : AgentAction) -> String {
     TurnStart => "turn.start"
     TurnEnd => "turn.end"
     TurnContinue => "turn.continue"
+    AbortRequest => "abort.request"
     StepStart => "step.start"
     StepEnd(_) => "step.end"
     AgentRun(_) => "agent.run"

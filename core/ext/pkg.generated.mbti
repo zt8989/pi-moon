@@ -1,8 +1,9 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/ext"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
   "pi-moon/core/message",
   "pi-moon/core/rpc",
   "pi-moon/core/tools",
@@ -57,7 +58,7 @@ pub async fn prepare_at_startup(String, String, explicit? : Array[String], packa
 
 pub async fn prepare_host_paths(String, String, String) -> HostPaths raise HostError
 
-pub async fn resolve_pi_modules(String) -> String?
+pub async fn resolve_pi_modules(String, env? : Map[String, String]) -> String?
 
 pub let sandbox_version : String
 
@@ -72,23 +73,26 @@ pub suberror HostError {
 pub fn HostError::to_string(Self) -> String
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct ExtEntry {
   source : ExtSource
   step : ExtStep
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ExtOrigin {
   User
   Project
   Explicit
   Package(String, String)
-} derive(Eq, @debug.Debug)
+}
 pub fn ExtOrigin::to_string(Self) -> String
 
+#derive(@debug.Debug)
 pub(all) struct ExtPlan {
   entries : Array[ExtEntry]
   diagnostics : Array[String]
-} derive(@debug.Debug)
+}
 pub fn ExtPlan::loaded(Self) -> Array[ExtEntry]
 pub fn ExtPlan::skipped(Self) -> Array[ExtEntry]
 
@@ -97,7 +101,7 @@ pub(all) struct ExtRuntime {
 }
 pub async fn ExtRuntime::call_tool(Self, @message.ToolCall) -> @tools.ToolOutcome
 pub fn ExtRuntime::close(Self) -> Unit
-pub async fn ExtRuntime::emit(Self, String, Json) -> Unit
+pub async fn ExtRuntime::emit(Self, String, @json.Json) -> Unit
 pub fn ExtRuntime::is_empty(Self) -> Bool
 pub fn ExtRuntime::listens(Self, String) -> Bool
 pub fn ExtRuntime::new() -> Self
@@ -118,38 +122,42 @@ pub(all) struct ExtSession {
 }
 pub async fn ExtSession::call(Self, @message.ToolCall) -> @tools.ToolOutcome raise HostError
 pub fn ExtSession::close(Self) -> Unit
-pub async fn ExtSession::emit(Self, String, Json) -> Unit raise HostError
+pub async fn ExtSession::emit(Self, String, @json.Json) -> Unit raise HostError
 pub fn ExtSession::noise_text(Self) -> String
 pub async fn ExtSession::start(HostPaths, ExtSource, String) -> Self raise HostError
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ExtSkip {
   NodeDependency(String)
   UnresolvedImport(String)
   MissingEntry
   Unreadable(String)
   NoCompiler
-} derive(Eq, @debug.Debug)
+}
 pub fn ExtSkip::to_string(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ExtSource {
   name : String
   path : String
   dir : String
   origin : ExtOrigin
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ExtStep {
   Cached(cache_key~ : String, path~ : String)
   Compile(cache_key~ : String, path~ : String, source~ : String)
   Skip(reason~ : ExtSkip)
-} derive(Eq, @debug.Debug)
+}
 pub fn ExtStep::to_string(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ExtToolDefinition {
   name : String
   description : String
   parameters : String
-} derive(Eq, @debug.Debug)
+}
 
 pub(all) struct HostLoad {
   tools : Array[String]
@@ -173,11 +181,12 @@ pub(all) struct HostPaths {
 }
 pub fn HostPaths::bun_missing(Self) -> Bool
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PackageExtension {
   package : String
   dir : String
   entry : String
-} derive(Eq, @debug.Debug)
+}
 
 pub(all) struct StartupExt {
   names : Array[String]

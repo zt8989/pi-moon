@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "pi-moon/core/compact"
 
 import {
@@ -50,27 +50,30 @@ pub fn turn_prefix_prompt(Array[@message.Message]) -> String
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) enum CompactReason {
   Manual
   Threshold
   Overflow
-} derive(Eq, @debug.Debug)
+}
 pub fn CompactReason::name(Self) -> String
 pub fn CompactReason::text(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CutPlan {
   summarized : Array[@message.Message]
   turn_prefix : Array[@message.Message]
   kept : Array[@message.Message]
   is_split_turn : Bool
   tokens_before : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Settings {
   enabled : Bool
   reserve_tokens : Int32
   keep_recent_tokens : Int32
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 
