@@ -1,4 +1,8 @@
 // Web UI 服务端 —— 见 webui_html.mbt 头注释（协议总览）。
+//
+// chat-demo 页面上线后路由分两套：
+//   /chat/** 与 /anthropic/v1/*、/models → webpage.mbt / webpage_*.mbt（页面 + 协议桥）
+//   /、/events、/api/*                   → 旧单文件页面（webui_html.mbt，逐步退役）
 
 fn web_push(shared : WebShared, json : String) -> Unit {
   shared.events.val.push(json)
@@ -34,12 +38,14 @@ async fn run_webui(
   let shared : WebShared = {
     abort,
     events: @ref.Ref([]),
+    bridge_events: @ref.Ref([]),
     base: @ref.Ref(0),
     dirty: @ref.Ref(false),
   }
   let writer : @ref.Ref[@session.SessionWriter?] = @ref.Ref(writer0)
-  // action 流 → SSE 事件；顺带标记「会话文件脏了」。
+  // action 流 → SSE 事件 + 桥队列；顺带标记「会话文件脏了」。
   agent.observe(action => {
+    shared.bridge_events.val.push(action)
     match web_event(action, @sys.now()) {
       Some(json) => web_push(shared, json)
       None => ()
@@ -140,8 +146,8 @@ async fn run_webui(
 ///|
 /// 读 POST body（带 Content-Length 时精确读，否则读到 EOF）。
 async fn web_body(body : &@io.Reader) -> String {
-  body.read_all().text() catch {
-    err => "JSON 解析失败：" + err.to_string()
+  @utf8.decode_lossy(body.read_all().binary() catch { _ => b"" }) catch {
+    _ => "JSON 解析失败"
   }
 }
 
@@ -163,8 +169,72 @@ async fn web_handle(
   let path = request.path
   let method = match request.meth {
     @http.Get => "GET"
-    _ => "POST"
+    @http.Head => "HEAD"
+    @http.Post => "POST"
+    @http.Delete => "DELETE"
+    @http.Put => "PUT"
+    _ => "OTHER"
   }
+  // ── chat-demo 页面 + 协议桥（新 Web UI）──
+  // 先试页面静态文件（/chat 前缀），再试协议桥路径；都没命中落到旧路由。
+  let served = try {
+    webpage_serve(conn, method, path)
+  } catch {
+    _ => true
+  }
+  if served {
+    return
+  }
+  let headers = request.headers
+  if path == "/models" {
+    if method == "GET" {
+      bridge_models(conn, agent, config) catch { _ => () }
+      return
+    }
+    bridge_fail(conn, 405, "Method Not Allowed", "GET /models")
+    return
+  }
+  if path == "/anthropic/v1/messages" {
+    if method == "POST" {
+      let body_bytes = body.read_all().binary() catch { _ => b"" }
+      bridge_messages(conn, agent, shared, skills, headers, body_bytes) catch {
+        _ => ()
+      }
+      return
+    }
+    bridge_fail(conn, 405, "Method Not Allowed", "POST /anthropic/v1/messages")
+    return
+  }
+  if path == "/anthropic/v1/files" {
+    if method == "POST" {
+      let body_bytes = body.read_all().binary() catch { _ => b"" }
+      let ctype = header_get(headers, "content-type").unwrap_or("")
+      bridge_file_upload(conn, ctype, body_bytes) catch { _ => () }
+      return
+    }
+    bridge_fail(conn, 405, "Method Not Allowed", "POST /anthropic/v1/files")
+    return
+  }
+  if path.has_prefix("/anthropic/v1/files/") {
+    if method == "DELETE" {
+      bridge_file_delete(conn, path["/anthropic/v1/files/".length():].to_string()) catch {
+        _ => ()
+      }
+      return
+    }
+    bridge_fail(conn, 405, "Method Not Allowed", "DELETE /anthropic/v1/files/{id}")
+    return
+  }
+  if path == "/v1/tools/asr" || path == "/v1/tools/tts" {
+    bridge_fail(
+      conn,
+      501,
+      "Not Implemented",
+      "语音输入 / 朗读暂不可用：pi-moon 的 Web UI 还没有接语音模型。",
+    )
+    return
+  }
+  // ── 旧单文件页面（逐步退役）──
   if method == "GET" && (path == "/" || path.has_prefix("/?")) {
     conn.send_response(200, "OK", extra_headers={
       "Content-Type": "text/html; charset=utf-8",

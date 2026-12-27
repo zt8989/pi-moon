@@ -28,6 +28,9 @@ struct WebShared {
   /// SSE 事件队列（已序列化的 JSON 字符串）；`base` 是队首的绝对序号，
   /// 消费方的 cursor 用绝对序号对比，砍前半不影响正确性。
   events : @ref.Ref[Array[String]]
+  /// 协议桥（/messages）正在等待的 action 队列：observer 同步 push，
+  /// 桥在响应连接里逐条取出翻译成 Anthropic SSE。
+  bridge_events : @ref.Ref[Array[@action.AgentAction]]
   base : @ref.Ref[Int]
   /// 会话文件需要落盘（TurnEnd / 工具结果之后置真，落盘器消费）。
   dirty : @ref.Ref[Bool]
