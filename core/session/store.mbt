@@ -910,8 +910,7 @@ pub fn encode_cwd(cwd : String) -> String {
   "--" +
   text
   .replace_all(old="/", new="-")
-  .replace_all(old=":", new="-")
-  .replace_all(old=" ", new="-") +
+  .replace_all(old=":", new="-") +
   "--"
 }
 

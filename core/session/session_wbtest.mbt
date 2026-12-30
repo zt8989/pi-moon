@@ -539,3 +539,9 @@ async test "UI 事件不落盘：随便翻页滚动，flush 前后文件一个�
   assert_eq(line_count(path), session_lines)
   remove_file(path)
 }
+
+///|
+test "Q2：encode_cwd 与 pi 逐字符一致 —— 空格不再替换" {
+  assert_eq(encode_cwd("/a/b c"), "--a-b c--")
+  assert_eq(encode_cwd("/home/u/.guard-proj"), "--home-u-.guard-proj--")
+}

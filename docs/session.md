@@ -17,7 +17,7 @@ trace JSONL 的格式直接作为 session 文件格式，独立的 trace 层级�
       2026-10-25T05-42-16-901Z_<UUIDv7>.jsonl   header + 装载段 + 轨迹 + 消息 + 压缩 + 投影
 ```
 
-- **cwd 编码**：`/`、\、`:`、空格全换成 `-`，与 pi 的 `encodeCwd` 同一规则；
+- **cwd 编码**：`/`、`\`、`:` 换成 `-`（开头 `/` 去掉、两头包 `--`），与 pi 的 `encodeCwd` 逐字符同一规则；
 - **文件名**：`<ISO 时间戳（`:`→`-`）>_<id>.jsonl`；id 是 UUIDv7（时间有序）；
 - **append-only**：历史行永不重写。会话内容的覆盖靠投影（见下文
   `session get` / `session patch`）；
