@@ -4,14 +4,15 @@
 **messages / 轨迹树 / prompt / model** 原样装回去。没有它，`pi-moon` 每次
 `-p` 都是一次性的；有了它，才有了「上次聊到哪了」。
 
-## 盘上布局：只有一份文件，trace 即事实来源
+## 盘上布局：只有一份文件，session 即事实来源
 
 pi 的会话兼容布局（sessions/ + traces/ 两份同构文件）已删：同一个会话
-**只有一份文件**，在 traces/ 目录下，它是唯一的事实来源 ——
+**只有一份文件**，在 sessions/ 目录下，它是唯一的事实来源 ——
+trace JSONL 的格式直接作为 session 文件格式，独立的 trace 层级已消失
 
 ```text
 <agent dir>/                                    （默认 ~/.pi-moon，pi-moon 自己的配置根）
-  traces/
+  sessions/
     --<cwd 编码>--/                             C:\Users\me\proj → --C--Users-me-proj--
       2026-10-25T05-42-16-901Z_<UUIDv7>.jsonl   header + 装载段 + 轨迹 + 消息 + 压缩 + 投影
 ```
@@ -19,7 +20,15 @@ pi 的会话兼容布局（sessions/ + traces/ 两份同构文件）已删：同
 - **cwd 编码**：`/`、\、`:`、空格全换成 `-`，与 pi 的 `encodeCwd` 同一规则；
 - **文件名**：`<ISO 时间戳（`:`→`-`）>_<id>.jsonl`；id 是 UUIDv7（时间有序）；
 - **append-only**：历史行永不重写。会话内容的覆盖靠投影（见下文
-  `session get` / `session patch`）。
+  `session get` / `session patch`）；
+- **旧 traces/ 不迁移（owner 决定）**：`sessions/` 全新开始；旧的
+  `~/.pi-moon/traces/`（及更早的 `~/.pi/agent/traces/`）原地不动、默认不读。
+  按 id 解析只找 `sessions/`，旧文件唯一可达方式是显式路径
+  `--session ~/.pi-moon/traces/<cwd 编码>/<文件>.jsonl`（恢复后继续在原文件
+  追加）；
+- **`PI_CODING_AGENT_DIR` 指向 pi 目录的提醒**：兼容保留的回落会把 pi-moon
+  的会话文件写进 pi 的 `sessions/`，pi 的 `/resume` 会列出它们 —— 不想污染
+  就别设它，或设 `PI_MOON_AGENT_DIR`。
 
 ### 文件里有什么
 
@@ -112,7 +121,7 @@ CLI 在**一个回合跑完**后 flush 一次（以及启动装载后、退出�
   退出前各 flush 一次（界面上不会出现「聊了半天文件里只有第一句」）。
 - 一回合内崩溃会丢这一回合（包括它的工具调用），但不会丢掉更早的历史；
 - `SessionWriter` 是**值类型**：`flush` 返回新的 writer + 游标，调用方把
-  `TracePersisted(cursor)` 送回环上。写失败保留旧游标，下一次再重试。
+  `SessionPersisted(cursor)` 送回环上。写失败保留旧游标，下一次再重试。
 
 ```text
 一个回合结束
@@ -123,7 +132,7 @@ SessionWriter::flush(state)
               → prompt.init / tools.changed → model.init → add / close
    │
    ▼
-(新 writer, 游标) → dispatch TracePersisted(游标)
+(新 writer, 游标) → dispatch SessionPersisted(游标)
 ```
 
 ## 恢复
@@ -156,7 +165,7 @@ moon run cmd/pi-moon -- -s logs/today.jsonl -p "继续"
 # 按 id 恢复（退出提示给的那条命令；先在 cwd 目录扫，找不到再扫其它目录）
 pi-moon --session 01a17290-d39e-7e4f-a66a-1f3668ba612c
 
-# 恢复 traces 目录里最新的那份
+# 恢复 sessions 目录里最新的那份
 moon run cmd/pi-moon -- -c -p "刚才说到哪了？"
 
 # 多轮 TUI（/exit 退出，/continue 续跑当前回合，/resume 开会话面板）
@@ -175,7 +184,7 @@ Enter 后用 `SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体�
 stderr 会打出这一次用的是哪个文件、恢复了多少：
 
 ```text
-[session] 恢复 ~/.pi-moon/traces/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
+[session] 恢复 ~/.pi-moon/sessions/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
 [workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=read,bash,...  session=...  按 Ctrl-C 中断
 ```
 

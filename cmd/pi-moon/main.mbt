@@ -41,7 +41,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "                             与 <cwd>/.pi/skills）\n" +
   "      --show-tool-progress 把工具输出（取最后一行）实时打到 stderr\n" +
   "  -s, --session <file|id>  会话文件路径或会话 id（存在则恢复，否则新建）\n" +
-  "  -c, --continue           恢复 traces 目录里最新的会话\n" +
+  "  -c, --continue           恢复 sessions 目录里最新的会话\n" +
   "      --no-session         不落盘 / 不恢复\n" +
   "  -i, --interactive        Web UI（默认交互模式；浏览器打开提示的地址）\n" +
   "                             TUI 里 /tools 换工具，/compact 压缩上下文，/exit 退出\n" +
@@ -485,7 +485,7 @@ fn initial_state(
   system_prompt : String,
   tool_names : Array[String],
   session_id : String,
-  trace_path : String,
+  session_path : String,
 ) -> @state.AgentState {
   let cwd = match @env.current_dir() {
     Some(cwd) => cwd
@@ -502,7 +502,7 @@ fn initial_state(
     llm_timeout_ms: idle_timeout_ms.to_int64(),
     session_id,
     cwd,
-    trace_path,
+    session_path,
     trace: None,
   })
 }
@@ -540,16 +540,16 @@ async fn seed(
 ///|
 /// 会话目录：与 pi 的配置目录放在一起（`<agent dir>/sessions`）。
 fn session_directory(config : @provider.PiConfig) -> String {
-  config.agent_dir + "/traces"
+  config.agent_dir + "/sessions"
 }
 
 ///|
-/// 本次用哪份会话（traces 目录下的唯一事实来源文件）：
+/// 本次用哪份会话（sessions 目录下的唯一事实来源文件）：
 ///
 /// - `--no-session` → None（不读不写）
 /// - `--session <路径或id>` → 恢复（路径直接用；id 先在 cwd 目录扫，再扫其它目录）
 /// - `--continue` → cwd 目录里最新的那份；没有则新建
-/// - 其余 → 新建（`<ISO 时间戳>_<id>.jsonl`，sessions/ 与 traces/ 各一份）
+/// - 其余 → 新建（`<ISO 时间戳>_<id>.jsonl`，sessions/ 下唯一一份）
 async fn resolve_session_paths(
   config : @provider.PiConfig,
   args : CliArgs,
@@ -563,7 +563,7 @@ async fn resolve_session_paths(
       // 先当路径：给的是文件路径就直接用（老习惯不变）。
       if (@sys.exists(target) catch { _ => false }) {
         let id = @session.session_id_from_path(target)
-        return Some({ trace: target, id, })
+        return Some({ file: target, id, })
       }
       // 再当 id：找不到给明确错误（pi 同样拒绝静默换会话）。
       Some(@session.resolve_session_paths(config.agent_dir, cwd, target))
@@ -577,7 +577,7 @@ async fn resolve_session_paths(
         match @session.latest_session(directory) {
           Some(path) => {
             let id = @session.session_id_from_path(path)
-            Some({ trace: path, id, })
+            Some({ file: path, id, })
           }
           None => Some(@session.new_session_paths(config.agent_dir, cwd, @sys.now()))
         }
@@ -588,7 +588,7 @@ async fn resolve_session_paths(
 }
 
 ///|
-/// 把当前 state 里还没落盘的部分追加进会话文件，并把 `TracePersisted` 送回环。
+/// 把当前 state 里还没落盘的部分追加进会话文件，并把 `SessionPersisted` 送回环。
 ///
 /// 写失败只报一次到 stderr：游标保留在旧 writer 里，下一次 turn 再重试，
 /// 不让磁盘问题打断对话。
@@ -605,7 +605,7 @@ async fn persist(
           return Some(writer)
         }
       }
-      agent.send(@action.TracePersisted(cursor)) catch {
+      agent.send(@action.SessionPersisted(cursor)) catch {
         _ => ()
       }
       Some(next)
@@ -1096,7 +1096,7 @@ async fn run(args : CliArgs) -> Unit {
   let fallback_model = resolved_model_spec(resolved)
   let loaded = match paths {
     Some(paths) =>
-      @session.load_session(paths.trace, session_id) catch {
+      @session.load_session(paths.file, session_id) catch {
         err => {
           eprintln("[session] " + err.to_string())
           None
@@ -1239,7 +1239,7 @@ async fn run(args : CliArgs) -> Unit {
       active_tool_names,
       session_id,
       match paths {
-        Some(paths) => paths.trace
+        Some(paths) => paths.file
         None => ""
       },
     ),
@@ -1279,9 +1279,9 @@ async fn run(args : CliArgs) -> Unit {
       Some(
         match loaded {
           Some(loaded) =>
-            @session.SessionWriter::restored(paths.trace, loaded)
+            @session.SessionWriter::restored(paths.file, loaded)
           None =>
-            @session.SessionWriter::new(paths.trace, session_id)
+            @session.SessionWriter::new(paths.file, session_id)
         },
       )
     None => None
@@ -1306,7 +1306,7 @@ async fn run(args : CliArgs) -> Unit {
       }
       eprintln(
         "[session] 恢复 " +
-        paths.unwrap_or({ trace: "(内存)", id: session_id, }).trace +
+        paths.unwrap_or({ file: "(内存)", id: session_id, }).file +
         "（" +
         loaded.messages.length().to_string() +
         " 条消息 / " +
@@ -1466,7 +1466,7 @@ async fn runtime_failure(error : String) -> Unit {
 
 // ─── session get / session patch ─────────────────────────────────────────────
 //
-// 对自身会话的查看与修改。事实来源是 traces/ 下的 JSONL；get 把它回放成
+// 对自身会话的查看与修改。事实来源是 sessions/ 下的会话 JSONL；get 把它回放成
 // 带 ref 的 transcript 中间态，patch 以 ref 定位原始记录、追加投影
 // （append-only），追加前先做完整性校验，不过就不写。
 
@@ -1484,7 +1484,7 @@ async fn session_file_of(
     None => "."
   }
   let paths = @session.resolve_session_paths(agent_dir, cwd, target)
-  paths.trace
+  paths.file
 }
 
 ///|
@@ -1523,21 +1523,8 @@ async fn session_agent_dir(argv : Array[String]) -> String {
   if !explicit.is_empty() {
     return explicit
   }
-  let env = @env.get_env_vars()
-  // 与 resolve_agent_dir 同一覆盖顺序：PI_MOON_AGENT_DIR > PI_CODING_AGENT_DIR
-  // > ~/.pi-moon。
-  match env.get("PI_MOON_AGENT_DIR") {
-    Some(dir) => if !dir.is_empty() { return dir }
-    None => ()
-  }
-  match env.get("PI_CODING_AGENT_DIR") {
-    Some(dir) => if !dir.is_empty() { return dir }
-    None => ()
-  }
-  match env.get("HOME") {
-    Some(home) => home + "/.pi-moon"
-    None => "~/.pi-moon"
-  }
+  // 与 resolve_agent_dir 同一覆盖顺序（USERPROFILE 也查，Windows 下不漂移）。
+  @provider.resolve_agent_dir(@env.get_env_vars())
 }
 
 ///|

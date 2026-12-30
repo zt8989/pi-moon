@@ -447,7 +447,7 @@ async fn run_routing(
       llm_timeout_ms: 120000L,
       session_id: "s-route",
       cwd: "_build/rtools-e2e",
-      trace_path: "",
+      session_path: "",
       trace: None,
     }),
     routing_table(names),
@@ -539,7 +539,7 @@ async test "整环：send(用户消息) → 工具经 RPC 执行 → tool.batch.
       llm_timeout_ms: 120000L,
       session_id: "s-loop",
       cwd: ".",
-      trace_path: "",
+      session_path: "",
       trace: None,
     }),
     {
@@ -713,7 +713,7 @@ async test "tools.changed：换集后执行侧立刻生效，远程吃同一套�
       llm_timeout_ms: 120000L,
       session_id: "s-switch",
       cwd: ".",
-      trace_path: "",
+      session_path: "",
       trace: None,
     }),
     {
@@ -907,7 +907,7 @@ async test "整环故障：宿主报 fatal，当前调用折错误、环到 idle
       llm_timeout_ms: 120000L,
       session_id: "s-fatal",
       cwd: ".",
-      trace_path: "",
+      session_path: "",
       trace: None,
     }),
     failure_table(
@@ -981,7 +981,7 @@ async test "整环故障：宿主断线后，远程失败而本地与扩展工�
       llm_timeout_ms: 120000L,
       session_id: "s-drop",
       cwd: "_build/rtools-e2e",
-      trace_path: "",
+      session_path: "",
       trace: None,
     }),
     failure_table(

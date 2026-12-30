@@ -1192,7 +1192,7 @@ pub fn transition(
       }
     }
     // ── 落盘游标 ──
-    @action.TracePersisted(up_to_seq) =>
+    @action.SessionPersisted(up_to_seq) =>
       {
         ..state,
         persisted_seq: if up_to_seq > state.persisted_seq {
@@ -1220,7 +1220,7 @@ pub fn transition(
         llm_timeout_ms: state.llm_timeout_ms,
         session_id: data.trace.session_id,
         cwd: state.cwd,
-        trace_path: state.trace_path,
+        session_path: state.session_path,
         trace: Some(@trace.recompute_tip(data.trace)),
       })
       let restored = {
@@ -1270,9 +1270,9 @@ pub fn transition(
         Some(id) => id
         None => state.trace.session_id
       }
-      let trace_path = match data.trace_path {
+      let session_path = match data.session_path {
         Some(path) => path
-        None => state.trace_path
+        None => state.session_path
       }
       let tool_names : Array[String] = []
       for tool in state.prompt.tools {
@@ -1289,7 +1289,7 @@ pub fn transition(
         llm_timeout_ms: state.llm_timeout_ms,
         session_id,
         cwd: state.cwd,
-        trace_path,
+        session_path,
         trace: None,
       }
       let fresh = @state.create_initial_state(options)

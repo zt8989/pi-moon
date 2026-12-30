@@ -398,7 +398,7 @@ async test "M6：压缩 flush 时投影被烘进 compact（真实时序：patch 
   }
   let compacted_state = {
     ..state,
-    trace_path: path,
+    session_path: path,
     compaction_epoch: 1,
     messages: compacted_messages,
   }
@@ -469,7 +469,7 @@ async test "M6：delete / insert_after 投影过压缩不丢失（真实压缩�
   }
   let compacted_state = {
     ..state,
-    trace_path: path,
+    session_path: path,
     compaction_epoch: 1,
     messages: compacted_messages,
   }

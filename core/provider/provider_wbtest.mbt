@@ -241,7 +241,7 @@ test "请求体：system 在前、工具与思考参数按 compat 发" {
     llm_timeout_ms: 120000L,
     session_id: "s1",
     cwd: "/tmp",
-    trace_path: "",
+    session_path: "",
     trace: None,
   })
   let (state, _) = @loop.reduce(
@@ -468,7 +468,7 @@ async test "run_tools 把 bash 的中间输出变成 ToolProgress" {
     llm_timeout_ms: 120000L,
     session_id: "s-tools",
     cwd: ".",
-    trace_path: "",
+    session_path: "",
     trace: None,
   })
   let (state, _) = @loop.reduce(
@@ -622,7 +622,7 @@ async test "外部工具：按名字路由，事件两头都发，内置工具�
     llm_timeout_ms: 120000L,
     session_id: "s-ext",
     cwd: ".",
-    trace_path: "",
+    session_path: "",
     trace: None,
   })
   let (state, _) = @loop.reduce(

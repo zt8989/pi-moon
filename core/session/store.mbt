@@ -1,8 +1,8 @@
 // 会话文件：JSONL 追加写 + 回放。
 //
-// 布局：只有一份文件 —— traces/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl，
+// 布局：只有一份文件 —— sessions/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl，
 // 它是会话的唯一事实来源（header + 装载段 + add/close + 消息 + 压缩 + 投影）。
-// pi 的 sessions/ + traces/ 双文件兼容布局已删（见 docs/session.md）。
+// trace JSONL 的格式就是 session 文件格式；独立的 trace 层级已消失。
 //
 // 写入是**增量**的：轨迹节点只在第一次出现时写一条完整的 `add`，之后闭合只
 // 补一条 `close`；消息按条数游标追加。所以同一段对话重复 flush 不会重复写。
@@ -21,7 +21,7 @@ pub(all) struct LoadedSession {
   /// 中途 `tools.changed` 过的话，这里是**当前**工具集；没有就是 None。
   tools : Array[@action.PromptToolDefinition]?
   model : @action.ModelSpec?
-  /// 已经 `add` 过的最大节点序号（`TracePersisted` 的游标）。
+  /// 已经 `add` 过的最大节点序号（`SessionPersisted` 的游标）。
   persisted_seq : Int32
   /// 会话 id（header 行的 `id`；旧格式文件没有 header，回退调用方传进来的那个）。
   session_id : String
@@ -33,12 +33,13 @@ pub(all) struct LoadedSession {
 /// 追加写句柄。游标都在这里，不放 state：它们是「盘上写到哪了」的事实，
 /// 不是 reducer 的状态。
 ///
-/// 布局：**只有一份文件** —— `traces/--<cwd>--/<时间戳>_<id>.jsonl`，
+/// 布局：**只有一份文件** —— `sessions/--<cwd>--/<时间戳>_<id>.jsonl`，
 /// 它是会话的唯一事实来源（header + 装载段 + 轨迹 add/close + 消息 + 压缩 +
-/// 投影）。旧的 sessions/ + traces/ 两份文件布局已删（pi 会话兼容一并去除）。
+/// 投影）。trace JSONL 的格式直接作为 session 文件格式；独立的 trace 层级
+/// 已消失（owner 指令：session 文件 = 原 trace 文件）。
 pub(all) struct SessionWriter {
-  /// 轨迹文件（事实来源，唯一一份）。
-  trace_path : String
+  /// 会话文件（事实来源，唯一一份）。
+  file : String
   /// 会话 id（header 里写的就是它）。
   session_id : String
   /// header 是否写过（每个文件只写一次；恢复旧文件时不重写）。
@@ -60,11 +61,11 @@ pub(all) struct SessionWriter {
 
 ///|
 pub fn SessionWriter::new(
-  trace_path : String,
+  file : String,
   session_id : String,
 ) -> SessionWriter {
   {
-    trace_path,
+    file,
     session_id,
     header_written: false,
     message_cursor: 0,
@@ -81,7 +82,7 @@ pub fn SessionWriter::new(
 ///|
 /// 接上一个已有会话继续写：游标从文件里读到的位置开始，避免重写历史。
 pub fn SessionWriter::restored(
-  trace_path : String,
+  file : String,
   loaded : LoadedSession,
 ) -> SessionWriter {
   let mut open_nodes = @ihm.HashMap::empty()
@@ -95,7 +96,7 @@ pub fn SessionWriter::restored(
     }
   }
   {
-    trace_path,
+    file,
     session_id: loaded.session_id,
     // 恢复旧文件：header 已经在盘上，不重写。
     header_written: true,
@@ -207,7 +208,7 @@ fn session_header(session_id : String, cwd : String, ms : Int64) -> String {
 
 ///|
 /// 把「还没落盘的部分」追加进轨迹文件（唯一事实来源），返回新的
-/// `TracePersisted` 游标。
+/// `SessionPersisted` 游标。
 ///
 /// 写入前会按需建父目录。重复调用是安全的：没有新内容就一行也不写。
 /// **append-only**：历史行永不重写；会话内容的覆盖靠 `project` 投影记录。
@@ -243,7 +244,7 @@ pub async fn SessionWriter::flush(
   // 序列 —— 否则压缩会把投影静默抹掉（回放遇到 compact 会清空 refs）。
   if state.compaction_epoch != compaction_epoch {
     lines.push(
-      encode_compaction(projection_merged(self.trace_path, state.messages)).stringify(),
+      encode_compaction(projection_merged(self.file, state.messages)).stringify(),
     )
     compaction_epoch = state.compaction_epoch
     message_cursor = state.messages.length()
@@ -307,7 +308,7 @@ pub async fn SessionWriter::flush(
     trace_model_key,
   }
   if !lines.is_empty() {
-    append_file(self.trace_path, lines)
+    append_file(self.file, lines)
   }
   (next, node_cursor)
 }
@@ -335,7 +336,7 @@ fn now_unix_ms() -> Int64 {
 ///    不再说「session get 能看到」—— compact 之后这些 project 行在回放中被
 ///    跳过，确实看不到了。
 async fn projection_merged(
-  trace_path : String,
+  file : String,
   messages : Array[@message.Message],
 ) -> Array[@message.Message] {
   if messages.is_empty() {
@@ -350,11 +351,11 @@ async fn projection_merged(
     return messages
   }
   let kept_length = messages.length() - kept_start
-  let exists = @sys.exists(trace_path) catch { _ => false }
+  let exists = @sys.exists(file) catch { _ => false }
   if !exists {
     return messages
   }
-  let text = @sys.read_text_lossy(trace_path) catch {
+  let text = @sys.read_text_lossy(file) catch {
     _ => return messages
   }
   let acc = replay_file(text, "")
@@ -874,7 +875,7 @@ pub async fn load_session(path : String, session_id : String) -> LoadedSession? 
 }
 /// 目录里最新的一个会话文件（`--continue` 用）。
 ///
-/// 文件名以毫秒时间戳开头，所以字典序 = 时间序。
+/// 文件名以定长 ISO 时间戳开头，所以字典序 = 时间序。
 pub async fn latest_session(directory : String) -> String? {
   let entries = @sys.readdir(directory) catch { _ => return None }
   let mut best : String? = None
@@ -900,7 +901,7 @@ pub async fn latest_session(directory : String) -> String? {
 
 ///|
 /// 工作目录 → 目录名（与 pi 的 `encodeCwd` 同一规则）：
-/// `C:\Users\me\proj` → `--C-Users-me-proj--`。traces/ 目录名用。
+/// `C:\Users\me\proj` → `--C--Users-me-proj--`（与 pi 的 encodeCwd 同一规则）。sessions/ 目录名用。
 pub fn encode_cwd(cwd : String) -> String {
   let mut text = cwd.replace_all(old="\\", new="/")
   if text.has_prefix("/") {
@@ -1067,17 +1068,16 @@ pub fn new_session_id(now_ms : Int64) -> String {
 }
 
 ///|
-/// 会话文件的目录布局：**只有 traces 一份** ——
+/// 会话文件的目录布局（与 pi 对齐 —— session 文件就是原 trace JSONL，
+/// 独立的 trace 层级已消失）：
 ///
 /// ```text
 /// <agent dir>/
-///   traces/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl     唯一事实来源
+///   sessions/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl     唯一事实来源
 /// ```
-///
-/// 旧的 sessions/ + traces/ 两份同构布局（pi 兼容）已删。
 pub(all) struct SessionPaths {
-  /// 会话文件（事实来源）。
-  trace : String
+  /// 会话文件路径（事实来源）。
+  file : String
   /// 会话 id（文件名用它）。
   id : String
 } derive(Debug)
@@ -1092,7 +1092,7 @@ pub fn new_session_paths(
   let id = new_session_id(now_ms)
   let encoded = encode_cwd(cwd)
   let name = session_file_name(id, now_ms)
-  { trace: agent_dir + "/traces/" + encoded + "/" + name, id, }
+  { file: agent_dir + "/sessions/" + encoded + "/" + name, id, }
 }
 
 ///|
@@ -1104,20 +1104,20 @@ pub async fn resolve_session_paths(
   id : String,
 ) -> SessionPaths raise SessionError {
   let encoded = encode_cwd(cwd)
-  let traces_root = agent_dir + "/traces"
-  let trace_file = match
-    (find_file_by_id(traces_root + "/" + encoded, id) catch { _ => None }) {
+  let sessions_root = agent_dir + "/sessions"
+  let session_file = match
+    (find_file_by_id(sessions_root + "/" + encoded, id) catch { _ => None }) {
     Some(path) => Some(path)
     None => {
       // cwd 目录里没有：扫其它 --<cwd>-- 目录（找不到要出声，见 load 侧）。
-      let entries = @sys.readdir(traces_root) catch {
+      let entries = @sys.readdir(sessions_root) catch {
         _ => []
       }
       let mut hit : String? = None
       for directory in entries {
         if directory.has_prefix("--") && directory.has_suffix("--") {
           match
-            (find_file_by_id(traces_root + "/" + directory, id) catch {
+            (find_file_by_id(sessions_root + "/" + directory, id) catch {
               _ => None
             }) {
             Some(path) => {
@@ -1131,8 +1131,8 @@ pub async fn resolve_session_paths(
       hit
     }
   }
-  match trace_file {
-    Some(path) => { trace: path, id, }
+  match session_file {
+    Some(path) => { file: path, id, }
     None =>
       // 没有就报错（调用方决定是报错还是当新会话）。
       raise SessionError::NotFound(id~)

@@ -42,7 +42,7 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 - **流式工具输出**：shell 命令边跑边读，`ToolProgress` 每 100ms 回到环上；
   `--show-tool-progress` 能在 stderr 直接看到中间输出；
 - **会话落盘 / 恢复**：单文件布局 ——
-  `traces/--<cwd>--/<ISO 时间戳>_<UUIDv7>.jsonl`（唯一事实来源：header + 消息 +
+  `sessions/--<cwd>--/<ISO 时间戳>_<UUIDv7>.jsonl`（唯一事实来源：header + 消息 +
   装载段 + add/close 轨迹 + 投影）；退出提示
   `To resume this session: pi-moon --session <id>`，`-s` / `-c` / `--session <id>` 恢复
   （见 [docs/session.md](docs/session.md)）；

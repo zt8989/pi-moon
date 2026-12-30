@@ -30,7 +30,7 @@ fn initial(session_id : String, max_turns : Int32?) -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id,
     cwd: ".",
-    trace_path: "",
+    session_path: "",
     trace: None,
   })
 }

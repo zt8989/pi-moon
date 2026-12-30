@@ -43,7 +43,7 @@ pub(all) enum AgentAction {
   ToolProgress(ToolProgressData)
   ToolResult(@message.ToolResultPart)
   ToolBatchDone(Int32)
-  TracePersisted(Int32)
+  SessionPersisted(Int32)
   ToolsChanged(Array[PromptToolDefinition])
   SessionRestored(SessionRestoredData)
   ConversationReset(ConversationResetData)
@@ -73,7 +73,7 @@ pub(all) struct CompactFailedData {
 #derive(Eq, @debug.Debug)
 pub(all) struct ConversationResetData {
   session_id : String?
-  trace_path : String?
+  session_path : String?
 }
 
 #derive(Eq, @debug.Debug)

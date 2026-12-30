@@ -1,4 +1,4 @@
-// transcript：会话事实来源文件（traces/ 下的 JSONL）→ 中间态 JSON。
+// transcript：会话事实来源文件（sessions/ 下的会话 JSONL）→ 中间态 JSON。
 //
 // `session get` 把 JSONL 回放成 transcript：一个条目数组，每条带 `ref`
 // 指回原始文件的具体行 —— 它**不是**最终交给 LLM 的请求体，而是中间态：

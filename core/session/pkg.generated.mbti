@@ -134,12 +134,12 @@ type ReplayAcc
 
 #derive(@debug.Debug)
 pub(all) struct SessionPaths {
-  trace : String
+  file : String
   id : String
 }
 
 pub(all) struct SessionWriter {
-  trace_path : String
+  file : String
   session_id : String
   header_written : Bool
   message_cursor : Int32

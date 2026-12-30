@@ -31,7 +31,7 @@ fn session_state() -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id: "s-session",
     cwd: ".",
-    trace_path: "",
+    session_path: "",
     trace: None,
   })
 }
@@ -338,7 +338,7 @@ async test "坏行（崩溃截断）跳过，不影响前面的记录" {
 }
 
 ///|
-async test "会话路径：时间戳命名、--continue 取最新、id 从文件名来" {
+async test "会话路径：pi 同形命名（sessions/ 布局）、--continue 取最新、id 从文件名来" {
   let dir = "_build/session-test/dir"
   @fs.rmdir(dir, recursive=true) catch {
     _ => ()
@@ -365,9 +365,39 @@ async test "会话路径：时间戳命名、--continue 取最新、id 从文件
   let id = new_session_id(1792919052172L)
   assert_eq(id.length(), 36)
   assert_true(id.get_char(14) == Some('7'))
+  // 新布局：sessions/<cwd 编码>/<时间戳>_<id>.jsonl。
+  let paths = new_session_paths(dir, "/a/b", 1792919052172L)
+  assert_true(paths.file.has_prefix(dir + "/sessions/"))
+  assert_true(paths.file.contains("--a-b--/"))
+  assert_true(paths.file.has_suffix(".jsonl"))
   @fs.rmdir(dir, recursive=true) catch {
     _ => ()
   }
+}
+
+///|
+async test "旧 traces/ 默认不读：按 id 解析只找 sessions/（Owner 决定，锁定）" {
+  let root = "_build/session-test/legacy"
+  @fs.rmdir(root, recursive=true) catch {
+    _ => ()
+  }
+  // 只在旧 traces/ 下放一个 id 匹配的文件：解析必须 NotFound，不回落旧目录。
+  let encoded = encode_cwd("/a/b")
+  @fs.mkdir(root + "/traces/" + encoded, recursive=true)
+  @fs.write_file(
+    root + "/traces/" + encoded + "/2026-12-30T00-00-00-000Z_legacy-id.jsonl",
+    "{}\n",
+  )
+  let result = resolve_session_paths(root, "/a/b", "legacy-id") catch {
+    err => {
+      assert_true(err is SessionError::NotFound(_))
+      @fs.rmdir(root, recursive=true) catch {
+        _ => ()
+      }
+      return
+    }
+  }
+  abort("不该找到: " + result.file)
 }
 
 ///|

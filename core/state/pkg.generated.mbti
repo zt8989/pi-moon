@@ -26,7 +26,7 @@ pub(all) struct AgentState {
   phase : @common.Phase
   session_id : String
   cwd : String
-  trace_path : String
+  session_path : String
   prompt : PromptState
   model : ModelState
   system_prompt : String
@@ -112,7 +112,7 @@ pub(all) struct InitialStateOptions {
   llm_timeout_ms : Int64
   session_id : String
   cwd : String
-  trace_path : String
+  session_path : String
   trace : @trace.TraceTree?
 }
 pub fn InitialStateOptions::defaults(String, String) -> Self
