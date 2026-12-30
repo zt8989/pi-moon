@@ -1151,3 +1151,41 @@ async test "R5-m4：system/developer 严格解码拒绝未知 content 块" {
   )
   assert_true(missing is Some(_))
 }
+
+///|
+/// R6-m3：system / developer 严格解码余留的两个宽松点 —— content 既非字符串
+/// 也非数组（修前接受为空串）、数组里已知非文本块（tool_call / image /
+/// thinking，修前字符串化进 content）。
+async test "R6-m3：system 严格解码拒绝非字符串 content 与非文本块" {
+  let sys_with = fn(content_json : String) -> Json {
+    @json.parse(
+      "{\"role\":\"system\",\"content\":" +
+      content_json +
+      ",\"timestamp\":1}",
+    ) catch {
+      _ => abort("json")
+    }
+  }
+  let dev_with = fn(content_json : String) -> Json {
+    @json.parse(
+      "{\"role\":\"developer\",\"content\":" +
+      content_json +
+      ",\"timestamp\":1}",
+    ) catch {
+      _ => abort("json")
+    }
+  }
+  // 非字符串非数组：42 / null / 对象 → 拒（修前被 decode_contents_strict 的
+  // 缺省 Some([]) 当成空串放行）。
+  assert_true(decode_message_strict(sys_with("42")) is None)
+  assert_true(decode_message_strict(sys_with("null")) is None)
+  assert_true(decode_message_strict(dev_with("{\"bogus\":true}")) is None)
+  // 数组里已知非文本块：拒（修前字符串化成「[调用 foo]」/「[image]」）。
+  assert_true(decode_message_strict(sys_with("[{\"type\":\"tool_call\",\"id\":\"t1\",\"name\":\"foo\",\"arguments\":\"{}\"}]")) is None)
+  assert_true(decode_message_strict(dev_with("[{\"type\":\"image\",\"url\":\"https://x\"}]")) is None)
+  assert_true(decode_message_strict(sys_with("[{\"type\":\"thinking\",\"text\":\"嗯\"}]")) is None)
+  // 混进非文本块的一整个拒：不收剩下的 text。
+  assert_true(decode_message_strict(sys_with("[{\"type\":\"text\",\"text\":\"保留\"},{\"type\":\"image\",\"url\":\"u\"}]")) is None)
+  // 空 content 数组与缺失一致：空串放行。
+  assert_true(decode_message_strict(sys_with("[]")) is Some(_))
+}

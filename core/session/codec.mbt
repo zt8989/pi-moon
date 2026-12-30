@@ -753,16 +753,31 @@ pub fn decode_message_strict(json : Json) -> @message.Message? {
       }
     }
     "system" | "developer" => {
-      // 严格口径（R5-m4）：不回落宽松分支。content 规范形状是字符串；给了
-      // 数组时逐块严格解 —— 有未知块整个拒绝（宽松分支会无视数组、静默放行
-      // 成空内容）。数组里全是可识别块时把文本拼成 content（SystemMsg.content
-      // 是 String）。缺失时为空串，与宽松语义一致（system 允许空内容）。
+      // 严格口径（R5-m4 / R6-m3）：不回落宽松分支。content 规范形状是字符串；
+      // 给了数组时只接受 text 块 —— tool_call / image / thinking 等非文本块
+      // 字符串化进 content 是失真（SystemMsg.content 是 String，拼出
+      // 「[调用 foo]」这种伪内容）；既非字符串也非数组（42 / null / 对象）
+      // 整条拒绝 —— 若走 decode_contents_strict 的缺省 Some([]) 会当成空串
+      // 放行。缺失时为空串，与宽松语义一致（system 允许空内容）。
       let content = match field_string(obj, "content") {
         Some(text) => text
         None =>
-          match decode_contents_strict(obj, "content") {
-            Some(blocks) => @message.contents_text(blocks)
-            None => return None
+          match obj.get("content") {
+            // 键不存在：空串（与宽松语义一致，system 允许空内容）。
+            None => ""
+            Some(Array(items)) => {
+              let blocks : Array[@message.Content] = []
+              for item in items {
+                match decode_content(item) {
+                  Some(@message.Text(text)) =>
+                    blocks.push(@message.Text(text))
+                  _ => return None
+                }
+              }
+              @message.contents_text(blocks)
+            }
+            // 键存在但既非字符串也非数组（42 / null / 对象）：拒绝。
+            Some(_) => return None
           }
       }
       let sections : Array[(String, String)] = []
