@@ -120,3 +120,41 @@ async test "R7-m3 对齐区间含删除条目 + 尾巴：条目数与内容精�
   assert_false(r6_texts_of(outcome.messages).contains("第二问"))
   remove_file(path)
 }
+
+///|
+/// obs-2 降噪：纯 delete 落在被摘要吞掉的历史上不再置 dropped 提醒 ——
+/// 被删消息本来就不会回来，没有「压缩后重新 patch」可言。
+async test "obs-2 纯 delete 落摘要区：dropped=false，不再噪声提醒" {
+  let path = session_test_path("r7-obs2-del")
+  let _ = r6_two_turn_file(path, "s-r7obs2del")
+  // delete A1（落摘要区），内存只留回合 2。
+  let a1 = r6_line_at(path, 1)
+  assert_true(apply_patch(path, r6_patch(a1, "delete", "null")).ok)
+  let kept = [r6_user_msg("第二问", 20), r6_asst_msg("第二答", 21)]
+  let outcome = projection_merge(path, r6_summary_plus(kept))
+  assert_false(outcome.dropped)
+  assert_false(outcome.unmerged)
+  // 被删消息不出现在合并结果里。
+  assert_eq(r6_texts_of(outcome.messages), "<summary>摘要</summary>,第二问,第二答")
+  remove_file(path)
+}
+
+///|
+/// obs-2 对照：replace 落在被摘要吞掉的历史上仍要提醒 —— 内容随摘要失效，
+/// 「压缩后重新 patch」对 replace 才有意义。
+async test "obs-2 对照：replace 落摘要区仍置 dropped 提醒" {
+  let path = session_test_path("r7-obs2-rep")
+  let _ = r6_two_turn_file(path, "s-r7obs2rep")
+  let a1 = r6_line_at(path, 1)
+  assert_true(
+    apply_patch(path, r6_patch(a1, "replace", r6_asst_json("改写后的回答", 5))).ok,
+  )
+  let kept = [r6_user_msg("第二问", 20), r6_asst_msg("第二答", 21)]
+  let outcome = projection_merge(path, r6_summary_plus(kept))
+  assert_true(outcome.dropped)
+  assert_false(outcome.unmerged)
+  // 合并用文件里的新版（改写后的回答落在摘要区外不成立 —— 它就在摘要区，
+  // 提醒的内容是「它随摘要失效了」）。
+  assert_eq(r6_texts_of(outcome.messages), "<summary>摘要</summary>,第二问,第二答")
+  remove_file(path)
+}

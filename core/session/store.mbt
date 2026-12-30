@@ -429,16 +429,29 @@ async fn projection_merge(
     }
     0
   }
-  // 对齐区间之前是否还有生效投影（含合成条目 —— insert_after 的产物
-  // projected_by 为空、未删除，只靠 ref.op 才认得出来）。
+  // 对齐区间之前是否还有「可重打」的生效投影落在被摘要吞掉的历史上
+  // （obs-2 降噪：纯 delete 不再提醒 —— 被删消息本来就不会回来，没有
+  // 「压缩后重新 patch」可言；replace 的内容与 insert_after 的插入才会
+  // 随摘要失效，提醒才有意义）。合成条目（insert_after 的产物，
+  // projected_by 为空、未删除，只靠 ref.op 才认得出来）照旧提醒。
   let dropped_before = fn(region_start : Int) -> Bool {
     let mut dropped = false
     for index in 0..<region_start {
       let entry = entries[index]
-      if entry.deleted ||
-        !entry.projected_by.is_empty() ||
-        entry.ref.op == "project" {
+      if entry.ref.op == "project" {
         dropped = true
+        break
+      }
+      if entry.deleted {
+        continue
+      }
+      for project in acc.projects {
+        if project.action == "replace" && ref_matches(entry, project) {
+          dropped = true
+          break
+        }
+      }
+      if dropped {
         break
       }
     }
