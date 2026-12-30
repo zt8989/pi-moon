@@ -914,3 +914,130 @@ test "queue.clear 清队留痕：排队输入全文进轨迹，不进 messages" 
   assert_eq(cmds2.length(), 0)
   assert_eq(empty.trace.order.length(), next.trace.order.length())
 }
+
+///|
+/// W3：空闲 0ms 双发的第二条 —— 两条 UserMessage 都在泵归约第一条之前入队，
+/// 第二条归约时相位已是 Thinking。修前相位守卫原样返回：messages / 轨迹 /
+/// 文件都没有它，SSE 却照发 user、HTTP 照回 ok。修后与 QueueInput 的在跑
+/// 分支同形按 steer 排队，由 tool.batch.done / turn.end 续投。
+test "W3 user.message 回合在跑时按 steer 排队，不再被相位守卫静默丢弃" {
+  let state = loop_test_loaded()
+  let (state, _) = reduce(state, user("双发第一条"), 100L)
+  let (state, _) = reduce(state, @action.TurnStart, 101L)
+  let (state, _) = reduce(state, @action.StepStart, 102L)
+  assert_true(state.open_turn_node_id is Some(_))
+  // 第二条到达时回合已在跑：按 steer 排队（修前：原样返回，蒸发）。
+  let (next, cmds) = reduce(state, user("双发第二条"), 103L)
+  assert_eq(next.steer_queue.length(), 1)
+  assert_eq(next.steer_queue[0].text, "双发第二条")
+  // 不直接进 messages：由投递时刻统一补（与 QueueInput 在跑分支同形）。
+  assert_eq(next.messages.length(), 1)
+  // 接线发出的 turn.start redispatch 被防重入守卫挡住，不多开回合。
+  assert_eq(cmd_names(cmds), ["action:turn.start"])
+  let (after, _) = reduce(next, @action.TurnStart, 104L)
+  assert_eq(state_fingerprint(after), state_fingerprint(next))
+  // 模型说完 → turn.end 投递 steer、开第二回合。
+  let (state, _) = reduce(
+    next,
+    @action.LlmDone({
+      message: {
+        content: [@message.Text("第一答")],
+        stop_reason: "stop",
+        error_message: None,
+        usage: None,
+        timestamp: 105L,
+      },
+      node_id: None,
+    }),
+    106L,
+  )
+  let (state, _) = reduce(state, @action.TurnEnd, 107L)
+  assert_eq(state.steer_queue.length(), 0)
+  assert_eq(state.turn_index, 2)
+  // u1、a1、投递进来的 u2 —— 尾部无半截调用，repair 是 no-op。
+  assert_eq(state.messages.length(), 3)
+  match state.messages[state.messages.length() - 1] {
+    @message.UserMsg(part) =>
+      assert_eq(@message.contents_text(part.content), "双发第二条")
+    _ => abort("expected the queued second send at the tail")
+  }
+}
+
+///|
+/// W3 守卫不扩大：压缩中（compacting）的拒收语义不变 —— 压缩会整份换掉
+/// messages，先进去的话会被连同换掉。
+test "W3 compacting 拒收语义不变：压缩中的 user.message 仍被拒收" {
+  let state = { ..loop_test_loaded(), compacting: true }
+  let (next, _) = reduce(state, user("压缩中的话"), 100L)
+  assert_eq(next.steer_queue.length(), 0)
+  assert_eq(next.messages.length(), 0)
+  assert_eq(next.trace.order.length(), state.trace.order.length())
+}
+
+///|
+/// W3 连带锁死：僵尸收口的投递也要修尾 —— 工具批次在跑时一条迟到的重复
+/// llm.done 被相位守卫拒收，但接线仍发 turn.end；此刻排队 steer / 双发第二
+/// 条会被投递成新回合。上一回合的半截调用必须补「工具没返回结果」，
+/// 否则下一轮请求就是非法消息序列（mc 深挖路径 P-Idle）。
+test "W3 僵尸收口投递：半截工具调用补结果再开新回合" {
+  let state = loop_test_loaded()
+  let (state, _) = reduce(state, user("第一问"), 100L)
+  let (state, _) = reduce(state, @action.TurnStart, 101L)
+  let (state, _) = reduce(state, @action.StepStart, 102L)
+  // 带工具调用的回复 → calling-tools，工具批次在跑（effect 被 mc/测试丢掉
+  // 的形状 = 批次被打断）。
+  let (state, _) = reduce(
+    state,
+    mc_llm_done(
+      [@message.Text("t"), @message.ToolCallBlock(mc_tool_call("c1"))],
+      "toolUse",
+    ),
+    103L,
+  )
+  assert_eq(state.phase, @common.CallingTools)
+  assert_eq(state.pending_tool_calls.length(), 1)
+  // 排队 steer（或 W3 的双发第二条，同形）。
+  let (state, _) = reduce(
+    state,
+    @action.QueueInput({
+      text: "排队的话",
+      content: [],
+      kind: @common.Steer,
+    }),
+    104L,
+  )
+  // 迟到的重复 llm.done：被拒收，但接线仍发 turn.end → 僵尸收口 + 投递。
+  let (state, cmds) = reduce(
+    state,
+    mc_llm_done([@message.Text("done")], "stop"),
+    105L,
+  )
+  // 相位守卫拒收了这条过期响应（状态原样），接线仍发 turn.end。
+  assert_eq(cmd_names(cmds), ["action:turn.end"])
+  let (state, _) = reduce(state, @action.TurnEnd, 105L)
+  // 新回合开了，半截调用补上了失败结果，steer 已投。
+  assert_eq(state.turn_index, 2)
+  assert_eq(state.steer_queue.length(), 0)
+  assert_eq(state.phase, @common.Thinking)
+  match state.messages[2] {
+    @message.ToolResultMsg(result) => {
+      assert_eq(result.tool_call_id, "c1")
+      assert_true(result.is_error)
+    }
+    _ => abort("expected the synthesized repair result at index 2")
+  }
+  match state.messages[3] {
+    @message.UserMsg(part) =>
+      assert_eq(@message.contents_text(part.content), "排队的话")
+    _ => abort("expected the delivered input at index 3")
+  }
+  // 整环收工后 idle：无任何 async safety 违规（含 P-Idle 配对面）。
+  let (state, _) = reduce(
+    state,
+    mc_llm_done([@message.Text("第二答")], "stop"),
+    106L,
+  )
+  let (state, _) = reduce(state, @action.TurnEnd, 107L)
+  assert_true(state.phase == @common.Idle)
+  assert_eq(async_safety_violations(state), [])
+}

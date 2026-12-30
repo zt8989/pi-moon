@@ -254,7 +254,23 @@ pub fn transition(
       }
     }
     // ── 用户输入 ──
-    @action.UserMessage(input) => transition_user_message(state, input, now)
+    @action.UserMessage(input) =>
+      // W3：回合在跑时到达的用户话不再被相位守卫静默丢弃 —— 与 QueueInput
+      // 的在跑分支同形按 steer 排队，由 tool.batch.done / turn.end 续投。
+      // 真机形状：空闲 0ms 双发 /api/send，两条都在泵归约第一条之前入队，
+      // 第二条归约时相位已是 Thinking —— 修前原样返回，messages / 轨迹 /
+      // 文件都没有它，SSE 却照发 user、HTTP 照回 ok。压缩中的拒收留在
+      // transition_user_message 里不动（压缩会整份换掉 messages）。
+      if state.phase != @common.Idle && !state.compacting {
+        let item : @state.QueuedInput = {
+          text: input.text,
+          content: input.content,
+          at: now,
+        }
+        { ..state, steer_queue: state.steer_queue.add([item]), }
+      } else {
+        transition_user_message(state, input, now)
+      }
     @action.QueueInput(input) =>
       // 空闲时收到队列消息 = 用户在等一个回合，直接变成正常输入：
       // 那不是「打断」，是「接着说」。相位 idle 时既不会有 tool.batch.done
@@ -492,6 +508,14 @@ pub fn transition(
         None => { ..closed, step_index: 0, turn_steps: state.turn_steps, }
         Some(queued) => {
           let flushed = flush_model_change(closed, now)
+          // 新回合可能开着上一回合的半截调用（僵尸收口：迟到的重复 llm.done
+          // 被相位守卫拒收，接线仍发 turn.end；工具批次也可能被打断）。与
+          // transition_user_message 同口径补「工具没返回结果」，否则下一轮
+          // 请求就是非法消息序列（W3 之后空闲双发的第二条也走这条投递）。
+          let repaired = match repair_tail_tool_calls(closed.messages, now) {
+            Some(messages) => messages
+            None => closed.messages
+          }
           let content = if queued.content.is_empty() {
             [@message.Text(queued.text)]
           } else {
@@ -542,7 +566,7 @@ pub fn transition(
             retrying: counters.retrying,
             step_index: counters.step_index,
             turn_steps: counters.turn_steps,
-            messages: closed.messages.add([message]),
+            messages: repaired.add([message]),
             follow_up_queue: if kind == @common.FollowUp {
               drop_first(closed.follow_up_queue)
             } else {
