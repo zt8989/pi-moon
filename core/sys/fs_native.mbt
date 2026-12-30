@@ -138,7 +138,9 @@ pub async fn self_exe_path_resolved() -> String {
   }
   let direct = self_exe_path_from_argv0(argv0)
   if !direct.is_empty() {
-    return direct
+    // R5-m5：相对路径（如 `./pi-moon`）也要解析成绝对路径 —— 模型 cd 走以后
+    // `"$PI_MOON_BIN"` 才不会失效。解析失败（文件被移走等）退回原样。
+    return @fs.realpath(direct) catch { _ => direct }
   }
   if argv0.is_empty() {
     return ""

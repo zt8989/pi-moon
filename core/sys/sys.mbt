@@ -56,6 +56,10 @@ pub fn self_exe_path_from_argv0(argv0 : String) -> String {
 ///
 /// R4 m-2：按 PATH 裸名字启动时 `PI_MOON_BIN` 以前是空的，prompt 里的
 /// `"$PI_MOON_BIN" session get` 直接 command not found。
+///
+/// R5-m5：Windows 的 PATH 用 `;` 分隔（盘符 `C:` 自带冒号，按 `:` 切会把
+/// `C:\Windows\System32;C:\Tools` 切碎）。启发式：串里含 `;` 按 Windows
+/// 口径（`;` 分隔、段内含 `\\` 用 `\\` 拼名字），否则按 Unix（`:` 分隔）。
 pub fn path_candidates(name : String, path_env : String?) -> Array[String] {
   let out : Array[String] = []
   if name.is_empty() {
@@ -68,9 +72,12 @@ pub fn path_candidates(name : String, path_env : String?) -> Array[String] {
   if path.is_empty() {
     return out
   }
-  for segment in path.split(":").collect() {
+  let windows_style = path.contains(";")
+  let separator = if windows_style { ";" } else { ":" }
+  for segment in path.split(separator).collect() {
     let dir = if segment.is_empty() { "." } else { segment.to_string() }
-    out.push(dir + "/" + name)
+    let joiner = if windows_style && dir.contains("\\") { "\\" } else { "/" }
+    out.push(dir + joiner + name)
   }
   out
 }

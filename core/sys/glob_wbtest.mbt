@@ -60,3 +60,24 @@ test "m-2：path_candidates —— 按 PATH 顺序出候选；空段当当前目
   assert_eq(path_candidates("pi-moon", Some("")), [])
   assert_eq(path_candidates("", Some("/a")), [])
 }
+
+///|
+test "R5-m5：path_candidates 认 Windows 的 ; 分隔与盘符；相对 argv0 由 resolved realpath" {
+  // Windows PATH：`;` 分隔，盘符里的冒号不再切碎目录。
+  assert_eq(
+    path_candidates("pi-moon.exe", Some("C:\\Windows\\System32;C:\\Tools")),
+    ["C:\\Windows\\System32\\pi-moon.exe", "C:\\Tools\\pi-moon.exe"],
+  )
+  // Windows 段用 / 也照常拼（API 两头都认）。
+  assert_eq(
+    path_candidates("pi-moon.exe", Some("C:/Tools;D:/x")),
+    ["C:/Tools/pi-moon.exe", "D:/x/pi-moon.exe"],
+  )
+  // Unix 口径不受影响；含 `;` 才切 Windows 模式。
+  assert_eq(
+    path_candidates("pi-moon", Some("/a/bin:/b/bin")),
+    ["/a/bin/pi-moon", "/b/bin/pi-moon"],
+  )
+  // Windows 空段 = 当前目录。
+  assert_eq(path_candidates("pi-moon.exe", Some(";C:\\x")), ["./pi-moon.exe", "C:\\x\\pi-moon.exe"])
+}
