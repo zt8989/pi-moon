@@ -847,6 +847,12 @@ async fn run(args : CliArgs) -> Unit {
   for diagnostic in config.diagnostics {
     eprintln("[config] " + diagnostic)
   }
+  // 自身可执行路径注入进程环境：bash/powershell 子进程会继承，
+  // 模型靠 $PI_MOON_BIN 调 session get / session patch（二进制不一定在 PATH 上）。
+  let self_path = @sys.self_exe_path()
+  if !self_path.is_empty() {
+    @env.set_env_var("PI_MOON_BIN", self_path)
+  }
   if args.list_models {
     println(config.describe_models())
     return

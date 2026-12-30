@@ -402,3 +402,16 @@ async test "bash：should_abort 中途查到真值，进程被杀、快速返回
   assert_eq(outcome.is_error, true)
   assert_true(text.contains("用户中断"))
 }
+
+///|
+test "M-C：prompt guideline 交代会话自改的接法（PI_MOON_SESSION / PI_MOON_BIN）" {
+  let bash = prompt_guidelines("bash").join("\n")
+  assert_true(bash.contains("PI_MOON_SESSION"))
+  assert_true(bash.contains("PI_MOON_BIN"))
+  assert_true(bash.contains("session get"))
+  assert_true(bash.contains("session patch"))
+  assert_true(bash.contains("written"))
+  let pwsh = prompt_guidelines("powershell").join("\n")
+  assert_true(pwsh.contains("PI_MOON_SESSION"))
+  assert_true(pwsh.contains("PI_MOON_BIN"))
+}

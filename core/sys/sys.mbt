@@ -35,6 +35,22 @@ pub fn cli_args() -> Array[String] {
 }
 
 ///|
+/// 自身可执行文件的路径（argv 里 exe 占的那位；js 下是脚本路径）。
+/// 拿不到（空 argv）返回空串。工具用它注入 `PI_MOON_BIN`，模型靠它调
+/// `pi-moon session get/patch` —— 开发态二进制不在 PATH 上。
+pub fn self_exe_path() -> String {
+  let raw = @env.args()
+  let skip = args_skip()
+  if skip >= 1 && skip <= raw.length() {
+    let path = raw[skip - 1]
+    if path.contains("/") {
+      return path
+    }
+  }
+  ""
+}
+
+///|
 /// 毫秒时间戳，与 native 的 `@env.now()` 同一口径。
 pub fn now() -> Int64 {
   @env.now().reinterpret_as_int64()
