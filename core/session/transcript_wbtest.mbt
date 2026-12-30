@@ -361,7 +361,7 @@ async test "M5：存量悬空 call 不拦无关 patch；恶化存量才拒" {
 }
 
 ///|
-async test "M6：压缩 flush 时投影被烘进 compact，不因回放清 refs 而丢失" {
+async test "M6：压缩 flush 时投影被烘进 compact（真实时序：patch 后内存不变）" {
   let path = session_test_path("patch-compact-merge")
   remove_file(path)
   // 一问一答落盘。
@@ -370,7 +370,7 @@ async test "M6：压缩 flush 时投影被烘进 compact，不因回放清 refs 
   let (writer, _) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  // patch：覆盖 user 消息。
+  // patch：覆盖 user 消息。真实时序里内存 state.messages 不变。
   let file = match read_transcript(path) {
     Some(file) => file
     None => abort("transcript missing")
@@ -384,22 +384,17 @@ async test "M6：压缩 flush 时投影被烘进 compact，不因回放清 refs 
     _ => abort("json")
   }
   assert_true(apply_patch(path, patch).ok)
-  // 构造压缩代数变化的 state：messages 与文件投影后序列对齐（同源同长）。
-  let loaded = match load_session(path, "s-session") {
-    Some(loaded) => loaded
-    None => abort("load failed")
-  }
+  // 压缩代数变化：messages 用**内存里的原序列**（投影不在内存里，这是真实时序）。
   let compacted_state = {
     ..state,
     trace_path: path,
     compaction_epoch: 1,
-    messages: loaded.messages,
   }
   let (writer2, _) = writer.flush(compacted_state) catch {
     err => abort(err.to_string())
   }
   let _ = writer2
-  // 回放：compact 记录里带的是投影后的内容。
+  // 回放：compact 记录里带的是投影后的内容 —— replace 不丢。
   let reloaded = match load_session(path, "s-session") {
     Some(loaded) => loaded
     None => abort("reload failed")
@@ -411,5 +406,118 @@ async test "M6：压缩 flush 时投影被烘进 compact，不因回放清 refs 
     }
   }
   assert_true(found)
+  remove_file(path)
+}
+
+///|
+async test "M6：delete / insert_after 投影过压缩不丢失（旧判据必挂的场景）" {
+  let path = session_test_path("patch-compact-delete")
+  remove_file(path)
+  // 一问一答落盘。
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-session")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  // delete 第一条 user；在第二条后插入一条。
+  let user_line = file.entries[0].ref.line
+  let answer_line = file.entries[1].ref.line
+  let del = @json.parse(
+    "{\"target\":{\"line\":" +
+    user_line.to_string() +
+    "},\"action\":\"delete\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, del).ok)
+  let insert = @json.parse(
+    "{\"target\":{\"line\":" +
+    answer_line.to_string() +
+    "},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"插入的消息\"}],\"timestamp\":42,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, insert).ok)
+  // 真实时序压缩：内存 messages 还是原序列（条数与投影后不同 —— 旧判据在这里失配）。
+  let compacted_state = {
+    ..state,
+    trace_path: path,
+    compaction_epoch: 1,
+  }
+  let (writer2, _) = writer.flush(compacted_state) catch {
+    err => abort(err.to_string())
+  }
+  let _ = writer2
+  // 回放：被删的不复活，插入的还在。
+  let reloaded = match load_session(path, "s-session") {
+    Some(loaded) => loaded
+    None => abort("reload failed")
+  }
+  let texts : Array[String] = []
+  for message in reloaded.messages {
+    texts.push(@message.contents_text(message.content()))
+  }
+  assert_false(texts.contains("你好"))
+  assert_true(texts.contains("插入的消息"))
+  assert_true(texts.contains("你好呀"))
+  remove_file(path)
+}
+
+///|
+async test "Maj-2：ops 顺序预检 —— 先删后改同一条目要报错，先删后插仍合法" {
+  let path = session_test_path("patch-ops-order")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"U1\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"A1\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  // [delete line2, replace line2]：replace 的目标已被前面的 op 删除 → 明确报错，
+  // 不能 ok:true 后让回放静默跳过。
+  let bad_order = @json.parse(
+    "{\"ops\":[" +
+    "{\"target\":{\"line\":2},\"action\":\"delete\"}," +
+    "{\"target\":{\"line\":2},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"repl\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}" +
+    "]}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, bad_order)
+  assert_false(outcome.ok)
+  assert_true(outcome.errors[0].contains("已被投影删除"))
+  // 文件没动（预检阶段就拒了）。
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(file.entries.length(), 2)
+  assert_eq(file.entries[0].projected_by.length(), 0)
+  // [delete line2, insert_after line2]：合法 —— 插入的是合成条目。
+  let good_order = @json.parse(
+    "{\"ops\":[" +
+    "{\"target\":{\"line\":2},\"action\":\"delete\"}," +
+    "{\"target\":{\"line\":2},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"插入的\"}],\"timestamp\":5,\"compaction_summary\":false,\"tokens_before\":0}}" +
+    "]}",
+  ) catch {
+    _ => abort("json")
+  }
+  let ok_outcome = apply_patch(path, good_order)
+  assert_true(ok_outcome.ok)
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_true(file2.entries[0].deleted)
+  assert_false(file2.entries[1].deleted)
+  assert_eq(
+    @message.contents_text(file2.entries[1].message.content()),
+    "插入的",
+  )
+  assert_eq(validate_entries(file2.entries).length(), 0)
   remove_file(path)
 }

@@ -35,6 +35,8 @@ pub fn exclude_tools(Array[String], Array[String]) -> Array[String]
 
 pub async fn execute(String, @message.ToolCall, env? : Map[String, String], enabled? : Array[String], should_abort? : () -> Bool, on_progress? : async (Array[@message.Content]) -> Unit) -> ToolOutcome
 
+pub let exposed_tool_names : Array[String]
+
 pub fn format_size(Int32) -> String
 
 pub fn glob_match(String, String) -> Bool

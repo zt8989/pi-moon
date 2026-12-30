@@ -275,16 +275,27 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
   }
   let fallback_by = field_string_or(obj, "by", "agent")
   let fallback_reason = field_string_or(obj, "reason", "")
+  // target/action 与 ops 同时给出是歧义写法，明确报错而不是静默只看一边。
+  let has_ops = field_array(obj, "ops") is Some(_)
+  let has_single = !(field_string_or(obj, "action", "").is_empty())
+  if has_ops && has_single {
+    errors.push("ops 数组与顶层 target/action 不能同时给出（二选一）")
+    return ([], errors)
+  }
   let items : Array[Json] = match field_array(obj, "ops") {
     Some(items) => items
     None => [json]
   }
   let ops : Array[PatchOp] = []
+  let mut op_at = -1
   for item in items {
+    op_at = op_at + 1
+    // 多条 op 出错时能定位到第几条。
+    let where_op = if items.length() > 1 { "ops[" + op_at.to_string() + "]: " } else { "" }
     let item_obj = match item {
       Object(item_obj) => Some(item_obj)
       _ => {
-        errors.push("ops 里每项必须是 JSON 对象")
+        errors.push(where_op + "必须是 JSON 对象")
         continue
       }
     }
@@ -306,13 +317,13 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
       None => -1
     }
     if target_line <= 0 {
-      errors.push("target.line 缺失或非法（必须是事实来源文件里的 1-based 行号）")
+      errors.push(where_op + "target.line 缺失或非法（必须是事实来源文件里的 1-based 行号）")
       continue
     }
     let action = field_string_or(obj, "action", "")
     if action != "replace" && action != "delete" && action != "insert_after" {
       errors.push(
-        "action 必须是 replace | delete | insert_after（got: " + action + "）",
+        where_op + "action 必须是 replace | delete | insert_after（got: " + action + "）",
       )
       continue
     }
@@ -321,7 +332,7 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
         match decode_message(obj_field(obj, "message")) {
           Some(message) => Some(message)
           None => {
-            errors.push("message 缺失或无法解码成一条对话消息")
+            errors.push(where_op + "message 缺失或无法解码成一条对话消息")
             continue
           }
         }
@@ -388,7 +399,14 @@ pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
   if ops.is_empty() {
     return patch_outcome_failed(["patch 里没有可执行的操作"])
   }
-  // 逐条定位（都相对文件当前内容；多条 op 可指向同一条目，按顺序应用）。
+  // 逐条定位（都相对文件当前内容），但**按 ops 顺序模拟删除效果**：
+  // 前面的 op 把目标删了，后面的 op 再 replace/delete 同一条目是顺序错误，
+  // 必须明确报错而不是让回放静默跳过（回放对已删条目的 replace 是 no-op）。
+  // `[delete X, insert_after X]` 仍是合法用法（插入是合成条目，不受删除影响）。
+  let deleted_by_ops : Array[Bool] = []
+  for _ in 0..<file.entries.length() {
+    deleted_by_ops.push(false)
+  }
   for op in ops {
     let matches : Array[Int] = []
     for index in 0..<file.entries.length() {
@@ -420,11 +438,18 @@ pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
         " 条），必须给 target.index 消歧",
       ])
     }
-    let target = file.entries[matches[0]]
-    if op.action != "insert_after" && target.deleted {
+    let at = matches[0]
+    let target = file.entries[at]
+    if op.action != "insert_after" && (target.deleted || deleted_by_ops[at]) {
       return patch_outcome_failed([
-        "target.line=" + op.target_line.to_string() + " 已被投影删除，不能再覆盖",
+        "target.line=" +
+        op.target_line.to_string() +
+        " 已被投影删除（文件或前面的 op），不能再对它执行 " +
+        op.action,
       ])
+    }
+    if op.action == "delete" {
+      deleted_by_ops[at] = true
     }
   }
   // 拼投影记录行（ops 顺序 = 文件顺序）。
@@ -470,6 +495,34 @@ pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
   if !reread_errors.is_empty() {
     return patch_outcome_failed(
       reread_errors,
+      written=true,
+      line=Some(first_line),
+    )
+  }
+  // 等价比对：做差只能发现「新增错误」，发现不了「投影静默丢失」（盘上投影行
+  // 被并发写坏时回放跳过 → 与 patch 前一致 → 做差为 0）。所以逐条比对盘上
+  // 内容与模拟结果，不一致就按失败处理（written=true，不要重试）。
+  let mismatch = if reread.entries.length() != entries_after.length() {
+    true
+  } else {
+    let mut diff = false
+    for index in 0..<entries_after.length() {
+      let want = entries_after[index]
+      let got = reread.entries[index]
+      if want.ref.line != got.ref.line ||
+        want.ref.op != got.ref.op ||
+        want.ref.index != got.ref.index ||
+        want.deleted != got.deleted ||
+        encode_message(want.message) != encode_message(got.message) {
+        diff = true
+        break
+      }
+    }
+    diff
+  }
+  if mismatch {
+    return patch_outcome_failed(
+      ["盘上内容与模拟结果不一致（可能被并发写入）：不要重试，先 session get 看现状"],
       written=true,
       line=Some(first_line),
     )

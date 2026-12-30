@@ -190,17 +190,13 @@ test "节点编解码：可选字段与 message 一起往返" {
 
 ///|
 async test "flush → load：messages / trace / 装载段都能重建，且重复 flush 不写重复行" {
-  println("T1-START")
   let path = session_test_path("basic")
-  println("T1-A")
   remove_file(path)
   let state = session_state_after_turn()
-  println("T1-B writer")
   let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  println("T1-C flushed cursor=" + cursor.to_string())
   assert_eq(
     cursor,
     @trace.node_seq(state.trace.order[state.trace.order.length() - 1]),
@@ -261,12 +257,10 @@ async test "pending 节点：先 add 后 close，回放出来是闭合的" {
     meta=[("tool", "read")],
   )
   let state = { ..state, trace: tree, }
-  println("T1-B writer")
   let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  println("T1-C flushed cursor=" + cursor.to_string())
   let closed = @trace.patch_node(
     state.trace,
     pending.id,
@@ -277,14 +271,6 @@ async test "pending 节点：先 add 后 close，回放出来是闭合的" {
   let (_writer, cursor2) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  println(
-    "PENDING cursor=" +
-    cursor.to_string() +
-    " cursor2=" +
-    cursor2.to_string() +
-    " pid=" +
-    pending.id,
-  )
   assert_eq(cursor2, cursor)
   let loaded = match load_session(path, "s-session") {
     Some(loaded) => loaded

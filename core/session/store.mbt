@@ -319,9 +319,12 @@ fn now_unix_ms() -> Int64 {
 }
 
 ///|
-/// compact 内容的投影合并：读事实来源文件回放出投影后序列；条数与
-/// state.messages 对齐（说明同源且已被 flush）才采用，否则退回原序列。
-/// 投影后的内容被烘进 compact 记录，旧 project 行随之失效但不丢效果。
+/// compact 内容的投影合并：读事实来源文件回放，**用投影前序列与
+/// state.messages 逐条相等**判定同源（delete / insert_after 投影会改变
+/// 投影后序列的条数，拿投影后序列比对必然失配 —— 那正是投影要生效的场景）；
+/// 同源才采用投影后序列，投影被烘进 compact 记录，旧 project 行随之失效
+/// 但不丢效果。不同源且文件里存在生效投影时，大声告警（投影会被 compact
+/// 重置掉，不能静默丢）。
 async fn projection_merged(
   trace_path : String,
   messages : Array[@message.Message],
@@ -334,11 +337,43 @@ async fn projection_merged(
     _ => return messages
   }
   let acc = replay_file(text, "")
-  let projected = entries_messages(apply_projects(acc))
-  if projected.length() == messages.length() {
-    projected
-  } else {
-    messages
+  let entries = apply_projects(acc)
+  // 同源判定：投影前的文件序列与内存逐条相等。
+  let mut same_origin = acc.messages.length() == messages.length()
+  if same_origin {
+    for index in 0..<messages.length() {
+      if acc.messages[index] != messages[index] {
+        same_origin = false
+        break
+      }
+    }
+  }
+  if same_origin {
+    return entries_messages(entries)
+  }
+  // 不同源：若文件里有生效投影（被覆盖 / 被删除 / 合成插入），compact 会
+  // 把投影重置掉 —— 不能静默，告诉调用方去看 session get。
+  let mut has_live_projection = false
+  for entry in entries {
+    if entry.deleted || !entry.projected_by.is_empty() {
+      has_live_projection = true
+      break
+    }
+  }
+  if has_live_projection {
+    eprintln_sync(
+      "[session] 投影与内存消息不同源，本次 compact 未合并投影；" +
+      "投影仍保留在文件里（pi-moon session get 查看）",
+    )
+  }
+  messages
+}
+
+///|
+/// 落盘器不在环上，直接写 stderr（flush 是 effect，不在 reducer 里）。
+async fn eprintln_sync(text : String) -> Unit {
+  @sys.write_err(text + "\n") catch {
+    _ => ()
   }
 }
 

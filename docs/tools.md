@@ -117,7 +117,7 @@ moon run cmd/pi-moon -- --no-tools -p "..."
 启动时的 stderr 会打出本次实际开着的工具：
 
 ```text
-[workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=read,bash,edit,write,powershell  ...
+[workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=bash,powershell  ...
 ```
 
 `prompt.tools` 轨迹节点也记着同一份清单（`count=5`）。
@@ -203,8 +203,9 @@ REPL 命令：
 - `cwd` 来自 `state.cwd`；相对路径都按它解析（`~`、`@path`、`..` 会展开 / 折叠）。
 - 参数是 `call.arguments`（JSON 文本）；坏 JSON / 缺参数 → 错误结果。
 - **启用检查在执行侧也做一遍**：provider 把 `state.prompt.tools` 的名字传进
-  `execute(enabled=...)`，所以关着的工具（比如默认关的 `powershell`）即使被模型
-  硬调，也只会拿到「未知工具」—— 与 pi 的 `getTool()` 同口径。
+  `execute(enabled=...)`，所以没暴露的工具（比如非 Windows 平台的
+  `powershell`）即使被模型硬调，也只会拿到「未知工具」—— 与 pi 的
+  `getTool()` 同口径。
 - 输出上限与 pi 一致：头截断（read / grep / find / ls）或尾截断（bash /
   powershell）2000 行 / 50KB；`bash` 超限时把完整输出写到临时文件并在结果里给出路径。
 - 图片（jpg / png / gif / webp / bmp）读成两段内容：一段文本说明，一段

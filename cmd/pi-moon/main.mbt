@@ -428,7 +428,8 @@ fn split_tool_list(text : String) -> Array[String] {
 /// 本次会话开哪些工具：
 ///
 /// 1. `--tools` 给了就**替换**（与 pi 的 `-t` 一致）；否则从
-///    `settings.json` 的 `defaultTools` 解析（不配就是 pi 的默认四个）；
+///    `settings.json` 的 `defaultTools` 解析（不配就是平台默认：Windows
+///    bash + powershell，其它平台 bash）；
 /// 2. `--no-tools` 再清空（内置工具全关）；
 /// 3. `--exclude-tools` 最后剔除（与 pi 的 `-xt` 一致）。
 fn selected_tools(config : @provider.PiConfig, args : CliArgs) -> Array[String] {
@@ -1546,14 +1547,22 @@ async fn session_patch(argv : Array[String]) -> Unit raise {
   }
   let path = session_file_of(session_agent_dir(argv), target)
   let outcome = @session.apply_patch(path, patch)
+  // 结果一律往 stdout 打一行 JSON（机器可读，含 written / line / errors）；
+  // stderr 另给人话错误与告警。模型在 bash 里只看 stdout，不能让 written
+  // 信号只活在库里。
+  println(@session.patch_outcome_json(outcome).stringify())
   if outcome.ok {
-    println(@session.patch_outcome_json(outcome).stringify())
-  } else {
-    for error in outcome.errors {
-      eprintln("error: " + error)
-    }
-    @sys.exit_with(1)
+    return
   }
+  for error in outcome.errors {
+    eprintln("error: " + error)
+  }
+  if outcome.written {
+    eprintln(
+      "warning: 文件已写入但重读校验失败 —— 不要盲目重试，先 session get 看现状",
+    )
+  }
+  @sys.exit_with(1)
 }
 
 ///|

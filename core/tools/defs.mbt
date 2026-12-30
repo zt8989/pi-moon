@@ -4,19 +4,28 @@
 // 照搬官方工具定义（常量已展开成字面量）。这样模型看到的工具说明、以及网关收
 // 到的 schema，与 pi 那边一致。
 //
-// **默认开关不在这个文件里拍板**：默认集合来自 pi 的 `DEFAULT_TOOL_NAMES`
-// （`read` / `bash` / `edit` / `write`），再用 `settings.json` 的 `defaultTools`
-// 按 `resolveDefaultTools()` 的规则改写（见 `resolve_tool_selection`）。
+// 两个名单，别混：
+// - `builtin_tool_names`：**有内置实现**的名字（8 个，与 pi 的
+//   `BUILTIN_TOOL_NAMES` / 远程工具宿主注册表一致；`is_builtin_tool` /
+//   `builtin_tool_definition` 查这张表）；
+// - `exposed_tool_names`：**暴露给模型**的工具面（只有 shell；默认开关在
+//   `pi_default_tool_names` / `windows_default_tool_names`，再由
+//   `resolve_tool_selection()` 按 `settings.json` 的 `defaultTools` 改写）。
 
 ///|
-/// 官方工具名。pi-moon 的工具面只有 bash / powershell 两个 shell：读文件、
-/// 改文件、改会话都走 bash（会话自身的查看 / 修改靠注入的 `PI_MOON_SESSION`
-/// 路径 + `pi-moon session get` / `pi-moon session patch` 子命令，
-/// 见 `core/session/transcript.mbt`）。
-/// Windows 下默认 bash 与 powershell 一起开（很多机器只有 PowerShell）；
-/// 非 Windows 默认只开 bash。执行侧仍保留其它名字的实现（远程工具注册表
-/// 可能用到），但不再暴露给模型。
-pub let builtin_tool_names : Array[String] = ["bash", "powershell"]
+/// 有内置实现的名字（完整名单，与 pi 的 `BUILTIN_TOOL_NAMES` 和远程工具宿主
+/// 注册表同一套：四基本工具 + powershell / grep / find / ls）。
+/// `is_builtin_tool` / `builtin_tool_definition` / 远程名单比对查这张表。
+pub let builtin_tool_names : Array[String] = [
+  "read", "write", "edit", "bash", "powershell", "grep", "find", "ls",
+]
+
+///|
+/// 暴露给模型的工具面：只有 shell。读文件、改文件、改会话都走 bash（会话
+/// 自身的查看 / 修改靠注入的 `PI_MOON_SESSION` 路径 + `pi-moon session get`
+/// / `pi-moon session patch` 子命令，见 `core/session/transcript.mbt`）。
+/// 执行侧保留其它名字的实现（远程工具注册表可能用到），但模型看不到。
+pub let exposed_tool_names : Array[String] = ["bash", "powershell"]
 
 ///|
 /// 默认开启集合（非 Windows）：只有 bash。`resolve_tool_selection()` 的增删

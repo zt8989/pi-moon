@@ -36,7 +36,8 @@ test "defaultTools：带前缀的增删、不带前缀的替换" {
   // 未知名字不报错也不剔除。
   let names = resolve_tool_selection(Some(["read", "not-a-tool"]), false)
   assert_eq(names.join(","), "read,not-a-tool")
-  assert_eq(definitions_for(names).length(), 0)
+  // read 在实现名单里有定义：plain 替换仍是逃生口（显式点名就能开）。
+  assert_eq(definitions_for(names).length(), 1)
 }
 
 ///|
@@ -48,8 +49,14 @@ test "exclude_tools 从选择里去掉名字" {
 }
 
 ///|
-test "内置工具：bash 与 powershell，schema 是合法 JSON" {
-  assert_eq(builtin_tool_names.join(","), "bash,powershell")
+test "内置名单与工具面：两个名单各司其职，schema 是合法 JSON" {
+  // 实现名单（8 个，与 pi / 远程宿主注册表同源）。
+  assert_eq(
+    builtin_tool_names.join(","),
+    "read,write,edit,bash,powershell,grep,find,ls",
+  )
+  // 工具面（暴露给模型的）只有 shell。
+  assert_eq(exposed_tool_names.join(","), "bash,powershell")
   for name in builtin_tool_names {
     let definition = match builtin_tool_definition(name) {
       Some(definition) => definition
