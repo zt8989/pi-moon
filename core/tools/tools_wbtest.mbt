@@ -417,6 +417,9 @@ test "M-C：prompt guideline 交代会话自改的接法（PI_MOON_SESSION / PI_
   assert_true(bash.contains("session get"))
   assert_true(bash.contains("session patch"))
   assert_true(bash.contains("written"))
+  // 措辞锁定：会话文件不说成 trace JSONL（trace 层级已消失）。
+  assert_false(bash.contains("trace JSONL"))
+  assert_true(bash.contains("session file"))
   let pwsh = prompt_guidelines("powershell").join("\n")
   assert_true(pwsh.contains("PI_MOON_SESSION"))
   assert_true(pwsh.contains("PI_MOON_BIN"))

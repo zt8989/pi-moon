@@ -229,14 +229,14 @@ pub fn prompt_guidelines(name : String) -> Array[String] {
     "bash" =>
       [
         "You can inspect PI_* environment variables for current model and session details.",
-        "If PI_MOON_SESSION is set, it points to this conversation's trace JSONL (the single source of truth). Inspect your own session with: \"$PI_MOON_BIN\" session get --session \"$PI_MOON_SESSION\" (intermediate JSON; each entry carries ref:{line,op,index} pointing at that file).",
+        "If PI_MOON_SESSION is set, it points to this conversation's session file (JSONL, the single source of truth). Inspect your own session with: \"$PI_MOON_BIN\" session get --session \"$PI_MOON_SESSION\" (intermediate JSON; each entry carries ref:{line,op,index} pointing at that file).",
         "Edit your own session append-only with: \"$PI_MOON_BIN\" session patch --session \"$PI_MOON_SESSION\" --json '<patch>' where patch is {\"target\":{\"line\":N,\"index\":K},\"action\":\"replace|delete|insert_after\",\"message\":{...}} or {\"ops\":[...]}; combine call+result removal into one ops array. Targets must come from a fresh session get.",
         "patch validates integrity before writing and prints a JSON verdict. On failure (exit 1) do not blindly retry: if the JSON says written:true the file already changed — run session get first.",
       ]
     "powershell" =>
       [
         "You can inspect PI_* environment variables for current model and session details.",
-        "If PI_MOON_SESSION is set, inspect and edit your own session trace JSONL with: $env:PI_MOON_BIN session get --session $env:PI_MOON_SESSION and $env:PI_MOON_BIN session patch (see the bash guideline for the patch JSON shape; same rules apply).",
+        "If PI_MOON_SESSION is set, inspect and edit your own session file (JSONL) with: $env:PI_MOON_BIN session get --session $env:PI_MOON_SESSION and $env:PI_MOON_BIN session patch (see the bash guideline for the patch JSON shape; same rules apply).",
       ]
     _ => []
   }
