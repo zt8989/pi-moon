@@ -299,7 +299,17 @@ async fn web_handle(
     while alive {
       @async.sleep(150)
       let events = shared.events.val
-      let start = cursor - shared.base.val
+      let mut start = cursor - shared.base.val
+      if start < 0 {
+        // 队列砍前半会把 base 推进 drop 格：长期挂着的连接（cursor 落在
+        // 砍掉的区间里）算出来的 start 是负数 —— 不拦住的话 events[负数]
+        // 直接 panic 掀翻整个服务器（R6 探针实机抓到：流式回合每回合上千
+        // 个 delta 事件，两轮就触发一次砍半）；只拦不跳也不行，cursor
+        // 停在负数永远追不上，连接从此只收 ping（实机第二次抓到）。被砍
+        // 掉的事件补不回来，跳到当前窗口队首续传。
+        start = 0
+        cursor = shared.base.val
+      }
       if start < events.length() {
         let mut i = start
         while i < events.length() {
@@ -307,7 +317,7 @@ async fn web_handle(
           i = i + 1
         }
         conn.flush()
-        cursor = events.length()
+        cursor = shared.base.val + events.length()
         ticks = 0
       } else {
         conn.write_string(": ping\n\n")
