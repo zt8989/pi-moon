@@ -23,7 +23,7 @@ chat-demo 源码直接 vendor 在 `web/chat-demo/`（上游 https://github.com/d
 
 `streamReply` 发请求前调用 `setStreamReplyHeaders()` 设置：
 
-- `x-pi-moon-model`: 本轮模型（页面 UI 恒发 `deepseek-flash`，真实模型由头传给服务端）
+- `x-pi-moon-model`: 本轮模型（页面 UI 恒发 `deepseek-flash`，真实模型由头传给服务端；服务端只接受 `GET /models` 清单里的 id，其余值忽略并保持当前模型，见 issue #49）
 - `x-pi-moon-thinking`: 深度思考开关
 - `x-pi-moon-search`: 智能搜索开关
 

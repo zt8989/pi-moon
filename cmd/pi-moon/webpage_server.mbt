@@ -179,7 +179,7 @@ async fn web_handle(
   if path == "/anthropic/v1/messages" {
     if verb == "POST" {
       let body_bytes = body.read_all().binary() catch { _ => b"" }
-      bridge_messages(conn, agent, shared, skills, request.headers, body_bytes) catch {
+      bridge_messages(conn, agent, shared, config, skills, request.headers, body_bytes) catch {
         _ => ()
       }
       return
