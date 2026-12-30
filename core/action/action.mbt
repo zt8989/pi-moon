@@ -256,7 +256,7 @@ pub(all) struct UiPickerItem {
   provider : String
   model_id : String
   level : String
-  /// 会话面板的路径（其余面板为空）。
+  /// 会话恢复面板的路径（其余面板为空）。
   path : String
 } derive(Eq, Debug)
 

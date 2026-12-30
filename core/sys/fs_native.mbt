@@ -95,7 +95,7 @@ pub async fn tmpdir(prefix : String) -> String raise SysError {
 }
 
 ///|
-/// 修改时间（Unix **毫秒**）。会话面板按它排序、侧栏按它显示。
+/// 修改时间（Unix **毫秒**）。Web UI 侧栏按它排序、显示。
 ///
 /// `@fs.mtime` 返回的是 `(秒, 纳秒)`（见 moonbitlang/async/fs/utils.mbt），以前
 /// 直接把秒当毫秒用 → Web UI 侧栏所有会话的 time 都是 1970 年（R4 m-4）。
