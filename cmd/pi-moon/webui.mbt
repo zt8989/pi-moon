@@ -16,6 +16,23 @@ fn web_push(shared : WebShared, json : String) -> Unit {
 }
 
 ///|
+/// `ConversationReset` 归约完成后的 writer 换新（observer 回调里调）。
+///
+/// `pump` 是同步的：reduce → observer 之间没有 await，所以这里看到的 state 一定
+/// 是新会话；在这个点把 `/api/new` 备好的 writer 换上，400ms 落盘器不可能夹在
+/// 「state 已新、writer 还旧」或「writer 已新、state 还旧」的中间（R4 m-1）。
+fn web_on_reset(shared : WebShared) -> Unit {
+  match shared.next_writer.val {
+    Some(next) => {
+      shared.writer.val = Some(next)
+      shared.next_writer.val = None
+    }
+    None => ()
+  }
+  shared.dirty.val = true
+}
+
+///|
 async fn run_webui(
   agent : @runtime.Agent,
   config : @provider.PiConfig,
@@ -36,8 +53,10 @@ async fn run_webui(
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     dirty: @ref.Ref(false),
+    writer: @ref.Ref(writer0),
+    next_writer: @ref.Ref(None),
   }
-  let writer : @ref.Ref[@session.SessionWriter?] = @ref.Ref(writer0)
+  let writer = shared.writer
   // action 流 → SSE 事件；顺带标记「会话文件脏了」。
   agent.observe(action => {
     match web_event(action, @sys.now()) {
@@ -50,9 +69,9 @@ async fn run_webui(
         shared.abort.val = false
         shared.dirty.val = true
       }
+      @action.ConversationReset(_) => web_on_reset(shared)
       @action.ToolResult(_)
       | @action.CompactDone(_)
-      | @action.ConversationReset(_)
       | @action.TurnEnd => shared.dirty.val = true
       _ => ()
     }
@@ -78,8 +97,25 @@ async fn run_webui(
         @async.sleep(400)
         if shared.dirty.val {
           shared.dirty.val = false
-          let next = persist(writer.val, agent)
-          writer.val = next
+          // 换会话窗口期（/api/new 已把 reset 入队、还没归约）：不 flush。此时
+          // state 还是旧会话，而 writer 马上要换成新文件 —— 拿新 writer flush
+          // 旧 state 就是旧对话泄漏进新文件；reset 归约时 observer 会把 dirty
+          // 重新置真，新会话第一条消息照常落盘。
+          if shared.next_writer.val is Some(_) {
+            continue
+          }
+          let taken = writer.val
+          let next = persist(taken, agent)
+          // persist 有 await：回来时 writer 可能已被 observer 换成新会话的。只回写
+          // 还是同一文件的那个（旧 writer 的推进版），别把新 writer 覆盖掉。
+          let still_current = match (taken, writer.val) {
+            (Some(a), Some(b)) => a.file == b.file
+            (None, None) => true
+            _ => false
+          }
+          if still_current {
+            writer.val = next
+          }
         }
       }
     })
@@ -124,7 +160,6 @@ async fn run_webui(
             skills,
             tool_lookup,
             ext_tools,
-            writer,
             request,
             body,
             conn,
@@ -155,7 +190,6 @@ async fn web_handle(
   skills : Array[@context.Skill],
   tool_lookup : (Array[String]) -> Array[@action.PromptToolDefinition],
   ext_tools : Array[@action.PromptToolDefinition],
-  writer : @ref.Ref[@session.SessionWriter?],
   request : @http.Request,
   body : &@io.Reader,
   conn : @http.ServerConnection,
@@ -327,35 +361,58 @@ async fn web_handle(
       None =>
         web_json_msg(conn, "{\"ok\":false,\"error\":\"当前未落盘，无法新建会话\"}")
       Some(_) => {
-        // 旧会话先落盘，再开**新文件**：复用旧路径会写双 header、旧对话泄漏进
-        // 新会话、文件名 id 与 header id 不一致（trace 是唯一事实来源，文件身份
-        // 就是会话身份）。
-        let next = persist(writer.val, agent)
-        writer.val = next
-        let new_id = @session.new_session_id(@sys.now())
-        let cwd = match @env.current_dir() {
-          Some(cwd) => cwd
-          None => "."
-        }
-        let new_paths = @session.new_session_paths(
-          config.agent_dir,
-          cwd,
-          @sys.now(),
-        )
-        agent.enqueue(
-          @action.ConversationReset({
-            session_id: Some(new_id),
-            session_path: Some(new_paths.file),
-          }),
-        )
-        writer.val = Some(@session.SessionWriter::new(new_paths.file, new_id))
-        web_json_msg(conn, "{\"ok\":true,\"id\":" + web_q(new_id) + "}")
+        let new_paths = web_new_session(shared, agent, config.agent_dir, cwd)
+        web_json_msg(conn, "{\"ok\":true,\"id\":" + web_q(new_paths.id) + "}")
       }
     }
     return
   }
   conn.send_response(404, "Not Found")
   conn.end_response()
+}
+
+///|
+/// 「＋ 新会话」的服务端半边：旧会话先落盘，再开**新文件**。
+///
+/// 文件身份就是会话身份 —— **只有一个 id**：`new_session_paths` 生成的
+/// `paths.id` 同时用于文件名、header、`ConversationReset.session_id` 和浏览器
+/// 响应；任何一处另生成一个 id 都会让「文件名 id ≠ header id」，按响应 id
+/// 恢复就 NotFound（R4 M-1）。
+///
+/// writer 的换新**不在这里做**：这里只把新 writer 放进 `shared.next_writer`，
+/// 由 observer 在 `ConversationReset` 归约之后换上 —— 否则 400ms 落盘器可能拿
+/// 新 writer 去 flush 旧 state（旧对话整段泄漏进新文件），或把刚换上的新 writer
+/// 覆盖回旧的（R4 m-1）。旧会话 flush 完就把 dirty 清掉，落盘器不会在窗口期内
+/// 再 flush 一次旧 state。
+async fn web_new_session(
+  shared : WebShared,
+  agent : @runtime.Agent,
+  agent_dir : String,
+  cwd : String,
+) -> @session.SessionPaths {
+  let writer = shared.writer
+  let taken = writer.val
+  let next = persist(taken, agent)
+  // persist 有 await：回来时 writer 可能已被 observer 换成新会话的（上一次
+  // /api/new 刚归约）。只回写还是同一文件的那个，别把新 writer 覆盖掉。
+  let still_current = match (taken, writer.val) {
+    (Some(a), Some(b)) => a.file == b.file
+    (None, None) => true
+    _ => false
+  }
+  if still_current {
+    writer.val = next
+  }
+  let new_paths = @session.new_session_paths(agent_dir, cwd, @sys.now())
+  agent.enqueue(
+    @action.ConversationReset({
+      session_id: Some(new_paths.id),
+      session_path: Some(new_paths.file),
+    }),
+  )
+  shared.next_writer.val = Some(@session.SessionWriter::new(new_paths.file, new_paths.id))
+  shared.dirty.val = false
+  new_paths
 }
 
 ///|

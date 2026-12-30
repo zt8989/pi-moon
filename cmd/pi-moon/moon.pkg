@@ -35,6 +35,7 @@ warnings = "-79-67"
 
 import {
   "moonbitlang/core/immut/hashmap" @ihm,
+  "moonbitlang/async/fs" @fs,
 } for "wbtest"
 
 // Web UI 的 HTTP server（moonbitlang/async/http）只有 native 实现：
@@ -43,5 +44,7 @@ options(
   targets: {
     "webui.mbt": [ "native" ],
     "webui_js.mbt": [ "js" ],
+    // 「＋ 新会话」测试要真写文件 + 跑 native 才有的 webui.mbt。
+    "webui_wbtest.mbt": [ "native" ],
   },
 )

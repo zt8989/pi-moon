@@ -1048,8 +1048,13 @@ pub async fn find_file_by_id(directory : String, id : String) -> String? {
 /// 新会话 id：时间有序的 UUIDv7（与 pi 同一形状，粘给 pi 的 `--session` 也能用）。
 /// 上游没有现成的 uuid 包，这里用 `@random` 自己拼：48 位毫秒时间戳 + 版本 7 +
 /// 变体位 + 随机数。
+///
+/// 随机位必须真的随机：生成器用 `@random.Rand()`（从平台熵 `@env.rand(32)` 取种，
+/// 拿不到熵时 core 自己回落固定 seed），**不能**用无参 `chacha8()` —— 它的
+/// 默认 seed 是常量，每次 new 一个同 seed 生成器，随机 74 位就恒为常量，id 退化
+/// 成毫秒的纯函数（R4 M-2：并行启动的两个进程落在同一毫秒就写进同一个文件）。
 pub fn new_session_id(now_ms : Int64) -> String {
-  let rand = @random.Rand::chacha8()
+  let rand = @random.Rand::Rand()
   let bytes : Array[Byte] = []
   let mut index = 0
   while index < 16 {

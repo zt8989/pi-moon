@@ -365,11 +365,15 @@ async test "会话路径：pi 同形命名（sessions/ 布局）、--continue �
   let id = new_session_id(1792919052172L)
   assert_eq(id.length(), 36)
   assert_true(id.get_char(14) == Some('7'))
+  assert_true(id.get_char(19) == Some('8') || id.get_char(19) == Some('9') ||
+  id.get_char(19) == Some('a') || id.get_char(19) == Some('b'))
   // 新布局：sessions/<cwd 编码>/<时间戳>_<id>.jsonl。
   let paths = new_session_paths(dir, "/a/b", 1792919052172L)
   assert_true(paths.file.has_prefix(dir + "/sessions/"))
   assert_true(paths.file.contains("--a-b--/"))
   assert_true(paths.file.has_suffix(".jsonl"))
+  // 文件名里的 id 就是 paths.id（文件身份 = 会话身份）。
+  assert_eq(session_id_from_path(paths.file), paths.id)
   @fs.rmdir(dir, recursive=true) catch {
     _ => ()
   }
@@ -544,4 +548,60 @@ async test "UI 事件不落盘：随便翻页滚动，flush 前后文件一个�
 test "Q2：encode_cwd 与 pi 逐字符一致 —— 空格不再替换" {
   assert_eq(encode_cwd("/a/b c"), "--a-b c--")
   assert_eq(encode_cwd("/home/u/.guard-proj"), "--home-u-.guard-proj--")
+}
+
+///|
+test "M-2：同一毫秒两次 new_session_id 必须不同（随机位不能是固定 seed 的常量）" {
+  // R4 M-2：`Rand::chacha8()` 无参用固定默认 seed，每次 new_session_id 都
+  // new 一个同 seed 生成器 → 随机 74 位恒为常量，id 退化为毫秒的纯函数。
+  // 并行启动的两个进程落在同一毫秒就写进同一个文件。
+  let now = 1792919052172L
+  let ids : Array[String] = []
+  for _ in 0..<64 {
+    ids.push(new_session_id(now))
+  }
+  // 时间戳位必须全部相同（同一毫秒）—— 证明差异只来自随机位。
+  for id in ids {
+    assert_eq(id[:13], ids[0][:13])
+  }
+  let distinct = {
+    let set = @ihm.HashMap::empty()
+    let mut acc = set
+    for id in ids {
+      acc = acc.insert(id, true)
+    }
+    acc
+  }
+  assert_eq(distinct.size(), 64)
+}
+
+///|
+async test "M-2：new_session_paths 同毫秒并发 → 两个不同文件；文件名 id == header id" {
+  // 真实场景：两个进程同一毫秒启动，各自 new_session_paths；撞上就是双 header
+  // 消息交叉写进同一个文件（R4 真机 12 次并行撞 1 次）。
+  let dir = "_build/session-test/m2"
+  @sys.mkdir_p(dir) catch { _ => abort("mkdir") }
+  @fs.rmdir(dir, recursive=true) catch { _ => () }
+  @sys.mkdir_p(dir) catch { _ => abort("mkdir") }
+  let now = 1792919052172L
+  let a = new_session_paths(dir, "/a/b", now)
+  let b = new_session_paths(dir, "/a/b", now)
+  assert_false(a.file == b.file)
+  assert_false(a.id == b.id)
+  // 各自写 header：文件名 id 与 header id 一致，两个文件互不串。
+  let state = session_state()
+  let wa = SessionWriter::new(a.file, a.id)
+  let wb = SessionWriter::new(b.file, b.id)
+  let (_wa2, _) = wa.flush(state) catch { err => abort(err.to_string()) }
+  let (_wb2, _) = wb.flush(state) catch { err => abort(err.to_string()) }
+  let ha = (@fs.read_file(a.file) catch { _ => abort("a missing") }).text()
+  let hb = (@fs.read_file(b.file) catch { _ => abort("b missing") }).text()
+  let header_a = ha.split("\n").collect()[0]
+  let header_b = hb.split("\n").collect()[0]
+  assert_true(header_a.contains("\"id\":\"" + a.id + "\""))
+  assert_true(header_b.contains("\"id\":\"" + b.id + "\""))
+  assert_eq(session_id_from_path(a.file), a.id)
+  assert_eq(session_id_from_path(b.file), b.id)
+  assert_false(session_id_from_path(a.file) == session_id_from_path(b.file))
+  @fs.rmdir(dir, recursive=true) catch { _ => () }
 }

@@ -31,6 +31,13 @@ struct WebShared {
   base : @ref.Ref[Int]
   /// 会话文件需要落盘（TurnEnd / 工具结果之后置真，落盘器消费）。
   dirty : @ref.Ref[Bool]
+  /// 当前会话文件的 writer（HTTP handler 与 400ms 落盘器共用的同一个）。
+  writer : @ref.Ref[@session.SessionWriter?]
+  /// `/api/new` 换会话时待切换的新 writer：observer 在 **ConversationReset 归约
+  /// 之后**（state 已经是新会话）才把它换上；挂起期间落盘器不 flush 任何东西 ——
+  /// 永远不会出现「新 writer + 旧 state」（旧对话泄漏进新文件）或「旧 writer 覆盖
+  /// 刚换上的新 writer」（新会话写进旧文件）（R4 m-1）。
+  next_writer : @ref.Ref[@session.SessionWriter?]
 }
 
 ///|
