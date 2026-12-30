@@ -40,7 +40,14 @@ async fn web_sse_tick(
 ) -> Bool {
   let events = shared.events.val
   let base = shared.base.val
-  let mut start = cursor.val - base
+  // len 必须与 base 在同一同步段抓下（R8-m1）：resync 分支的 emit 是 async
+  // 的（snapshot 一次可能超 4K 发送缓冲，对不读的 socket 会一直 yield 到
+  // 可写），期间泵可以继续 web_push（原地追加变长 / 砍半换数组）。这些
+  // 快照之后的事件不在 snapshot 里，回写时现读 events.length() 会把
+  // cursor 一并越过它们 —— 下一帧永不补送。用快照时刻冻结的长度，cursor
+  // 恰好落在「快照含到的最后一条」之后，下一帧从它们续传。
+  let len = events.length()
+  let start = cursor.val - base
   if start < 0 {
     // 队列砍前半会把 base 推进 drop 格：长期挂着的连接（cursor 落在
     // 砍掉的区间里）算出来的 start 是负数 —— 不拦住的话 events[负数]
@@ -48,8 +55,7 @@ async fn web_sse_tick(
     // 个 delta 事件，两轮就触发一次砍半）；只拦不跳也不行，cursor
     // 停在负数永远追不上，连接从此只收 ping（实机第二次抓到）。
     emit("data: " + snapshot() + "\n\n")
-    start = events.length()
-    cursor.val = base + events.length()
+    cursor.val = base + len
     return true
   }
   if start < events.length() {
