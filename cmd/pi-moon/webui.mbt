@@ -16,6 +16,46 @@ fn web_push(shared : WebShared, json : String) -> Unit {
 }
 
 ///|
+/// /events 推送的一帧：读共享队列，把 cursor 之后的新事件续传给连接。
+///
+/// 返回是否写出了内容（调用方据此决定发不发心跳）。cursor 用 Ref 传入：
+/// 跨帧持有，帧内回写。base 与 events 必须在**同一个同步段**抓下
+/// （R7-m4）：emit 是 async 的 —— 发送缓冲满时写 socket 会 yield，期间
+/// 泵可以继续 `web_push`、甚至砍半换数组。cursor 回写必须用抓下的那份
+/// base 配（旧）数组长度，才等于「最后一条已写事件的绝对序号 + 1」；
+/// 若回写时现读 shared.base.val，砍半已把 base 推进 drop 格，算出的
+/// cursor 比正确值大 drop，该连接随后漏掉最多 ~800 条事件。
+async fn web_sse_tick(
+  shared : WebShared,
+  cursor : @ref.Ref[Int],
+  emit : async (String) -> Unit,
+) -> Bool {
+  let events = shared.events.val
+  let base = shared.base.val
+  let mut start = cursor.val - base
+  if start < 0 {
+    // 队列砍前半会把 base 推进 drop 格：长期挂着的连接（cursor 落在
+    // 砍掉的区间里）算出来的 start 是负数 —— 不拦住的话 events[负数]
+    // 直接 panic 掀翻整个服务器（R6 探针实机抓到：流式回合每回合上千
+    // 个 delta 事件，两轮就触发一次砍半）；只拦不跳也不行，cursor
+    // 停在负数永远追不上，连接从此只收 ping（实机第二次抓到）。被砍
+    // 掉的事件补不回来，跳到当前窗口队首续传。
+    start = 0
+    cursor.val = base
+  }
+  if start < events.length() {
+    let mut i = start
+    while i < events.length() {
+      emit("data: " + events[i] + "\n\n")
+      i = i + 1
+    }
+    cursor.val = base + events.length()
+    return true
+  }
+  false
+}
+
+///|
 /// `ConversationReset` 归约完成后的 writer 换新（observer 回调里调）。
 ///
 /// `pump` 是同步的：reduce → observer 之间没有 await，所以这里看到的 state 一定
@@ -292,32 +332,19 @@ async fn web_handle(
     conn.write_string("retry: 2000\n\n")
     conn.write_string("data: " + web_snapshot(agent.state) + "\n\n")
     conn.flush()
-    let mut cursor = shared.base.val + shared.events.val.length()
+    let cursor : @ref.Ref[Int] = @ref.Ref(
+      shared.base.val + shared.events.val.length(),
+    )
     // 心跳 + 事件推送；断连时写不出去就收工（页面会自己重连）。
     let alive = true
     let mut ticks = 0
     while alive {
       @async.sleep(150)
-      let events = shared.events.val
-      let mut start = cursor - shared.base.val
-      if start < 0 {
-        // 队列砍前半会把 base 推进 drop 格：长期挂着的连接（cursor 落在
-        // 砍掉的区间里）算出来的 start 是负数 —— 不拦住的话 events[负数]
-        // 直接 panic 掀翻整个服务器（R6 探针实机抓到：流式回合每回合上千
-        // 个 delta 事件，两轮就触发一次砍半）；只拦不跳也不行，cursor
-        // 停在负数永远追不上，连接从此只收 ping（实机第二次抓到）。被砍
-        // 掉的事件补不回来，跳到当前窗口队首续传。
-        start = 0
-        cursor = shared.base.val
-      }
-      if start < events.length() {
-        let mut i = start
-        while i < events.length() {
-          conn.write_string("data: " + events[i] + "\n\n")
-          i = i + 1
-        }
+      let wrote = web_sse_tick(shared, cursor, async fn(line) {
+        conn.write_string(line)
+      })
+      if wrote {
         conn.flush()
-        cursor = shared.base.val + events.length()
         ticks = 0
       } else {
         conn.write_string(": ping\n\n")
