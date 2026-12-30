@@ -293,6 +293,54 @@ async fn read_sse_line_or_abort(
 }
 
 ///|
+/// 等响应头（写完请求体之后的 `end_request()`），同时轮询中断（R8-m2）。
+///
+/// 网关在首个 token 就绪时才回响应头，历史越大 TTFT 越长 —— 不纳入检查点
+/// 的话，压缩中点「新会话」要干等完整 TTFT（真机实测 12–27s 基线缩到
+/// 2.8s 后剩下的全是这段）。与 `read_sse_line_or_abort` 同一套 task group
+/// 竞速：谁先完成谁 `return_immediately`，轮询每 100ms 查一次。
+///
+/// 返回 `Ok(response)`：头到了。`Err(())`：轮询查到中断 —— 连接就此废弃
+/// （调用方的 `defer client.close()` 收尾，被取消的读任务丢掉的是中断
+/// 场景下的废弃数据）。transport 错误从 `end_request()` 原样向上抛，
+/// 调用方照旧报 transport error。
+async fn end_request_or_abort(
+  client : @http.Client,
+  should_abort : () -> Bool,
+) -> Result[@http.Response, Unit] {
+  let winner : @ref.Ref[Bool] = @ref.Ref(false)
+  let result : @ref.Ref[Result[@http.Response, Unit]] = @ref.Ref(Err(()))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(async fn() {
+      // 等响应头：transport 错误从这里向上传播。
+      let response = client.end_request()
+      if winner.val {
+        return
+      }
+      winner.val = true
+      result.val = Ok(response)
+      group.return_immediately(())
+      return
+    })
+    group.spawn_bg(async fn() {
+      // 中断轮询：查到就返回 Err（result 初始值）。
+      while !should_abort() {
+        if winner.val {
+          return
+        }
+        @async.sleep(100)
+      }
+      if winner.val {
+        return
+      }
+      winner.val = true
+      group.return_immediately(())
+      return
+    })
+  }
+  result.val
+}
+
 ///|
 /// 压缩被用户中断时的报错文案（CompactFailed 的 error 字段）。
 fn compact_aborted_text() -> String {
@@ -662,8 +710,9 @@ fn part_text(part : @message.AssistantPart) -> String {
 ///
 /// 失败用 `Err` 返回而不是 dispatch：调用方要先把两次摘要（历史 + 半轮前缀）
 /// 都拿到才 dispatch 一条 `compact.done`。
-/// 一次摘要调用。`should_abort` 在 SSE 行边界轮询（R7-m5）：压缩不再
-/// 无视中断 —— 轮询查到就放弃本次调用，历史原样保留。
+/// 一次摘要调用。`should_abort` 在「等响应头」与 SSE 行边界轮询（R7-m5；
+/// 响应头段是 R8-m2 外扩的检查点）：压缩不再无视中断 —— 轮询查到就放弃
+/// 本次调用，历史原样保留。
 async fn summarization_call(
   resolved : ResolvedProvider,
   system_prompt : String,
@@ -698,7 +747,12 @@ async fn summarization_call(
   defer client.close()
   let response = try {
     client.write(body)
-    client.end_request()
+    // 等响应头也在检查点内（R8-m2）：网关在首个 token 就绪时才回头，历史
+    // 越大 TTFT 越长 —— 不纳入的话压缩中点「新会话」要干等完整 TTFT。
+    match end_request_or_abort(client, should_abort) {
+      Ok(response) => response
+      Err(_) => return Err("用户中断了压缩")
+    }
   } catch {
     err => return Err("transport error: " + err.to_string())
   }
@@ -792,7 +846,8 @@ async fn run_compact_effect(
 ) -> Unit {
   // 中断在压缩里同样生效（R7-m5）：run_compact 之前从不读 should_abort，
   // 压缩中点「新会话」/按停止只能干等 1-2 次 LLM 调用结束。入口先查一次，
-  // 流内由 summarization_call 的行边界轮询查。
+  // 连接/写请求/等响应头由 end_request_or_abort 的轮询查（R8-m2），响应头
+  // 之后由 summarization_call 的行边界轮询查。
   if should_abort() {
     dispatch.send(
       @action.CompactFailed({ error: compact_aborted_text(), }),

@@ -605,6 +605,55 @@ async test "read_sse_line_or_abort 无中断时正常读行" {
 
 ///|
 
+///|
+/// R8-m2：等响应头也在中断检查点内。server 收下请求但不回头（客户端挂在
+/// end_request 上，等价于 TTFT 阶段的网关），中断立刻立起 —— 修前这里要
+/// 干等 server 回头，压缩中点「新会话」要等完整 TTFT。
+async test "end_request_or_abort 在响应头前返回中断" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, _conn) => {
+        // 不 send_response：客户端挂在等响应头上。
+        return
+      })
+    }
+    group.add_defer(() => server.close())
+    let client = @http.post_stream("http://127.0.0.1:\{server.addr.port()}")
+    defer client.close()
+    client.write("{}")
+    let started = @async.now()
+    let outcome = end_request_or_abort(client, fn() { true })
+    let elapsed = @async.now() - started
+    assert_true(outcome is Err(_))
+    assert_true(elapsed < 5000)
+  }
+}
+
+///|
+/// 没有中断时行为不变：server 正常回头，拿到响应。
+async test "end_request_or_abort 无中断时拿到响应头" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let client = @http.post_stream("http://127.0.0.1:\{server.addr.port()}")
+    defer client.close()
+    client.write("{}")
+    let outcome = end_request_or_abort(client, fn() { false })
+    assert_true(outcome is Ok(response) && response.code == 200)
+  }
+}
+
+///|
+
 // ─── 外部工具（扩展注册的工具）────────────────────────────────────────────────
 
 ///|
