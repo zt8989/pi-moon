@@ -365,14 +365,14 @@ fn web_html() -> String {
     #|function toolDone(id,ok,text){const c=tools[id];if(!c)return;c.className='tool '+(ok?'ok':'err');c.classList.remove('run');c.querySelector('.st').textContent=ok?'完成':'失败';c.querySelector('.out').textContent=text||'(无输出)'}
     #|function toolProg(id,text){const c=tools[id];if(!c)return;c.querySelector('.out').textContent=text;c.classList.add('open')}
     #|function onEvent(m){switch(m.t){
-    #| case 'snapshot':chat.innerHTML='';for(const k in tools)delete tools[k];
+    #| case 'snapshot':chat.innerHTML='';for(const k in tools)delete tools[k];streamEl=null;thinkEl=null;
     #|  for(const msg of m.messages){if(msg.role==='user')addMsg('user',msg.text);else if(msg.role==='assistant'){addMsg('assistant',msg.text);for(const c of (msg.calls||[]))toolCard(c.id,c.name,c.args)}else if(msg.role==='tool')toolDone(msg.id,msg.ok,msg.text)}
     #|  busy=m.phase!=='idle';setStatus(busy?'生成中…':'');meta(m);break;
     #| case 'user':addMsg('user',m.text);busy=true;setStatus('生成中…');break;
     #| case 'status':busy=true;setStatus('生成中…');break;
     #| case 'delta':ensureStream();streamEl.textContent+=m.text;scroll();break;
     #| case 'think':ensureThink();thinkEl.textContent+=m.text;scroll();break;
-    #| case 'assistant':if(streamEl){streamEl.textContent='';}const a=addMsg('assistant',m.text);if(streamEl)a.remove?.();streamEl=null;thinkEl=null;break;
+    #| case 'assistant':if(streamEl)streamEl.remove();addMsg('assistant',m.text);streamEl=null;thinkEl=null;break;
     #| case 'error':streamEl=null;thinkEl=null;addMsg('error','✗ '+m.text);break;
     #| case 'tool':toolCard(m.id,m.name,m.args);break;
     #| case 'toolprog':toolProg(m.id,m.text);break;
@@ -383,7 +383,7 @@ fn web_html() -> String {
     #| case 'compact':addMsg('error','↻ 压缩完成：'+m.summarized+' 条 → '+m.kept+' 条');break;
     #| case 'compactfailed':addMsg('error','↻ 压缩失败');break;
     #| case 'tools':setStatus('工具集：'+m.names);break;
-    #| case 'reset':chat.innerHTML='';for(const k in tools)delete tools[k];busy=false;setStatus('新会话');break;
+    #| case 'reset':chat.innerHTML='';for(const k in tools)delete tools[k];streamEl=null;thinkEl=null;busy=false;setStatus('新会话');break;
     #|}}
     #|function meta(m){document.getElementById('meta').textContent=m.provider+'/'+m.model+' · '+m.session.slice(0,8)+' · '+m.cwd}
     #|function addMsg(cls,text){const e=el('div','msg '+cls);if(cls==='assistant'){e.append(md(text))}else{e.textContent=text}chat.append(e);scroll();return e}
