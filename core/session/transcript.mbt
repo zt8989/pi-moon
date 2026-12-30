@@ -102,7 +102,9 @@ pub fn transcript_json(file : TranscriptFile) -> Json {
   }
   jobj([
     ("session", jstr(file.session_id)),
-    ("trace", jstr(file.path)),
+    // 会话文件路径（就是 PI_MOON_SESSION 指的那份；键名从 trace 改成 file ——
+    // 存储层最后一处 trace 命名，R4 m-6）。
+    ("file", jstr(file.path)),
     ("model", model),
     ("entries", jarr(items)),
   ])

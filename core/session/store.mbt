@@ -879,7 +879,7 @@ fn replay_file(text : String, session_id : String) -> ReplayAcc {
 }
 
 ///|
-/// 读一个会话文件（traces 目录下的 JSONL，唯一事实来源）。
+/// 读一个会话文件（sessions/ 目录下的 JSONL，唯一事实来源）。
 /// 文件不存在 / 空文件返回 None（当新会话）。
 pub async fn load_session(path : String, session_id : String) -> LoadedSession? {
   let exists = @sys.exists(path) catch { _ => false }

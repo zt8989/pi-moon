@@ -30,10 +30,14 @@ native 走 socket + TLS，js 走 `fetch`（`@http` 自己按目标选了实现�
 
 ## 配置：与 pi 同址、同形状
 
-目录解析与 pi 一致：
+形状与 pi 一致，位置是 pi-moon 自己的（`~/.pi-moon`，与 pi 的 `~/.pi/agent` 分开）。
+优先级从高到低：
 
 ```
-PI_CODING_AGENT_DIR   （有就用）
+--agent-dir <path>    （命令行给了就用它，压过下面所有环境变量）
+PI_MOON_AGENT_DIR     （有就用）
+PI_CODING_AGENT_DIR   （pi 兼容回落：有就用 —— 注意此时 agent_dir 与 pi 同一个，
+                       skills 兼容层不会把 ~/.pi/agent/skills 扫两遍）
 USERPROFILE | HOME    →  /.pi-moon
 ```
 

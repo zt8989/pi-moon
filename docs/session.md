@@ -119,8 +119,9 @@ target 按 `{line, op, index}` 三元组定位：line 必填；op / index 可选
 CLI 在**一个回合跑完**后 flush 一次（以及启动装载后、退出前）。这是刻意的粒度：
 
 - 写盘不是环上的 action，不参与 reducer，也不打断流式输出；
-- 同一个 `flush` 既给一次性模式用，也给 TUI 用：TUI 在每回合结束、压缩之后、
-  退出前各 flush 一次（界面上不会出现「聊了半天文件里只有第一句」）。
+- 同一个 `flush` 既给一次性模式用，也给 Web UI 用：Web UI 不在回合边界 flush，
+  而是每 400ms 轮询一次「脏」标记（回合开工 / 工具结果 / 压缩完成 / 回合结束置脏），
+  醒来就把还没落盘的部分追加进去（页面上不会出现「聊了半天文件里只有第一句」）。
 - 一回合内崩溃会丢这一回合（包括它的工具调用），但不会丢掉更早的历史；
 - `SessionWriter` 是**值类型**：`flush` 返回新的 writer + 游标，调用方把
   `SessionPersisted(cursor)` 送回环上。写失败保留旧游标，下一次再重试。
@@ -170,18 +171,19 @@ pi-moon --session 01a17290-d39e-7e4f-a66a-1f3668ba612c
 # 恢复 sessions 目录里最新的那份
 moon run cmd/pi-moon -- -c -p "刚才说到哪了？"
 
-# 多轮 TUI（/exit 退出，/continue 续跑当前回合，/resume 开会话面板）
+# 多轮 Web UI（浏览器打开提示的地址；页面里 /new 新会话、/tools 换工具、/compact 压缩）
 moon run cmd/pi-moon -- -i
 
 # 不读不写
 moon run cmd/pi-moon -- --no-session -p "..."
 ```
 
-TUI 里 `/resume` 列 cwd 对应目录下的会话（修改时间倒序），其余目录的也会列出
-（文件头里带 cwd，恢复后接着那份写）。条目显示 id（退出提示用的就是它）。
-Enter 后用 `SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体装回，
-落盘器换成 `SessionWriter::restored` 的游标 —— 接着同一份文件写，不往旧文件
-追加当前会话的历史。
+Web UI 的侧栏列 cwd 对应目录下的会话（`/api/sessions`，修改时间倒序，条目显示
+文件名里的 id 与时间）。`-i` 启动时按 `-c` / `--session` 装载，装载走
+`SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体装回，落盘器换成
+`SessionWriter::restored` 的游标 —— 接着同一份文件写，不往旧文件追加当前会话的
+历史。页面里点「＋ 新会话」走 `/api/new`：旧会话先落盘，再开一个新文件
+（文件名 id = header id = 响应 id），新 writer 在 `ConversationReset` 归约之后换上。
 
 stderr 会打出这一次用的是哪个文件、恢复了多少：
 

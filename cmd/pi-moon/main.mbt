@@ -8,17 +8,17 @@
 let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "\n" +
   "用法:\n" +
-  "  pi-moon                      全屏 TUI（默认落盘，可 -c 恢复）\n" +
+  "  pi-moon                      Web UI（浏览器打开提示的地址；默认落盘，可 -c 恢复）\n" +
   "  pi-moon -p \"你的问题\"        跑一条就退出\n" +
   "  pi-moon session get --session <file|id>\n" +
   "                             会话 JSONL → 带 ref 的 transcript（中间态）\n" +
   "  pi-moon session patch --session <file|id> --json '<patch>'\n" +
   "                             追加投影（append-only）改会话，先校验完整性\n" +
   "  pi-moon --list-models          看 pi 配置里有什么 provider / model\n" +
-  "  echo \"问题\" | pi-moon          从 stdin 读 prompt（不启 TUI）\n" +
+  "  echo \"问题\" | pi-moon          从 stdin 读 prompt（不起 Web UI）\n" +
   "\n" +
   "选项:\n" +
-  "  -p, --prompt <text>      用户消息；省略时：终端进 TUI，管道读 stdin\n" +
+  "  -p, --prompt <text>      用户消息；省略时：起 Web UI，管道读 stdin\n" +
   "  -P, --provider <name>    覆盖 settings.json 的 defaultProvider\n" +
   "  -m, --model <id>         覆盖 settings.json 的 defaultModel\n" +
   "      --api-key <key>      覆盖 models.json / auth.json / 环境变量\n" +
@@ -44,7 +44,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "  -c, --continue           恢复 sessions 目录里最新的会话\n" +
   "      --no-session         不落盘 / 不恢复\n" +
   "  -i, --interactive        Web UI（默认交互模式；浏览器打开提示的地址）\n" +
-  "                             TUI 里 /tools 换工具，/compact 压缩上下文，/exit 退出\n" +
+  "                             页面里 /new 新会话，/tools 换工具，/compact 压缩上下文\n" +
   "      --no-trace           不打印轨迹树\n" +
   "  -h, --help               显示这段文字"
 
@@ -995,7 +995,7 @@ async fn run(args : CliArgs) -> Unit {
   for diagnostic in prompt_templates.1 {
     eprintln("[prompts] " + diagnostic)
   }
-  // 会话两份文件：存在就恢复，不存在就新建。（远程握手要带 session id，
+  // 会话文件：存在就恢复，不存在就新建。（远程握手要带 session id，
   // 所以这段提到 prompt 组装之前。）
   let paths = resolve_session_paths(config, args, cwd)
   let session_id = match paths {
@@ -1420,7 +1420,7 @@ async fn run(args : CliArgs) -> Unit {
     eprintln(notice)
   }
   print_report(agent, !args.no_trace)
-  // 恢复提示：同 TUI 退出 —— 真落过盘、说过话才提。
+  // 恢复提示：真落过盘、说过话才提。
   match paths {
     Some(paths) =>
       if agent.state.messages.length() > 0 {
@@ -1435,7 +1435,7 @@ async fn run(args : CliArgs) -> Unit {
 
 ///|
 /// 输入里的 `/skill:<name>` 展开成 XML 块（只在开头匹配时才读文件）。
-/// 原 TUI 侧函数，TUI 移除后由 Web UI 与 -p 共用。
+/// Web UI 与 -p 共用。
 async fn expand_skill_input(
   text : String,
   skills : Array[@context.Skill],
@@ -1473,7 +1473,7 @@ async fn runtime_failure(error : String) -> Unit {
 // （append-only），追加前先做完整性校验，不过就不写。
 
 ///|
-/// 从 `--session <路径|id>` 解析出事实来源文件。id 走 traces 目录解析。
+/// 从 `--session <路径|id>` 解析出事实来源文件。id 走 sessions/ 目录解析。
 async fn session_file_of(
   agent_dir : String,
   target : String,

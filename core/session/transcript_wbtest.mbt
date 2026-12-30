@@ -811,3 +811,23 @@ async test "m-8：同一合成锚多次 insert_after 按文件顺序排（A, C, 
   remove_file(path)
   remove_file(path2)
 }
+
+///|
+async test "m-6：session get 输出的文件路径键是 file（存储层不再有 trace 命名）" {
+  let path = session_test_path("get-file-key")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s-get\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"U1\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let json = transcript_json(file).stringify()
+  assert_true(json.contains("\"session\":\"s-get\""))
+  assert_true(json.contains("\"file\":\"" + path + "\""))
+  assert_false(json.contains("\"trace\":"))
+  remove_file(path)
+}

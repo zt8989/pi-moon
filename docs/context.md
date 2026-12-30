@@ -113,10 +113,12 @@ read 就写 `bash`（模型得有一条能读文件的路）；两个都没有�
 - 模板的展开（`$1` / `$@` / `${1:-default}` 替换）在输入侧，装载层只负责
   发现与展示。
 
-## 启动横幅（TUI）
+## 启动横幅
 
-对话页顶部常驻四段（`cmd/pi-moon/main.mbt` 的 `build_banner`），形状与 pi
-的启动画面同形：标签行 + 缩进换行的清单，段间空行：
+`cmd/pi-moon/main.mbt` 的 `build_banner`（TUI 时代的对话页顶部四段，形状与 pi
+的启动画面同形：标签行 + 缩进换行的清单，段间空行）。现在 Web UI 与 `-p` 模式下
+横幅不画，各段改为按需打到 stderr（`[config]` / `[skills]` / `[prompts]` / `[ext]`），
+`[Skill conflicts]` 这类诊断段会随技能诊断一起输出：
 
 ```text
  [Context] AGENTS.md, ~/.pi-moon/AGENTS.md
