@@ -468,6 +468,7 @@ async fn web_new_session(
   agent : @runtime.Agent,
   agent_dir : String,
   cwd : String,
+  spin_budget~ : Int = 6000,
 ) -> @session.SessionPaths {
   shared.persist_lock.acquire()
   // 已有待切换的新会话（上一次点击还没归约）：合并 —— 返回同一个待切换 id。
@@ -510,24 +511,28 @@ async fn web_new_session(
       shared.abort.val = false
     }
     // 超时仍忙：留着 abort=true 与 switching=true，让在跑的 effect 在下一个
-    // 检查点停；期间落盘器照常能把迟到的输出补进旧文件（见下面 skip 的放宽）。
-  }
-  // reset 排在队列最后：此刻队列里已入队的动作全都属于旧会话，必须先等泵把
-  // 它们归约完（只等归约，不等在跑的 effect —— 回合进行中点新会话不能被卡到
-  // 回合结束），再落盘。
-  while agent.queued() > 0 {
-    @async.sleep(2)
+    // 检查点停；此刻 400ms 落盘器正阻塞在本函数持有的 persist_lock 上，迟到的
+    // 输出由下面的收尾循环自己 persist 补进旧文件。
   }
   // 先等已入队的动作归约完，再 persist；循环到「一次 flush 期间没有任何新
   // 动作归约、队列也空、也没有在跑的 effect」为止。期间到达的消息全部进旧
   // 文件（代次校验，R5-M1c）。busy 是 R6-M1 补的退出条件：在跑 effect 迟到的
   // llm.done / turn.end 不等它落地就 enqueue reset 的话，那些输出会落到新
-  // state 上（泄漏进新会话）。等待必须真 yield（sleep）。上限 ~12s：abort 没
-  // 被 effect 侧理睬（should_abort 不轮询）时不能永远挡住换会话。
+  // state 上（泄漏进新会话；本函数持锁期间落盘器进不来，只有这里的 persist
+  // 能写文件）。等待必须真 yield（sleep）。
+  // 有界（R7-m1）：里外两层共用同一份 tick 预算（spin_budget × 2ms，默认
+  // 6000 ≈ ~12s）。只给外层计数的旧写法在 provider 无视 abort 时是无界的 ——
+  // AbortRequest 自己排在队列里，泵卡在在跑的 effect 里不归约它，内层的
+  // 「等队列清空」永不完（探针实测 45s）。预算耗尽就继续收尾：reset 之后被
+  // 抱下的 effect 输出落在新会话之前先归约到旧 state，reset 一起被抱弃；
+  // 新 state 侧由相位/节点守卫丢弃，不泄漏。代价：预算耗尽后 effect 才送出的
+  // 回答若未赶上任何一次 persist，就不进旧文件（旧文件留悬置回合）—— 与
+  // 崩溃中断的形状同口径，是「有界等待换会话」的明码标价。
   let mut tail_ticks = 0
-  while true {
-    while agent.queued() > 0 {
+  while tail_ticks <= spin_budget {
+    while agent.queued() > 0 && tail_ticks <= spin_budget {
       @async.sleep(2)
+      tail_ticks = tail_ticks + 1
     }
     let gen_before = shared.dirty_gen.val
     web_persist_locked(shared, agent)
@@ -535,9 +540,6 @@ async fn web_new_session(
       break
     }
     tail_ticks = tail_ticks + 1
-    if tail_ticks > 6000 {
-      break
-    }
     @async.sleep(2)
   }
   // —— 从这里到 enqueue 是无 yield 的原子段 ——
