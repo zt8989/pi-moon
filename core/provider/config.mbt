@@ -434,17 +434,25 @@ fn parse_auth(json : Json?) -> Map[String, String] {
 }
 
 ///|
-/// `~/.pi/agent`（或 `PI_CODING_AGENT_DIR` 指到的那一份）。
+/// pi-moon 自己的配置根目录：默认 `~/.pi-moon`（R3 之后的 owner 指令 ——
+/// 不再默认读 pi 的 `~/.pi/agent`，配置冲突从根上消解）。
+/// 覆盖顺序：`PI_MOON_AGENT_DIR` > `PI_CODING_AGENT_DIR`（兼容保留）> 默认。
 pub fn resolve_agent_dir(env : Map[String, String]) -> String {
+  match env.get("PI_MOON_AGENT_DIR") {
+    Some(dir) =>
+      if !dir.is_empty() {
+        return trim_trailing_slash(dir)
+      }
+    None => ()
+  }
   match env.get("PI_CODING_AGENT_DIR") {
     Some(dir) =>
-      if dir.is_empty() {
-        default_agent_dir(env)
-      } else {
-        trim_trailing_slash(dir)
+      if !dir.is_empty() {
+        return trim_trailing_slash(dir)
       }
-    None => default_agent_dir(env)
+    None => ()
   }
+  default_agent_dir(env)
 }
 
 ///|
@@ -457,7 +465,7 @@ fn default_agent_dir(env : Map[String, String]) -> String {
     Some(home) => home
     None => "."
   }
-  trim_trailing_slash(home) + "/.pi/agent"
+  trim_trailing_slash(home) + "/.pi-moon"
 }
 
 ///|
@@ -522,6 +530,14 @@ pub async fn load_pi_config(agent_dir? : String) -> PiConfig {
     None => resolve_agent_dir(env)
   }
   let diagnostics : Array[String] = []
+  // 首启自建：配置目录不存在就建（此时里面还没有任何文件，读到的全是默认值；
+  // 之后用户写 settings.json / models.json / 会话文件都在这份目录里）。
+  let dir_exists = @sys.exists(dir) catch { _ => false }
+  if !dir_exists {
+    @sys.mkdir_p(dir) catch {
+      err => diagnostics.push("无法创建配置目录 " + dir + "：" + err.to_string())
+    }
+  }
   let models_json = read_json_file(dir + "/models.json", diagnostics)
   let auth_json = read_json_file(dir + "/auth.json", diagnostics)
   let settings_json = read_json_file(dir + "/settings.json", diagnostics)

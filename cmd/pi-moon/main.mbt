@@ -23,7 +23,8 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "  -m, --model <id>         覆盖 settings.json 的 defaultModel\n" +
   "      --api-key <key>      覆盖 models.json / auth.json / 环境变量\n" +
   "      --thinking <level>   off | minimal | low | medium | high | xhigh | max\n" +
-  "      --agent-dir <dir>    pi 配置目录（默认 PI_CODING_AGENT_DIR 或 ~/.pi/agent）\n" +
+  "      --agent-dir <dir>    pi-moon 配置目录（默认 PI_MOON_AGENT_DIR /\n" +
+  "                             PI_CODING_AGENT_DIR 或 ~/.pi-moon）\n" +
   "      --max-tokens <n>     请求里的 max_tokens（默认取模型目录里的 maxTokens）\n" +
   "      --temperature <f>    采样温度\n" +
   "      --idle-timeout <ms>  流上多久没数据算超时（默认 120000）\n" +
@@ -36,7 +37,8 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "                           （路由链：扩展 → 远程 → 本地；等价环境变量\n" +
   "                           PI_MOON_REMOTE_TOOLS）\n" +
   "      --skill <path>       额外的技能文件或目录（可重复；默认扫\n" +
-  "                             ~/.pi/agent/skills 与 <cwd>/.pi/skills）\n" +
+  "                             ~/.pi-moon/skills、~/.pi/agent/skills（pi 兼容）\n" +
+  "                             与 <cwd>/.pi/skills）\n" +
   "      --show-tool-progress 把工具输出（取最后一行）实时打到 stderr\n" +
   "  -s, --session <file|id>  会话文件路径或会话 id（存在则恢复，否则新建）\n" +
   "  -c, --continue           恢复 traces 目录里最新的会话\n" +
@@ -1487,7 +1489,7 @@ async fn session_file_of(
 
 ///|
 /// 子命令公用的选项解析：`--session/-s <路径|id>`（必填），
-/// `--agent-dir <dir>`（id 解析用，默认 PI_CODING_AGENT_DIR 或 ~/.pi/agent）。
+/// `--agent-dir <dir>`（id 解析用，默认 PI_MOON_AGENT_DIR / PI_CODING_AGENT_DIR 或 ~/.pi-moon）。
 async fn session_flag(
   argv : Array[String],
   name : String,
@@ -1522,13 +1524,19 @@ async fn session_agent_dir(argv : Array[String]) -> String {
     return explicit
   }
   let env = @env.get_env_vars()
+  // 与 resolve_agent_dir 同一覆盖顺序：PI_MOON_AGENT_DIR > PI_CODING_AGENT_DIR
+  // > ~/.pi-moon。
+  match env.get("PI_MOON_AGENT_DIR") {
+    Some(dir) => if !dir.is_empty() { return dir }
+    None => ()
+  }
   match env.get("PI_CODING_AGENT_DIR") {
-    Some(dir) => dir
-    None =>
-      match env.get("HOME") {
-        Some(home) => home + "/.pi/agent"
-        None => "~/.pi/agent"
-      }
+    Some(dir) => if !dir.is_empty() { return dir }
+    None => ()
+  }
+  match env.get("HOME") {
+    Some(home) => home + "/.pi-moon"
+    None => "~/.pi-moon"
   }
 }
 

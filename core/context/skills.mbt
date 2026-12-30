@@ -288,13 +288,14 @@ async fn add_skill_path(
 ///|
 /// 全部技能。发现位置与顺序照 pi 的 package-manager（先装载的赢家）：
 ///
-/// 1. `<agent dir>/skills`（`~/.pi/agent/skills`，pi 层 user）
-/// 2. `<家>/.agents/skills`（agents 层 user —— Claude Code 风格的技能都在这）
-/// 3. `<cwd>/.pi/skills`（pi 层 project）
-/// 4. cwd 祖先链每层的 `.agents/skills`（离 cwd 越近越靠后）
-/// 5. 包声明的技能目录（scope `package`，settings.json `packages` 的包，
+/// 1. `<agent dir>/skills`（`~/.pi-moon/skills`，pi-moon 层 user）
+/// 2. `~/.pi/agent/skills`（pi 层 user，兼容保留 —— 配置根已分开，技能共享）
+/// 3. `<家>/.agents/skills`（agents 层 user —— Claude Code 风格的技能都在这）
+/// 4. `<cwd>/.pi/skills`（pi 层 project）
+/// 5. cwd 祖先链每层的 `.agents/skills`（离 cwd 越近越靠后）
+/// 6. 包声明的技能目录（scope `package`，settings.json `packages` 的包，
 ///    本地赢重名 —— 用户可以本地同名覆盖包技能）
-/// 6. `--skill` 给的额外路径（path）
+/// 7. `--skill` 给的额外路径（path）
 ///
 /// 与 pi 的差异：祖先链的 `.agents/skills` pi 只收到 git 仓库根为止，这里
 /// 一直收到文件系统根（与本项目 AGENTS.md 祖先链的口径一致）。
@@ -330,6 +331,19 @@ pub async fn load_skill_registry(
   }
   let normalized_cwd = cwd.replace_all(old="\\", new="/")
   collect(agent_dir + "/skills", "user", true)
+  // pi 兼容：pi-moon 配置根已迁到 ~/.pi-moon，pi 的用户技能目录继续扫
+  //（先装载的赢家 —— pi-moon 自己的 skills 目录排在前面，重名时赢）。
+  match home_dir {
+    Some(home) =>
+      if !home.is_empty() {
+        collect(
+          home.replace_all(old="\\", new="/") + "/.pi/agent/skills",
+          "user",
+          true,
+        )
+      }
+    None => ()
+  }
   match home_dir {
     Some(home) =>
       if !home.is_empty() {
