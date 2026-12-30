@@ -23,7 +23,11 @@ type CompactSnapshot
 
 type FileStore
 
+type KernelSession
+
 type MultipartFile
+
+type WebAgentFactory
 
 type WebFile
 

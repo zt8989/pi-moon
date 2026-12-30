@@ -522,3 +522,38 @@ async test "UI 事件不落盘：随便翻页滚动，flush 前后两个文件�
   assert_eq(line_count(path + ".trace"), trace_lines)
   remove_file(path)
 }
+
+///|
+/// 规范布局（sessions/ 与 traces/ 同名不同目录）下，trace_path 必须显式指过去：
+/// 不传时按老布局找 path + ".trace"，轨迹读不到（这正是 Web 桥盘装 /
+/// `--session <id>` 恢复曾经丢轨迹的根因）。
+async test "load_session：trace_path 指向规范布局的轨迹文件" {
+  // 独立根目录：_build/session-test 是既有用例的共享区，那里有已知的
+  // mkdir 竞态，别再给它们添一个并发建目录的。
+  let root = "_build/session-trace-test"
+  @sys.remove_dir(root) catch {
+    _ => ()
+  }
+  let paths = new_session_paths(root, "web-test-cwd", @sys.now())
+  let writer = SessionWriter::new(paths.session, paths.trace, paths.id)
+  let (_writer, _cursor) = writer.flush(session_state_after_turn()) catch {
+    err => abort(err.to_string())
+  }
+  // 显式给 trace_path：消息与轨迹都装回。
+  let loaded = match load_session(paths.session, paths.id, trace_path=paths.trace) {
+    Some(loaded) => loaded
+    None => abort("load failed")
+  }
+  assert_eq(loaded.messages, session_state_after_turn().messages)
+  assert_true(loaded.trace.order.length() > 0)
+  // 不传 trace_path：老布局的兄弟文件不存在，消息照样装回，轨迹为空。
+  let loaded2 = match load_session(paths.session, paths.id) {
+    Some(loaded) => loaded
+    None => abort("load failed")
+  }
+  assert_eq(loaded2.messages.length(), 2)
+  assert_true(loaded2.trace.order.is_empty())
+  @sys.remove_dir(root) catch {
+    _ => ()
+  }
+}

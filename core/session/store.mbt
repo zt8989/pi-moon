@@ -459,15 +459,25 @@ fn replay_line(
 }
 
 ///|
-pub async fn load_session(path : String, session_id : String) -> LoadedSession? {
+/// - `trace_path?`：轨迹文件的另一条路。规范布局里会话与轨迹**同名不同目录**
+///   （sessions/--cwd--/X.jsonl <-> traces/--cwd--/X.jsonl），默认的 `path + ".trace"`
+///   只对老式同目录布局成立；调用方知道真实轨迹路径时必须传进来（Web 桥盘装、
+///   `--session <id>` 恢复都走规范布局），否则轨迹读不到，装回的会话再落盘会把
+///   节点重写一遍（seq 从 0 重新 add，撞坏轨迹文件）。
+pub async fn load_session(
+  path : String,
+  session_id : String,
+  trace_path? : String,
+) -> LoadedSession? {
   let exists = @sys.exists(path) catch { _ => false }
   if !exists {
     return None
   }
-  // 轨迹在同名兄弟文件里（sessions/--cwd--/X.jsonl <-> traces/--cwd--/X.jsonl）。
+  // 轨迹在同名兄弟文件里（老布局 sessions/--cwd--/X.jsonl.trace；规范布局由
+  // 调用方给 traces/--cwd--/X.jsonl）。
   // 旧格式（轨迹混在会话文件里）没有这个文件，读不到就当没有 —— 回放逻辑对
   // 两种布局都成立：先读轨迹（add/close/装载段），再读会话（header/消息）。
-  let trace_path = path + ".trace"
+  let trace_path = trace_path.unwrap_or(path + ".trace")
   let text = @sys.read_text_lossy(path) catch { _ => return None }
   let messages : Array[@message.Message] = []
   let trace = @trace.create_trace_tree(session_id)

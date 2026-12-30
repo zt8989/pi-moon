@@ -44,7 +44,7 @@ pub async fn find_file_by_id(String, String) -> String?
 
 pub async fn latest_session(String) -> String?
 
-pub async fn load_session(String, String) -> LoadedSession?
+pub async fn load_session(String, String, trace_path? : String) -> LoadedSession?
 
 pub fn new_session_id(Int64) -> String
 
