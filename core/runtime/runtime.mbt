@@ -290,6 +290,45 @@ pub fn Agent::pending(self : Agent) -> Bool {
 }
 
 ///|
+/// 已入队、还没归约的 action 条数（不含在跑的 effect）。
+///
+/// 供换会话这类「先把已收下的输入归约完、再切换」的调用方等待用：只等归约，
+/// 不等 effect（`pending` 里的 deferred 会让它等到整个回合结束）。
+pub fn Agent::queued(self : Agent) -> Int {
+  self.queue.length() - self.head.to_int()
+}
+
+///|
+/// 同步归约一条**纯状态** action：不经过 `run()` 的事件循环，队列里其他动作、
+/// deferred 里的 effect 都不会被它带起来。
+///
+/// 供落盘回执（`SessionPersisted`）这类纯状态更新用：在任意上下文里直接调
+/// 都安全 —— 用 `send()` 收尾会在调用者上下文里把整个环跑起来，队列里正好
+/// 排着一条未归约的 user 输入时，连整个 LLM 回合都会被它带起来。
+pub fn Agent::reduce_inline(
+  self : Agent,
+  action : @action.AgentAction,
+) -> Unit raise {
+  if self.budget <= 0 {
+    raise AgentError::BudgetExhausted
+  }
+  self.budget = self.budget - 1
+  let now = (self.clock)()
+  let (next, cmds) = @loop.reduce(self.state, action, now)
+  self.state = next
+  self.processed = self.processed + 1
+  match self.observer {
+    Some(observe) => observe(action)
+    None => ()
+  }
+  match self.sink {
+    Some(_) => self.events.push(action)
+    None => ()
+  }
+  self.absorb(cmds)
+}
+
+///|
 pub suberror AgentError {
   BudgetExhausted
 }

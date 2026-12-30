@@ -152,6 +152,7 @@ pub(all) struct SessionWriter {
   trace_model_key : String
 }
 pub async fn SessionWriter::flush(Self, @state.AgentState) -> (Self, Int32)
+pub async fn SessionWriter::init_file(Self, String) -> Self
 pub fn SessionWriter::new(String, String) -> Self
 pub fn SessionWriter::restored(String, LoadedSession) -> Self
 

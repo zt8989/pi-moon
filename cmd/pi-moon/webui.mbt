@@ -22,14 +22,25 @@ fn web_push(shared : WebShared, json : String) -> Unit {
 /// 是新会话；在这个点把 `/api/new` 备好的 writer 换上，400ms 落盘器不可能夹在
 /// 「state 已新、writer 还旧」或「writer 已新、state 还旧」的中间（R4 m-1）。
 fn web_on_reset(shared : WebShared) -> Unit {
-  match shared.next_writer.val {
-    Some(next) => {
-      shared.writer.val = Some(next)
-      shared.next_writer.val = None
+  match shared.pending.val {
+    Some(pending) => {
+      shared.writer.val = Some(pending.writer)
+      shared.pending.val = None
     }
     None => ()
   }
+  web_mark_dirty(shared)
+}
+
+///|
+/// 有新内容要落盘：dirty 置真 + 代次推进（R5-M1c）。
+///
+/// persist 开始时记下代次，结束时只当代次没变才把 dirty 清掉 —— persist 途中
+/// 到达的动作把代次推走了，落盘器下一轮会再 flush 一次把尾巴补进文件，不会被
+/// 无条件的 `dirty=false` 吞掉。
+fn web_mark_dirty(shared : WebShared) -> Unit {
   shared.dirty.val = true
+  shared.dirty_gen.val = shared.dirty_gen.val + 1
 }
 
 ///|
@@ -53,10 +64,11 @@ async fn run_webui(
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     dirty: @ref.Ref(false),
+    dirty_gen: @ref.Ref(0),
     writer: @ref.Ref(writer0),
-    next_writer: @ref.Ref(None),
+    pending: @ref.Ref(None),
+    persist_lock: @async.Mutex(),
   }
-  let writer = shared.writer
   // action 流 → SSE 事件；顺带标记「会话文件脏了」。
   agent.observe(action => {
     match web_event(action, @sys.now()) {
@@ -67,12 +79,12 @@ async fn run_webui(
       @action.UserMessage(_) => {
         // 新回合开工：上一轮的中断标志清掉，否则 provider 一进来就自我掐断。
         shared.abort.val = false
-        shared.dirty.val = true
+        web_mark_dirty(shared)
       }
       @action.ConversationReset(_) => web_on_reset(shared)
       @action.ToolResult(_)
       | @action.CompactDone(_)
-      | @action.TurnEnd => shared.dirty.val = true
+      | @action.TurnEnd => web_mark_dirty(shared)
       _ => ()
     }
   })
@@ -96,25 +108,21 @@ async fn run_webui(
       while true {
         @async.sleep(400)
         if shared.dirty.val {
-          shared.dirty.val = false
           // 换会话窗口期（/api/new 已把 reset 入队、还没归约）：不 flush。此时
           // state 还是旧会话，而 writer 马上要换成新文件 —— 拿新 writer flush
-          // 旧 state 就是旧对话泄漏进新文件；reset 归约时 observer 会把 dirty
-          // 重新置真，新会话第一条消息照常落盘。
-          if shared.next_writer.val is Some(_) {
+          // 旧 state 就是旧对话泄漏进新文件；旧会话的尾巴已由 /api/new 自己在
+          // 锁内补 flush 过，reset 归约时 observer 会把 dirty 重新置真，新会话
+          // 第一条消息照常落盘。
+          if shared.pending.val is Some(_) {
             continue
           }
-          let taken = writer.val
-          let next = persist(taken, agent)
-          // persist 有 await：回来时 writer 可能已被 observer 换成新会话的。只回写
-          // 还是同一文件的那个（旧 writer 的推进版），别把新 writer 覆盖掉。
-          let still_current = match (taken, writer.val) {
-            (Some(a), Some(b)) => a.file == b.file
-            (None, None) => true
-            _ => false
-          }
-          if still_current {
-            writer.val = next
+          shared.persist_lock.acquire()
+          let gen0 = shared.dirty_gen.val
+          web_persist_locked(shared, agent)
+          shared.persist_lock.release()
+          // persist 期间有新动作归约（代次被推走）：dirty 保持为真，下一轮补 flush。
+          if shared.dirty_gen.val == gen0 {
+            shared.dirty.val = false
           }
         }
       }
@@ -379,40 +387,109 @@ async fn web_handle(
 /// 响应；任何一处另生成一个 id 都会让「文件名 id ≠ header id」，按响应 id
 /// 恢复就 NotFound（R4 M-1）。
 ///
-/// writer 的换新**不在这里做**：这里只把新 writer 放进 `shared.next_writer`，
-/// 由 observer 在 `ConversationReset` 归约之后换上 —— 否则 400ms 落盘器可能拿
-/// 新 writer 去 flush 旧 state（旧对话整段泄漏进新文件），或把刚换上的新 writer
-/// 覆盖回旧的（R4 m-1）。旧会话 flush 完就把 dirty 清掉，落盘器不会在窗口期内
-/// 再 flush 一次旧 state。
+/// 并发纪律（R5-M1）
+/// - **全程持 `persist_lock`**：旧会话的收尾 flush 与 400ms 落盘器、其他 handler
+///   串行化，不会拿同一个未推进的 writer 写两遍（重复 header / 重复消息）
+///   （R5-M1a）；
+/// - **待切换的新会话只挂一个，后来者合并**：已挂起时直接返回同一个 id，
+///   不再建第二个会话 —— 并发 / 连点不会产生「ok 但没有文件」的响应 id
+///   （R5-M1b，单槽被后到覆盖的问题）；
+/// - **旧会话的尾巴先归约完、再落盘、最后才入队 reset**：先把已入队的动作等
+///   泵归约完（只等归约，不等在跑的 effect），再 persist 到「一次 flush 期间
+///   没有任何新动作归约」为止，然后才入队 reset —— 之后到达的消息 FIFO 排在
+///   reset 后面，全部归新会话；persist 期间到达的消息已被 flush 进旧文件，
+///   旧文件不丢尾巴（R5-M1c，代次校验）。
 async fn web_new_session(
   shared : WebShared,
   agent : @runtime.Agent,
   agent_dir : String,
   cwd : String,
 ) -> @session.SessionPaths {
-  let writer = shared.writer
-  let taken = writer.val
-  let next = persist(taken, agent)
-  // persist 有 await：回来时 writer 可能已被 observer 换成新会话的（上一次
-  // /api/new 刚归约）。只回写还是同一文件的那个，别把新 writer 覆盖掉。
-  let still_current = match (taken, writer.val) {
-    (Some(a), Some(b)) => a.file == b.file
-    (None, None) => true
-    _ => false
+  shared.persist_lock.acquire()
+  // 已有待切换的新会话（上一次点击还没归约）：合并 —— 返回同一个待切换 id。
+  match shared.pending.val {
+    Some(pending) => {
+      shared.persist_lock.release()
+      return pending.paths
+    }
+    None => ()
   }
-  if still_current {
-    writer.val = next
+  // reset 排在队列最后：此刻队列里已入队的动作全都属于旧会话，必须先等泵把
+  // 它们归约完（只等归约，不等在跑的 effect —— 回合进行中点新会话不能被卡到
+  // 回合结束），再落盘。
+  while agent.queued() > 0 {
+    @async.sleep(2)
   }
+  // 先等已入队的动作归约完，再 persist；循环到「一次 flush 期间没有任何新
+  // 动作归约、队列也空」为止。期间到达的消息全部进旧文件（代次校验，R5-M1c）。
+  // 等待必须真 yield（sleep）：flush 没有新内容时一次 IO 都不做，不 yield
+  // 泵就永远轮不到，队列永远清不空。
+  while true {
+    while agent.queued() > 0 {
+      @async.sleep(2)
+    }
+    let gen_before = shared.dirty_gen.val
+    web_persist_locked(shared, agent)
+    if shared.dirty_gen.val == gen_before && agent.queued() == 0 {
+      break
+    }
+  }
+  // —— 从这里到 enqueue 是无 yield 的原子段 ——
+  // 已入队的动作都已归约且都在旧文件里；reset 入队就是队列最后一条。
   let new_paths = @session.new_session_paths(agent_dir, cwd, @sys.now())
+  let new_writer = @session.SessionWriter::new(new_paths.file, new_paths.id)
+  // header 立即落盘：响应 id 从这一刻起就有对应文件（R5-M1b）。写失败不拦
+  // 新会话：writer 保持未写状态，之后第一次 flush 会补 header。
+  let new_writer = new_writer.init_file(cwd) catch { _ => new_writer }
   agent.enqueue(
     @action.ConversationReset({
       session_id: Some(new_paths.id),
       session_path: Some(new_paths.file),
     }),
   )
-  shared.next_writer.val = Some(@session.SessionWriter::new(new_paths.file, new_paths.id))
+  shared.pending.val = Some({ paths: new_paths, writer: new_writer })
   shared.dirty.val = false
+  shared.persist_lock.release()
   new_paths
+}
+
+///|
+/// 持有 `persist_lock` 期间调用：取当前 writer → flush → 仍是同一文件才回写。
+///
+/// 互斥是 R5-M1a 的核心：落盘器与 `/api/new` 都走这里，flush 在文件 IO 上
+/// yield 时另一方拿不到锁，不可能拿同一个未推进的 writer 写两遍。
+///
+/// `SessionPersisted` 用 `reduce_inline` 同步归约（它只推进 persisted_seq）：
+/// 不走 `agent.send()` —— 那会把整个环跑起来，队列里正好排着一条未归约的
+/// user 输入时，连整个 LLM 回合都会在锁内被带起来，`/api/new` 会被卡到回合
+/// 结束。
+async fn web_persist_locked(
+  shared : WebShared,
+  agent : @runtime.Agent,
+) -> Unit {
+  match shared.writer.val {
+    None => ()
+    Some(taken) => {
+      let (next, cursor) = taken.flush(agent.state) catch {
+        err => {
+          eprintln("[session] " + err.to_string())
+          return
+        }
+      }
+      // 回写守卫：flush 有 await，回来时 writer 可能已被 observer 换成新会话
+      // 的 —— 只回写还是同一文件的那个（旧 writer 的推进版）。
+      let still_current = match shared.writer.val {
+        Some(current) => current.file == taken.file
+        None => false
+      }
+      if still_current {
+        shared.writer.val = Some(next)
+      }
+      agent.reduce_inline(@action.SessionPersisted(cursor)) catch {
+        _ => ()
+      }
+    }
+  }
 }
 
 ///|

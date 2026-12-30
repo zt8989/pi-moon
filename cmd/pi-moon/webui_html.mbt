@@ -31,13 +31,33 @@ struct WebShared {
   base : @ref.Ref[Int]
   /// 会话文件需要落盘（TurnEnd / 工具结果之后置真，落盘器消费）。
   dirty : @ref.Ref[Bool]
+  /// dirty 的代次：每次置真都推进。persist 开始时记下代次，结束时只当代次没变
+  /// 才清 dirty —— persist 途中到达的动作把代次推走了，落盘器下一轮会补 flush，
+  /// 不会被无条件的 `dirty=false` 吞掉（R5-M1c）。
+  dirty_gen : @ref.Ref[Int]
   /// 当前会话文件的 writer（HTTP handler 与 400ms 落盘器共用的同一个）。
   writer : @ref.Ref[@session.SessionWriter?]
-  /// `/api/new` 换会话时待切换的新 writer：observer 在 **ConversationReset 归约
-  /// 之后**（state 已经是新会话）才把它换上；挂起期间落盘器不 flush 任何东西 ——
-  /// 永远不会出现「新 writer + 旧 state」（旧对话泄漏进新文件）或「旧 writer 覆盖
-  /// 刚换上的新 writer」（新会话写进旧文件）（R4 m-1）。
-  next_writer : @ref.Ref[@session.SessionWriter?]
+  /// `/api/new` 换会话时待切换的新会话（writer + 路径）：observer 在
+  /// **ConversationReset 归约之后**（state 已经是新会话）才把它换上；挂起期间
+  /// 落盘器不 flush 任何东西 —— 永远不会出现「新 writer + 旧 state」（旧对话
+  /// 泄漏进新文件）或「旧 writer 覆盖刚换上的新 writer」（新会话写进旧文件）
+  /// （R4 m-1）。
+  ///
+  /// 同一时间只有一个挂起的新会话：并发 / 连点的 `/api/new` 在 handler 里
+  /// **合并**到它（返回同一个待切换 id），不再各建各的 —— 单槽被后到覆盖时，
+  /// 先到的 reset 无 writer 可换，会产生「ok 但没有文件」的响应 id（R5-M1b）。
+  pending : @ref.Ref[WebPendingReset?]
+  /// 落盘互斥锁：落盘器与 `/api/new` 的收尾 flush 都走它串行化。flush 在文件
+  /// IO 上 yield 时另一方拿不到锁，不可能拿同一个未推进的 writer 写两遍
+  /// （重复 header / 重复消息）（R5-M1a）。
+  persist_lock : @async.Mutex
+}
+
+///|
+/// `/api/new` 备好、等 `ConversationReset` 归约后换上的新会话。
+struct WebPendingReset {
+  paths : @session.SessionPaths
+  writer : @session.SessionWriter
 }
 
 ///|

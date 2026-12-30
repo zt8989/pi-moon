@@ -37,6 +37,8 @@ pub fn Agent::new(@state.AgentState, EffectTable, () -> Int64) -> Self
 pub fn Agent::observe(Self, (@action.AgentAction) -> Unit) -> Unit
 pub fn Agent::pending(Self) -> Bool
 pub async fn Agent::pump_pending(Self) -> Unit
+pub fn Agent::queued(Self) -> Int32
+pub fn Agent::reduce_inline(Self, @action.AgentAction) -> Unit raise
 pub async fn Agent::run(Self) -> Unit
 pub async fn Agent::send(Self, @action.AgentAction) -> Unit
 

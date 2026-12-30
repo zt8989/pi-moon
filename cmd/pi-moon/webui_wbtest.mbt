@@ -89,9 +89,49 @@ fn web_test_shared(
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     dirty: @ref.Ref(false),
+    dirty_gen: @ref.Ref(0),
     writer: @ref.Ref(writer),
-    next_writer: @ref.Ref(None),
+    pending: @ref.Ref(None),
+    persist_lock: @async.Mutex(),
   }
+}
+
+///|
+/// 测试专用泵：真实服务器里 run_webui 有一个 120ms 的环驱动器，handler 里的
+/// 「等已入队动作归约完」要靠它；并发测试用更短的 tick 复刻同一形状。
+fn web_test_spawn_pump(
+  group : @async.TaskGroup[Unit],
+  agent : @runtime.Agent,
+  stop : @ref.Ref[Bool],
+) -> Unit {
+  group.spawn_bg(async fn() {
+    while !stop.val {
+      if agent.pending() {
+        agent.run()
+      } else {
+        @async.sleep(3)
+      }
+    }
+  })
+}
+
+///|
+/// 数一个会话文件里的 header 行数（`"type":"session"` 开头的行）。
+fn web_test_count_headers(text : String) -> Int {
+  let mut count = 0
+  for line in text.split("\n") {
+    if line.contains("\"type\":\"session\"") {
+      count = count + 1
+    }
+  }
+  count
+}
+
+///|
+/// 数一段文本里子串出现的次数（split 计数，不玩索引切片 —— 中文多字节下
+/// find 的下标与视图切片单位不一致会重复计数）。
+fn web_test_count_contains(text : String, needle : String) -> Int {
+  text.split(needle).length() - 1
 }
 
 ///|
@@ -132,7 +172,7 @@ async test "M-1：/api/new 之后响应 id == 文件名 id == header id == state
   assert_eq(current.file, response.file)
   assert_eq(current.session_id, response.id)
   assert_eq(agent.state.session_id, response.id)
-  assert_true(shared.next_writer.val is None)
+  assert_true(shared.pending.val is None)
   // 新会话第一条消息落盘：header 里的 id 必须就是响应 id。
   agent.send(@action.UserMessage({ text: "新会话的问题", content: [] }))
   let (w2, _) = current.flush(agent.state) catch { err => abort(err.to_string()) }
@@ -174,15 +214,15 @@ async test "m-1：换会话窗口期（reset 已入队未归约）落盘器不 f
   let response = web_new_session(shared, agent, agent_dir, "/web/cwd")
   // /api/new 自己把旧会话 flush 掉了，dirty 清掉，新 writer 挂起。
   assert_false(shared.dirty.val)
-  assert_true(shared.next_writer.val is Some(_))
+  assert_true(shared.pending.val is Some(_))
   assert_eq(shared.writer.val.unwrap().file, old_paths.file)
   let old_text = web_test_read(old_paths.file)
   assert_true(old_text.contains("旧会话的问题"))
   assert_true(old_text.contains("旧会话的回答"))
-  // 模拟 400ms 落盘器在窗口期醒来：复刻 run_webui 里的分支 —— next_writer 挂起
+  // 模拟 400ms 落盘器在窗口期醒来：复刻 run_webui 里的分支 —— pending 挂起
   // 时跳过，不 flush。如果这里 flush 了 shared.writer（旧 writer）倒是无害，但
   // 旧代码是直接把 writer 换成新的再 flush → 旧对话整段进新文件。
-  let poller_would_flush = shared.dirty.val && shared.next_writer.val is None
+  let poller_would_flush = shared.dirty.val && shared.pending.val is None
   assert_false(poller_would_flush)
   // 环跑起来：reset 归约，observer 换 writer，dirty 重新置真（新会话要落 header）。
   agent.run()
@@ -279,4 +319,207 @@ async test "m-4：侧栏 /api/sessions 的 time 是真实年月，不是 1970" {
     abort("time 不是 \{year}：\{list}")
   }
   @fs.rmdir("_build/webui-test/m4", recursive=true) catch { _ => () }
+}
+
+///|
+/// R5-M1 探针 1：20 个 `/api/new` 真并发 —— 每个 ok 响应 id 都有对应文件、
+/// 文件里恰好 1 条 header，旧文件不被重复写。
+async test "R5-M1：20 并发 /api/new —— 响应 id 全部有文件、无重复 header、旧文件不双写" {
+  let agent_dir = "_build/webui-test/r5m1-parallel"
+  @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
+  @sys.mkdir_p(agent_dir) catch { _ => abort("mkdir") }
+  let old_paths = @session.new_session_paths(agent_dir, "/web/cwd", 1792919052000L)
+  let agent = web_test_agent(old_paths.id, old_paths.file)
+  // 旧会话已落盘（1 header + 一问一答）。
+  let (old_writer, _) = @session.SessionWriter::new(old_paths.file, old_paths.id).flush(agent.state) catch {
+    err => abort(err.to_string())
+  }
+  let old_text_before = web_test_read(old_paths.file)
+  assert_eq(web_test_count_headers(old_text_before), 1)
+  let shared = web_test_shared(Some(old_writer))
+  agent.observe(action => {
+    match action {
+      @action.ConversationReset(_) => web_on_reset(shared)
+      _ => ()
+    }
+  })
+  let stop = @ref.Ref(false)
+  let results : @ref.Ref[Array[@session.SessionPaths]] = @ref.Ref([])
+  @async.with_task_group(group => {
+    web_test_spawn_pump(group, agent, stop)
+    // 20 个真并发的 /api/new：各自在任务组里跑 web_new_session（内部要抢锁、
+    // 真写文件）。
+    for _i in 0..<20 {
+      group.spawn_bg(async fn() {
+        let paths = web_new_session(shared, agent, agent_dir, "/web/cwd")
+        results.val.push(paths)
+      })
+    }
+    while results.val.length() < 20 {
+      @async.sleep(2)
+    }
+    // 等泵把最后一个 reset 归约、writer 换上。
+    @async.sleep(30)
+    stop.val = true
+    @async.sleep(5)
+  })
+  // 铁律 1：20 个 ok 响应 id，每一个都能按 id 找回文件（R5-M1b 的 W1 形状）。
+  let dir = match old_paths.file.rev_find("/") {
+    Some(i) => old_paths.file[:i].to_owned()
+    None => abort("no dir")
+  }
+  let seen : Array[String] = []
+  for paths in results.val {
+    let found = @session.find_file_by_id(dir, paths.id)
+    assert_eq(found.unwrap_or(""), paths.file)
+    let text = web_test_read(paths.file)
+    // 每个文件恰好 1 条 header，header id == 文件名 id。
+    assert_eq(web_test_count_headers(text), 1)
+    assert_true(text.contains("\"id\":\"" + paths.id + "\""))
+    if !seen.contains(paths.id) {
+      seen.push(paths.id)
+    }
+  }
+  // 合并语义：并发点击合并到同一个待切换会话，文件数 ≤ 响应数。
+  let files = @sys.readdir(dir) catch { _ => abort("read_dir") }
+  assert_true(files.length() >= seen.length())
+  // 铁律 2：旧文件没有被重复写（R5-M1a 的 W2 形状）。
+  let old_text_after = web_test_read(old_paths.file)
+  assert_eq(web_test_count_headers(old_text_after), 1)
+  // 消息记录只出现一次（W2 的重复消息形状；trace add 记录里 label/detail 会
+  // 合法地复述同一文本，不能拿裸文本计数）。
+  assert_eq(web_test_count_contains(old_text_after, "\"op\":\"message\""), 2)
+  // 最终 state 与 writer 一致，且属于响应 id 集合。
+  let last = results.val[results.val.length() - 1]
+  assert_eq(agent.state.session_id, last.id)
+  assert_eq(shared.writer.val.unwrap().file, last.file)
+  assert_false(web_test_read(last.file).contains("旧会话的问题"))
+  @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
+}
+
+///|
+/// R5-M1 探针 2：连点 12 次 + 落盘器并发 tick（复刻 400ms 落盘器与点击交叠）——
+/// 谁先谁后都只 flush 一次，旧文件不出双 header / 重复消息。
+async test "R5-M1：连点 12 次 × 落盘器并发 —— 无双 header、消息不重复" {
+  let agent_dir = "_build/webui-test/r5m1-doubleclick"
+  @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
+  @sys.mkdir_p(agent_dir) catch { _ => abort("mkdir") }
+  let old_paths = @session.new_session_paths(agent_dir, "/web/cwd", 1792919052000L)
+  let agent = web_test_agent(old_paths.id, old_paths.file)
+  let (old_writer, _) = @session.SessionWriter::new(old_paths.file, old_paths.id).flush(agent.state) catch {
+    err => abort(err.to_string())
+  }
+  let shared = web_test_shared(Some(old_writer))
+  agent.observe(action => {
+    match action {
+      @action.ConversationReset(_) => web_on_reset(shared)
+      _ => ()
+    }
+  })
+  let stop = @ref.Ref(false)
+  @async.with_task_group(group => {
+    web_test_spawn_pump(group, agent, stop)
+    // 落盘器复刻 run_webui 的循环体，tick 压到 20ms 让它与点击高频交叠。
+    group.spawn_bg(async fn() {
+      while !stop.val {
+        @async.sleep(20)
+        if shared.dirty.val {
+          if shared.pending.val is Some(_) {
+            continue
+          }
+          shared.persist_lock.acquire()
+          let gen0 = shared.dirty_gen.val
+          web_persist_locked(shared, agent)
+          shared.persist_lock.release()
+          if shared.dirty_gen.val == gen0 {
+            shared.dirty.val = false
+          }
+        }
+      }
+    })
+    // 以 ~35ms 间隔连点 12 次：点击与落盘器 tick 交叠，抢同一把锁。
+    let mut last : @session.SessionPaths? = None
+    for _i in 0..<12 {
+      let paths = web_new_session(shared, agent, agent_dir, "/web/cwd")
+      last = Some(paths)
+      @async.sleep(35)
+    }
+    @async.sleep(30)
+    stop.val = true
+    @async.sleep(5)
+    let _ = last
+  })
+  // 旧文件：仍然只有 1 条 header，一问一答各出现一次（W2 的双 header 形状）。
+  let old_text = web_test_read(old_paths.file)
+  assert_eq(web_test_count_headers(old_text), 1)
+  assert_eq(web_test_count_contains(old_text, "\"op\":\"message\""), 2)
+  // 每个新建会话文件都存在且恰好 1 条 header。
+  let dir = match old_paths.file.rev_find("/") {
+    Some(i) => old_paths.file[:i].to_owned()
+    None => abort("no dir")
+  }
+  for file in @sys.readdir(dir) catch { _ => abort("read_dir") } {
+    let full = dir + "/" + file
+    let text = web_test_read(full)
+    assert_eq(web_test_count_headers(text), 1)
+    // header id == 文件名 id。
+    let file_id = @session.session_id_from_path(full)
+    assert_true(text.contains("\"id\":\"" + file_id + "\""))
+  }
+  @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
+}
+
+///|
+/// R5-M1 探针 3：persist 途中到达的 user 不丢 —— 消息在 /api/new 的收尾
+/// flush 完成时才入队（观察 SessionPersisted 注入），代次校验让它进旧文件。
+async test "R5-M1：persist 途中到达的 user 进旧文件，不被 dirty=false 吞掉" {
+  let agent_dir = "_build/webui-test/r5m1-tail"
+  @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
+  @sys.mkdir_p(agent_dir) catch { _ => abort("mkdir") }
+  let old_paths = @session.new_session_paths(agent_dir, "/web/cwd", 1792919052000L)
+  let agent = web_test_agent(old_paths.id, old_paths.file)
+  let (old_writer, _) = @session.SessionWriter::new(old_paths.file, old_paths.id).flush(agent.state) catch {
+    err => abort(err.to_string())
+  }
+  let shared = web_test_shared(Some(old_writer))
+  // 注入器：第一次落盘回执（reduce_inline 在 web_new_session 的收尾 flush 之后
+  // 触发）时，模拟「persist 途中到达」的一条 user。
+  let injected = @ref.Ref(false)
+  agent.observe(action => {
+    match action {
+      @action.UserMessage(_) => web_mark_dirty(shared)
+      @action.ConversationReset(_) => web_on_reset(shared)
+      @action.SessionPersisted(_) =>
+        if !injected.val {
+          injected.val = true
+          agent.enqueue(
+            @action.UserMessage({ text: "persist 途中到达的消息", content: [] }),
+          )
+        }
+      @action.ToolResult(_)
+      | @action.CompactDone(_)
+      | @action.TurnEnd => web_mark_dirty(shared)
+      _ => ()
+    }
+  })
+  let stop = @ref.Ref(false)
+  @async.with_task_group(group => {
+    web_test_spawn_pump(group, agent, stop)
+    let response = web_new_session(shared, agent, agent_dir, "/web/cwd")
+    @async.sleep(20)
+    stop.val = true
+    @async.sleep(5)
+    // 旧文件：2 条 header 以内（只可能是 1），注入的消息已落盘且只出现一次。
+    let old_text = web_test_read(old_paths.file)
+    assert_eq(web_test_count_headers(old_text), 1)
+    // 旧会话 2 条 + 注入 1 条 = 3 条消息记录（注入的消息只落一次）。
+    assert_eq(web_test_count_contains(old_text, "\"op\":\"message\""), 3)
+    // 新文件：header 已就位、没有旧对话泄漏。
+    let new_text = web_test_read(response.file)
+    assert_eq(web_test_count_headers(new_text), 1)
+    assert_false(new_text.contains("persist 途中到达的消息"))
+    assert_false(new_text.contains("旧会话"))
+    let _ = response
+  })
+  @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
 }

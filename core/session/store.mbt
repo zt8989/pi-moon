@@ -314,6 +314,23 @@ pub async fn SessionWriter::flush(
 }
 
 ///|
+/// 立即把 header 写进文件（幂等：已写过就不写），返回 header 已落盘的 writer。
+///
+/// `/api/new` 在把响应 id 交给浏览器**之前**调用：文件名里的 id 从响应那一刻
+/// 起就有对应文件，不会产生「ok 但没有文件」的响应 id（R5-M1b）。之后第一次
+/// `flush` 看到已写过 header，只补 model.init / 消息等内容。
+pub async fn SessionWriter::init_file(
+  self : SessionWriter,
+  cwd : String,
+) -> SessionWriter raise {
+  if self.header_written {
+    return self
+  }
+  append_file(self.file, [session_header(self.session_id, cwd, now_unix_ms())])
+  { ..self, header_written: true }
+}
+
+///|
 /// 现在的 Unix 毫秒（header 时间戳用）。落盘器不在环上，直接问系统时间。
 fn now_unix_ms() -> Int64 {
   @sys.now()

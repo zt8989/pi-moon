@@ -16,6 +16,8 @@ type CliArgs
 
 type CompactSnapshot
 
+type WebPendingReset
+
 type WebShared
 
 // Type aliases
