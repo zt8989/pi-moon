@@ -57,7 +57,6 @@ async fn run_webui(
   tool_lookup : (Array[String]) -> Array[@action.PromptToolDefinition],
   ext_tools : Array[@action.PromptToolDefinition],
 ) -> Unit {
-  let _ = config
   let _ = system_prompt
   let shared : WebShared = {
     abort,
@@ -97,11 +96,7 @@ async fn run_webui(
   // await 网络/进程时会yield，事件循环得以交替处理 SSE 与新请求。
   group.spawn_bg(async fn() {
     while true {
-      if agent.pending() {
-        agent.run()
-      } else {
-        @async.sleep(120)
-      }
+      web_pump_tick(agent, auto_compact=config.compaction.enabled)
     }
   })
     group.spawn_bg(async fn() {
@@ -185,6 +180,23 @@ async fn run_webui(
 async fn web_body(body : &@io.Reader) -> String {
   body.read_all().text() catch {
     err => "JSON 解析失败：" + err.to_string()
+  }
+}
+
+///|
+/// 环驱动器的一圈：有活跑环，跑完判一次自动压缩。
+///
+/// `agent.run()` 返回 = 队列空 + effect 空 = 环彻底停下来 —— 与 CLI 的
+/// `agent.send()` 返回同一时机，是唯一安全的压缩发起点（压缩要整份换掉
+/// messages）。以前 Web UI 长会话只能手敲 `/compact`（R6-m2）；压缩在泵
+/// 上下文里跑，压完 CompactDone 走 observer 照常落盘 + SSE。单独拎成函数
+/// 是让测试能复刻同一驱动形状。
+async fn web_pump_tick(agent : @runtime.Agent, auto_compact~ : Bool) -> Unit {
+  if agent.pending() {
+    agent.run()
+    maybe_auto_compact(agent, auto_compact)
+  } else {
+    @async.sleep(120)
   }
 }
 

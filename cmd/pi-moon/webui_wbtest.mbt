@@ -523,3 +523,65 @@ async test "R5-M1：persist 途中到达的 user 进旧文件，不被 dirty=fal
   })
   @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
 }
+
+///|
+/// R6-m2：Web UI 泵的自动压缩 —— run() 返回（环彻底停下来）后判一次。
+/// 修前泵只跑环不判阈值，Web UI 长会话只能手敲 /compact。
+async test "R6-m2：web_pump_tick 在回合停下后触发自动压缩" {
+  // 超阈值形状：context_window=1000（reserve 钳到 200 → 阈值 800），
+  // 最后一条 assistant 的 usage total = 900。
+  let big_state = {
+    let (state, _) = @loop.reduce(
+      web_test_state("s-r6m2", "/tmp/r6m2.jsonl"),
+      @action.PromptInit({ system_prompt: "你是助手", tools: [] }),
+      1L,
+    )
+    let (state, _) = @loop.reduce(state, @action.ModelInit(web_test_model()), 2L)
+    let (state, _) = @loop.reduce(
+      state,
+      @action.UserMessage({ text: "问题", content: [] }),
+      3L,
+    )
+    let (state, _) = @loop.reduce(state, @action.LlmStarted, 4L)
+    let (state, _) = @loop.reduce(
+      state,
+      @action.LlmDone({
+        message: {
+          content: [@message.Text("回答")],
+          stop_reason: "stop",
+          error_message: None,
+          usage: Some({
+            input_tokens: 850,
+            output_tokens: 50,
+            total_tokens: 900,
+            cost_total: 0.01,
+          }),
+          timestamp: 5L,
+        },
+        node_id: None,
+      }),
+      5L,
+    )
+    let (state, _) = @loop.reduce(state, @action.TurnEnd, 6L)
+    state
+  }
+  // 触发组：入队一条无害动作让泵跑环，跑完后判压缩 —— CompactRequest 会
+  // 走完整一轮压缩（noop 表没有压缩实现：有切点回 CompactFailed，没切点
+  // 回 CompactDone(0 条)），两者都会把 last_compaction 置位 —— 它就是
+  // 「自动压缩发起了」的凭证。
+  let agent = @runtime.Agent::new(big_state, @runtime.noop_effect_table(), fn() { 7L })
+  agent.enqueue(@action.TurnEnd)
+  web_pump_tick(agent, auto_compact=true)
+  assert_true(agent.state.last_compaction is Some(_))
+  assert_false(agent.state.compacting)
+  // 对照组：占用低于阈值（usage 15）—— 同样的 tick 不发起压缩。
+  let small_agent = web_test_agent("s-r6m2-ctl", "/tmp/r6m2-ctl.jsonl")
+  small_agent.enqueue(@action.TurnEnd)
+  web_pump_tick(small_agent, auto_compact=true)
+  assert_true(small_agent.state.last_compaction is None)
+  // enabled=false：超阈值也不自动压（手动 /compact 不受影响）。
+  let off_agent = @runtime.Agent::new(big_state, @runtime.noop_effect_table(), fn() { 7L })
+  off_agent.enqueue(@action.TurnEnd)
+  web_pump_tick(off_agent, auto_compact=false)
+  assert_true(off_agent.state.last_compaction is None)
+}
