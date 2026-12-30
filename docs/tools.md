@@ -80,6 +80,12 @@ reducer ──► Cmd::RunTools(calls)
 默认开启集合随平台变化：**Windows 是 `bash` + `powershell`**（很多 Windows
 机器没有 bash，只有 PowerShell），其它平台只有 `bash`。
 
+**`settings.json` 里的 `defaultTools` 优先于平台默认**。pi 与 pi-moon 共用
+`~/.pi/agent`，pi 写进去的 `defaultTools`（如 `read/write/edit/bash`）会把
+bash-only 工具面打回多工具；pi-moon 会过滤掉非暴露面的名字（只留 shell）
+并在启动时 stderr 提示哪些被忽略了。要恢复平台默认就删掉该项；显式点名
+用 CLI 的 `-t`（不经过滤，是逃生口）。
+
 ## 开关：与 pi 的 `resolveDefaultTools()` 逐条一致
 
 配置文件与 pi 同址：`<agent dir>/settings.json`（默认 `~/.pi/agent/settings.json`）。

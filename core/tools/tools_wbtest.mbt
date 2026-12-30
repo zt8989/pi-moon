@@ -13,31 +13,37 @@ test "默认开启集合：Windows 是 bash+powershell，其它平台只有 bash
 }
 
 ///|
-test "defaultTools：带前缀的增删、不带前缀的替换" {
-  // 只有 +/− → 在平台默认集合上打补丁。
+test "defaultTools：带前缀的增删、不带前缀的替换（M-B：非暴露面名字被滤掉）" {
+  // 只有 +/− → 在平台默认集合上打补丁；非暴露面的名字（grep 不在 bash/powershell 里）被忽略。
   assert_eq(
     resolve_tool_selection(Some(["+grep"]), false).join(","),
-    "bash,grep",
+    "bash",
   )
   assert_eq(
     resolve_tool_selection(Some(["-powershell"]), true).join(","),
     "bash",
   )
-  // 出现 plain → 整份替换，+/− 再打补丁（未知名字保留在清单里，只是没有定义）。
+  // pi 老用户的 settings.json 写着 read/write/edit/bash：过滤后只剩 bash，
+  // 不会把 bash-only 工具面静默打回四个工具（M-B 主场景）。
+  assert_eq(
+    resolve_tool_selection(Some(["read", "bash", "edit", "write"]), false)
+    .join(","),
+    "bash",
+  )
+  // 出现 plain 但全被滤掉 → 回平台默认。
   assert_eq(
     resolve_tool_selection(Some(["read", "ls", "+grep", "-ls"]), false).join(","),
-    "read,grep",
+    "bash",
   )
   // 重复的 + 不产生重复项。
   assert_eq(
-    resolve_tool_selection(Some(["bash", "+grep", "+grep"]), false).join(","),
-    "bash,grep",
+    resolve_tool_selection(Some(["bash", "+powershell", "+powershell"]), true)
+    .join(","),
+    "bash,powershell",
   )
-  // 未知名字不报错也不剔除。
+  // 未知名字不报错也不剔除；显式点名非暴露面工具走 CLI -t 逃生口（不经本函数）。
   let names = resolve_tool_selection(Some(["read", "not-a-tool"]), false)
-  assert_eq(names.join(","), "read,not-a-tool")
-  // read 在实现名单里有定义：plain 替换仍是逃生口（显式点名就能开）。
-  assert_eq(definitions_for(names).length(), 1)
+  assert_eq(names.join(","), "bash")
 }
 
 ///|

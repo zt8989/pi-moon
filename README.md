@@ -37,7 +37,7 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 - **真实 provider**：读 pi 的 `models.json` / `auth.json` / `settings.json`，
   走 OpenAI 兼容的流式接口，token 增量逐字到达（见 [docs/provider.md](docs/provider.md)）；
 - **真实工具**：read / write / edit / bash / powershell / grep / find / ls 八个内置工具，
-  工具面只有 shell：默认开 `bash`，Windows 下再加 `powershell`（读文件 / 改文件 / 改会话都走 bash；会话的查看与修改用注入的 `PI_MOON_SESSION` 路径 + `pi-moon session get` / `session patch`），
+  工具面只有 shell：默认开 `bash`，Windows 下再加 `powershell`；共享 settings.json 里的 `defaultTools` 会过滤到暴露面并提示（见 docs/tools.md）。会话的查看与修改用注入的 `PI_MOON_SESSION` + `PI_MOON_BIN` 路径跑 `pi-moon session get` / `session patch`（prompt 已带指引），
   `settings.json` 的 `defaultTools` 支持 `+name` / `-name`（见 [docs/tools.md](docs/tools.md)）；
 - **流式工具输出**：shell 命令边跑边读，`ToolProgress` 每 100ms 回到环上；
   `--show-tool-progress` 能在 stderr 直接看到中间输出；

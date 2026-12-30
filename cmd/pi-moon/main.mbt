@@ -432,11 +432,39 @@ fn split_tool_list(text : String) -> Array[String] {
 ///    bash + powershell，其它平台 bash）；
 /// 2. `--no-tools` 再清空（内置工具全关）；
 /// 3. `--exclude-tools` 最后剔除（与 pi 的 `-xt` 一致）。
-fn selected_tools(config : @provider.PiConfig, args : CliArgs) -> Array[String] {
+async fn selected_tools(config : @provider.PiConfig, args : CliArgs) -> Array[String] {
   let is_windows = @tools.is_windows_env(@env.get_env_vars())
   let base = match args.tools {
     Some(list) => split_tool_list(list)
-    None => @tools.resolve_tool_selection(config.default_tools, is_windows)
+    None => {
+      // pi 老用户的 settings.json 常带着 read/write/edit/bash：非暴露面的名字
+      // 会被 resolve_tool_selection 忽略，这里大声说一句，免得「工具怎么变少了」。
+      match config.default_tools {
+        Some(entries) => {
+          let ignored : Array[String] = []
+          for entry in entries {
+            let name = if entry.has_prefix("+") || entry.has_prefix("-") {
+              entry[1:].to_owned()
+            } else {
+              entry
+            }
+            if !@tools.exposed_tool_names.contains(name) && !ignored.contains(name) {
+              ignored.push(name)
+            }
+          }
+          if !ignored.is_empty() {
+            eprintln(
+              "[tools] settings.json defaultTools 里的 " +
+              ignored.join(", ") +
+              " 不是 pi-moon 暴露的工具，已忽略；平台默认 = " +
+              (if is_windows { "bash,powershell" } else { "bash" }),
+            )
+          }
+        }
+        None => ()
+      }
+      @tools.resolve_tool_selection(config.default_tools, is_windows)
+    }
   }
   let base = if args.no_tools { [] } else { base }
   match args.exclude_tools {

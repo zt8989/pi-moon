@@ -38,15 +38,19 @@ pub let pi_default_tool_names : Array[String] = ["bash"]
 pub let windows_default_tool_names : Array[String] = ["bash", "powershell"]
 
 ///|
-/// 与 pi 的 `resolveDefaultTools()` 逐条一致，外加平台默认：
+/// 与 pi 的 `resolveDefaultTools()` 逐条一致，外加平台默认与暴露面过滤：
 ///
-/// 1. `entries` 为空（或没配）→ 用默认清单（Windows：bash + powershell；
+/// 1. `entries` 为空（或没配）→ 用平台默认（Windows：bash + powershell；
 ///    其它平台：bash）；
-/// 2. 出现**不带前缀**的名字 → 整份清单被**替换**（不是追加），`+` / `-` 再打补丁；
-/// 3. 只有 `+name` / `-name` → 先取平台默认清单，再按顺序应用增删。
+/// 2. 出现**不带前缀**的名字 → 整份替换，但只保留 `exposed_tool_names` 里的
+///    成员 —— pi 老用户的 `settings.json` 常写着 `read/write/edit/bash`，
+///    不过滤会把 bash-only 工具面静默打回四个工具；过滤后非空才生效，
+///    全被滤掉则回平台默认（CLI 侧对被忽略的名字打 stderr 提示）；
+/// 3. 只有 `+name` / `-name` → 先取平台默认清单，再按顺序增删（加减的名字
+///    同样必须在暴露面内，否则忽略）。
 ///
-/// 未知名字**不报错也不剔除**：用户写错一个名字时的表现与 pi 一样（那个工具不存在，
-/// 于是没开成）。执行侧按名字查表，查不到自然跳过。
+/// CLI 的 `-t/--tools` 直接传 `split_tool_list`，不经本函数 —— 显式点名仍是
+/// 逃生口。其余未知名字不报错也不剔除（pi 同款行为）。
 pub fn resolve_tool_selection(
   entries : Array[String]?,
   is_windows : Bool,
@@ -62,7 +66,7 @@ pub fn resolve_tool_selection(
   }
   let plain : Array[String] = []
   for entry in entries {
-    if !is_modifier(entry) {
+    if !is_modifier(entry) && exposed_tool_names.contains(entry) && !plain.contains(entry) {
       plain.push(entry)
     }
   }
@@ -73,6 +77,10 @@ pub fn resolve_tool_selection(
       continue
     }
     let name = entry[1:].to_owned()
+    // 加减的名字同样必须在暴露面内，否则忽略（+grep 这类在 pi-moon 里没有定义）。
+    if !exposed_tool_names.contains(name) {
+      continue
+    }
     let index = tools.search(name)
     match index {
       Some(index) => if entry.has_prefix("-") { let _ = tools.remove(index) }

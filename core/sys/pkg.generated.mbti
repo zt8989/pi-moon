@@ -49,6 +49,8 @@ pub fn restore_vt_output() -> Unit
 
 pub async fn run_capture(String, Array[String], cwd? : String, timeout_ms? : Int32) -> Capture raise SysError
 
+pub fn self_exe_path() -> String
+
 pub async fn[X] spawn(@async.TaskGroup[X], String, Array[String], extra_env? : Map[String, String], pipe? : OutputPipe, stdin? : InputPipe, cwd? : String) -> Process raise SysError
 
 pub async fn spawn_session(String, Array[String], extra_env? : Map[String, String], cwd? : String) -> Session raise SysError
