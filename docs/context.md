@@ -10,7 +10,7 @@ YAML / ignore 解析，这里按需求收窄成几条能测的规则）。
 
 | 位置 | 顺序 |
 | --- | --- |
-| `<agent dir>`（`~/.pi/agent`） | 全局，最前 |
+| `<agent dir>`（`~/.pi-moon`） | 全局，最前 |
 | cwd 沿祖先链每层（**从最远的祖先到 cwd**） | 项目级，越近越靠后 |
 
 每层目录按 pi 的候选顺序只取第一个存在的：`AGENTS.override.md` →
@@ -47,7 +47,7 @@ Project-specific instructions and guidelines:
 
 | 位置 | scope |
 | --- | --- |
-| `<agent dir>/skills`（`~/.pi/agent/skills`） | `user` |
+| `<agent dir>/skills`（`~/.pi-moon/skills`）+ `~/.pi/agent/skills`（pi 兼容） | `user` |
 | `<家>/.agents/skills`（Claude Code 风格的技能都在这） | `user` |
 | `<cwd>/.pi/skills` | `project` |
 | cwd 祖先链每层的 `.agents/skills`（跳过家目录那层） | `project` |
@@ -119,7 +119,7 @@ read 就写 `bash`（模型得有一条能读文件的路）；两个都没有�
 的启动画面同形：标签行 + 缩进换行的清单，段间空行：
 
 ```text
- [Context] AGENTS.md, ~/.pi/agent/AGENTS.md
+ [Context] AGENTS.md, ~/.pi-moon/AGENTS.md
 
  [Skills] demo, other
 

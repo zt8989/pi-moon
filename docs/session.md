@@ -10,7 +10,7 @@ pi 的会话兼容布局（sessions/ + traces/ 两份同构文件）已删：同
 **只有一份文件**，在 traces/ 目录下，它是唯一的事实来源 ——
 
 ```text
-<agent dir>/                                    （~/.pi/agent，与 pi 同址）
+<agent dir>/                                    （默认 ~/.pi-moon，pi-moon 自己的配置根）
   traces/
     --<cwd 编码>--/                             C:\Users\me\proj → --C--Users-me-proj--
       2026-10-25T05-42-16-901Z_<UUIDv7>.jsonl   header + 装载段 + 轨迹 + 消息 + 压缩 + 投影
@@ -175,7 +175,7 @@ Enter 后用 `SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体�
 stderr 会打出这一次用的是哪个文件、恢复了多少：
 
 ```text
-[session] 恢复 ~/.pi/agent/traces/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
+[session] 恢复 ~/.pi-moon/traces/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
 [workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=read,bash,...  session=...  按 Ctrl-C 中断
 ```
 
