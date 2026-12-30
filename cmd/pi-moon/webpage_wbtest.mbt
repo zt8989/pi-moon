@@ -99,7 +99,6 @@ test "webpage/桥：SSE 帧" {
 /// 附件 → 内核块：图片变 data URL，文本带文件名前缀。
 test "webpage/桥：附件还原" {
   let image : WebFile = {
-    id: "file_x",
     name: "cat.png",
     mime: "image/png",
     kind: "image",
@@ -113,7 +112,6 @@ test "webpage/桥：附件还原" {
     _ => assert_true(false)
   }
   let text_file : WebFile = {
-    id: "file_y",
     name: "notes.txt",
     mime: "text/plain",
     kind: "text",

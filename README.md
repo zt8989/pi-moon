@@ -62,10 +62,16 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
   `[Context]` / `[Skills]` / `[Skill conflicts]`
   （见 [docs/context.md](docs/context.md)）；
 - **Web UI**：交互模式的唯一界面。pi-moon 起本地 HTTP 服务（moonbitlang/async/http，
-  默认 `127.0.0.1:8787`，占用则顺移），浏览器打开即用；单文件页面内嵌在二进制里，
-  无构建步骤。SSE 推 action 流：流式 Markdown、思考折叠、工具卡片（运行中/成功/失败、
-  输出可折叠）、中断按钮（Esc）、steer / followUp 队列、斜杠命令
-  （`/compact`、`/continue`、`/tools x,y`、`/new`、`/skill:<名字>`）、侧栏会话列表。
+  默认 `127.0.0.1:8787`，占用则顺移），浏览器打开 `http://127.0.0.1:<port>/chat`
+  （根路径 `/` 302 过去）。页面是 vendor 的 [DeepSeek chat-demo](https://github.com/deepseek-ai/chat-demo)
+  （源码补丁见 [web/chat-demo/PI_MOON_PATCHES.md](web/chat-demo/PI_MOON_PATCHES.md)），
+  经 Anthropic 协议桥接到内核（`/models`、`/anthropic/v1/messages`、`/anthropic/v1/files`）：
+  流式回复、思考折叠、附件上传、`/skill:<名字>` 技能展开都可用；产物内嵌在二进制里。
+  重建页面：`pnpm install --frozen-lockfile` → `rspack build` → `node scripts/embed-chatpage.mjs`。
+  **已知缺口**（旧手写页面退役，issue #45）：「停止生成」只断开页面侧请求，内核会把本轮
+  跑完（脚本可用 `POST /api/abort` 兜底，页面按钮接内核中断另开 issue）；新会话不重置
+  内核上下文（#37）；页面会话列表与内核会话不绑定（#38）；手动压缩、运行时换工具、
+  followUp 暂无页面入口。
   headless 不变：`-p` / 管道输入走一次性输出。
 
 ```bash
@@ -91,7 +97,7 @@ moon run cmd/pi-moon -- -t bash --show-tool-progress \
 moon run cmd/pi-moon -- -p "记住 42"
 moon run cmd/pi-moon -- -c -p "我刚才让你记住什么？"
 moon run cmd/pi-moon -- -i -s logs/today.jsonl  # -i 与不带参数同义（Web UI）
-moon run cmd/pi-moon -- -i        # Web UI 里 /tools 换工具；/compact 压缩上下文
+moon run cmd/pi-moon -- -i        # Web UI：浏览器打开提示的 http://127.0.0.1:8787/chat/
 moon run cmd/pi-moon -- --no-session -p "..."
 
 # 远程工具：内置工具交给工具宿主执行（手脚机器只需 bun + pi 装机，无模型密钥）
@@ -189,7 +195,7 @@ moon 自身升级的迁移点（隐式 trait 方法调用被移除、`json.Json`
 | `core/sys` | 平台层：文件 / 子进程 / 标准流 / 终端，按目标分流（native ↔ js，见 [docs/platform.md](docs/platform.md)） |
 | `core/tools` | 八个内置工具：定义 / 执行 / 与 pi 一致的启用状态 |
 | `core/session` | JSONL 会话：增量落盘、回放成 messages / trace / 装载段 |
-| `cmd/pi-moon` | 命令行 + Web UI：参数解析、会话落盘、`webui.mbt`（HTTP 服务 / SSE / API）与内嵌单文件页面 |
+| `cmd/pi-moon` | 命令行 + Web UI：参数解析、会话落盘、`webpage_server.mbt`（HTTP 服务 / 路由）、`webpage_bridge.mbt` / `webpage_stream.mbt`（Anthropic 协议桥）与嵌入的 chat-demo 页面（`webpage_data.mbt`） |
 | `cmd/main` | 离线演示（假 provider / 假工具） |
 
 依赖方向是一条直线：
@@ -303,7 +309,7 @@ fs（发现与渲染都不碰环）；`core/tools` 只依赖 `action` / `message
 
 ## 下一步（按顺序）
 
-1. **Web UI 迭代**：Markdown 富渲染（表格 / diff / 公式）、会话切换与历史只读视图、附件上传（对齐 deepseek-harness packages/client 的功能面）。
+1. **Web UI 迭代**：内核会话绑定与多会话（#37 / #38）、工具卡片（#41）、页面「停止生成」接内核中断等，详见 issue #37–#44。
 2. **Web 界面**：rabbita 与终端共用同一份 state；跨包只碰 `Agent` 的
    `state` / `send`。
 3. **pi 扩展**：钩子的改写 / 阻断语义（`tool_call` 改参数、`tool_result` 改输出、
