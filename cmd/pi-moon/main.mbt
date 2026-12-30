@@ -1280,7 +1280,11 @@ async fn run(args : CliArgs) -> Unit {
         agent
       },
     }
-    let agent0 = (web_factory.create)(session_id, restore_data, @ref.Ref(false)) catch {
+    // abort Ref 必须同源：工厂造 agent0 时 hooks 的 should_abort 读它，
+    // run_web_server 里 0 号条目的 abort 也是它 —— /api/abort 对 0 号/被收养
+    // 条目才有效（评审 F1）。
+    let abort0 : @ref.Ref[Bool] = @ref.Ref(false)
+    let agent0 = (web_factory.create)(session_id, restore_data, abort0) catch {
       err => {
         runtime_failure(err.to_string())
         return
@@ -1302,6 +1306,7 @@ async fn run(args : CliArgs) -> Unit {
     run_web_server(
       agent0,
       config,
+      abort0,
       web_factory,
       writer,
       paths,

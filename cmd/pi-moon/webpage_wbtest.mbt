@@ -420,13 +420,15 @@ async fn web_test_zero(
       (None, Some(@session.SessionWriter::new("", "", id)), id)
     }
   }
-  let agent = (shared.factory.create)(session_id, None, @ref.Ref(false))
+  // 与条目持同一个 abort Ref（评审 F1 的布线口径）。
+  let abort = @ref.Ref(false)
+  let agent = (shared.factory.create)(session_id, None, abort)
   let entry : KernelSession = {
     page_id: @ref.Ref(""),
     paths,
     writer: @ref.Ref(writer),
     agent,
-    abort: @ref.Ref(false),
+    abort,
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     readers: @ref.Ref([]),
@@ -793,6 +795,87 @@ async test "webpage/绑定：--no-session 照样绑定" {
     assert_eq(web_user_texts(b.agent.state), ["记住 7"])
     // 无文件：sessions 目录不该被建出来。
     assert_false(@sys.exists(root + "/sessions") catch { _ => false })
+    @sys.remove_dir(root) catch { _ => () }
+  })
+}
+
+///|
+/// 评审 F1：0 号条目（及被收养条目）的 abort Ref 必须与工厂造 Agent 时
+/// hooks 捕获的是同一个 —— 否则 /api/abort 置的是没人读的标志。
+/// 用行为法验证同一性：工厂把收到的 Ref 置真，看条目上的 Ref 是否跟着变。
+async test "webpage/F1：0 号条目的 abort Ref 与工厂收到的是同一个" {
+  @async.with_task_group(group => {
+    let marker : WebAgentFactory = {
+      create: async fn(session_id, restore, abort) -> @runtime.Agent {
+        abort.val = true
+        (web_test_factory(5).create)(session_id, restore, abort)
+      },
+    }
+    let shared = { ..web_test_shared(None, group), factory: marker, }
+    web_test_zero(shared, None, group)
+    // 工厂置真的是它收到的那份；条目上是同一个 Ref 才会读到 true。
+    assert_true(shared.sessions.val[0].abort.val)
+    ()
+  })
+}
+
+///|
+/// 评审 F2：空输入的判定（认领之前拦下，条目永远不为空输入变忙）。
+test "webpage/F2：空输入判定" {
+  // 文本与附件块都无 = 空（认领前拦下）。
+  assert_true(web_user_input_empty("", []))
+  // 有附件块就不是空：认领后有东西可投。
+  assert_false(web_user_input_empty("", [@message.Text("x")]))
+  assert_false(web_user_input_empty("你好", []))
+}
+
+///|
+/// 评审 F2 的机制面：认领后投递的路径必然复位 running（不能像空输入缺陷那样
+/// 认领后无人管）。投一条再等驱动收工，条目必须回到可淘汰/可解绑状态。
+async test "webpage/F2：认领并投递后 running 复位" {
+  @async.with_task_group(group => {
+    let shared = web_test_shared(None, group)
+    web_test_zero(shared, None, group)
+    let entry = web_entry_for(shared, Some("page-F2")).unwrap()
+    let queued = web_dispatch(shared, entry, "一句话")
+    assert_false(queued)
+    while entry.running.val {
+      @async.sleep(10)
+    }
+    // 复位后：可解绑（返回 true），条目可用。
+    assert_true(web_unbind_entry(shared, "page-F2"))
+    ()
+  })
+}
+
+///|
+/// 评审 F4：条目已被淘汰出内存后再解绑，索引必须补写墓碑（否则绑定永久泄漏）。
+async test "webpage/F4：已淘汰条目解绑补写墓碑" {
+  let root = "_build/webpage-test/evict-tombstone"
+  @sys.remove_dir(root) catch { _ => () }
+  @async.with_task_group(group => {
+    let shared = web_test_shared(Some(root), group)
+    web_test_zero(shared, Some(root), group)
+    // A 占住 0 号（收养），B 才会成为非 0 号条目、有资格被淘汰。
+    let _ = web_entry_for(shared, Some("page-A")).unwrap()
+    let b = web_entry_for(shared, Some("page-B")).unwrap()
+    assert_eq(web_registry_lookup_binding(shared, "page-B"), Some(web_entry_id(b)))
+    // 模拟 LRU 淘汰：把 B 变成最老的空闲条目再触发淘汰（淘汰先最后落盘再移除）。
+    b.last_used.val = 1L
+    assert_true(web_registry_evict(shared))
+    assert_false(web_registry_find(shared, "page-B") is Some(_))
+    // 内存里没有 B 了，但索引还有：解绑必须补写墓碑而不是静默成功。
+    assert_true(web_unbind_entry(shared, "page-B"))
+    assert_false(web_registry_lookup_binding(shared, "page-B") is Some(_))
+    let mut leaked = false
+    for pair in web_bindings_load(root) {
+      if pair.0 == "page-B" {
+        leaked = true
+      }
+    }
+    assert_false(leaked)
+    // 幂等：索引里已经没有时再解绑，不写第二笔，仍返回成功。
+    assert_true(web_unbind_entry(shared, "page-B"))
     @sys.remove_dir(root) catch { _ => () }
   })
 }

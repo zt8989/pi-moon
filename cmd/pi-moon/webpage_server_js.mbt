@@ -3,6 +3,7 @@
 async fn run_web_server(
   agent : @runtime.Agent,
   config : @provider.PiConfig,
+  abort : @ref.Ref[Bool],
   factory : WebAgentFactory,
   writer0 : @session.SessionWriter?,
   paths : @session.SessionPaths?,
@@ -15,6 +16,7 @@ async fn run_web_server(
 ) -> Unit {
   let _ = agent
   let _ = config
+  let _ = abort
   let _ = factory
   let _ = writer0
   let _ = paths

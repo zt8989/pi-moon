@@ -300,6 +300,13 @@ async fn bridge_messages(
     bridge_fail(conn, 400, "Bad Request", "request has no user message")
     return
   }
+  // 空输入（没有文本也没有附件块）同样当"没有 user 消息"：直接 400。
+  // 必须挡在认领之前 —— 认领后无人投递会把条目永久械死在 running
+  // （消息排队到超时、不可淘汰、解绑 409，评审 F2）。
+  if web_user_input_empty(input_text, input_content) {
+    bridge_fail(conn, 400, "Bad Request", "request has no user message")
+    return
+  }
   // ── 绑定：x-pi-moon-session = 页面会话 id（issue #38；首现新建即 #37）──
   let entry = match web_entry_for(shared, web_session_key(header_get(headers, "x-pi-moon-session"))) {
     Some(entry) => entry
@@ -313,6 +320,14 @@ async fn bridge_messages(
   let claimed = web_turn_claim(entry)
   let cursor = @ref.Ref(entry.base.val + entry.events.val.length())
   let reader_id = web_reader_add(entry, cursor)
+  // 登记之后的每条退出路径（正常收尾 / 任何写失败抛出——send_response、
+  // message_start、consume 里的写帧）都必须摘读者，否则留僵尸读者：
+  // 裁剪游标永久卡死、日志无界（评审 F3）。defer 在成功与抛错两路都执行；
+  // release 按 id 过滤，幂等。
+  // 认领到投递之间没有抛点（头处理同步、expand_skill_input 自吞错、
+  // enqueue/spawn 同步），认领出的 running 在 spawn 后归驱动任务所有，
+  // 这里无需额外复位。
+  defer web_reader_release(entry, reader_id)
   // ── 请求头：模型 / 思考 / 搜索（读本条目 Agent 的 state；不得引入挂起点）──
   let agent = entry.agent
   let model_header = header_get(headers, "x-pi-moon-model")
@@ -348,29 +363,27 @@ async fn bridge_messages(
   }
   // ── 投给内核 ──
   let expanded = expand_skill_input(input_text, skills) catch { _ => input_text }
-  let mut queued = false
-  if !input_text.is_empty() || input_content.length() > 0 {
-    // 附件块 + 文本合成 UserInput。
-    let content = if input_text.is_empty() {
-      input_content
-    } else {
-      let copy : Array[@message.Content] = []
-      for block in input_content {
-        copy.push(block)
-      }
-      copy.push(@message.Text(expanded))
-      copy
+  // 空输入在上面已经 400 拦下：这里必然有可投递的内容。
+  // 附件块 + 文本合成 UserInput。
+  let content = if input_text.is_empty() {
+    input_content
+  } else {
+    let copy : Array[@message.Content] = []
+    for block in input_content {
+      copy.push(block)
     }
-    let content2 = if content.length() == 0 {
-      [@message.Text(expanded)]
-    } else {
-      content
-    }
-    // 重新取着投：expand_skill_input 的挂起点期间条目的 Agent 可能已被预算回收
-    // 换新，web_dispatch_claimed 内部会重新读 entry.agent。三个决定各用各的判据
-    // （判据的推导见 webpage_session.mbt 的 web_dispatch_claimed）。
-    queued = web_dispatch_claimed(shared, entry, claimed, expanded, content2)
+    copy.push(@message.Text(expanded))
+    copy
   }
+  let content2 = if content.length() == 0 {
+    [@message.Text(expanded)]
+  } else {
+    content
+  }
+  // 重新取着投：expand_skill_input 的挂起点期间条目的 Agent 可能已被预算回收
+  // 换新，web_dispatch_claimed 内部会重新读 entry.agent。三个决定各用各的判据
+  // （判据的推导见 webpage_session.mbt 的 web_dispatch_claimed）。
+  let queued = web_dispatch_claimed(shared, entry, claimed, expanded, content2)
   // ── SSE 响应头 ──
   conn.send_response(200, "OK", extra_headers={
     "Content-Type": "text/event-stream",
@@ -398,13 +411,12 @@ async fn bridge_messages(
     ",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}",
   )
   // 消费事件日志：这里逐条取出翻成 Anthropic SSE 写回连接，直到自己这回合的
-  // TurnEnd。连接断了写帧会抛错：读者走人，回合照跑、照常落盘，不中断。
+  // TurnEnd。连接断了写帧会抛错：defer 摘读者，回合照跑、照常落盘，不中断。
   try {
     bridge_consume(bridge, queued)
   } catch {
     _ => ()
   }
-  web_reader_release(entry, reader_id)
 }
 
 ///|
