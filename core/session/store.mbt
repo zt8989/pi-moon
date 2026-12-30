@@ -483,25 +483,89 @@ async fn projection_merge(
   }
   // 2) 投影后视图对齐（resume 后再压缩：内存序列本身已含投影）。
   let projected_all = entries_messages(entries)
-  let projected_align = prefix_suffix_match(projected_all)
-  if projected_align > 0 {
-    return { messages, dropped: false, unmerged: false }
+  // 前置守卫（R6-M3）：内存里不能藏着「文件已删除、内存还在」的消息 ——
+  // 那是文件侧新 delete 还没进内存（P7）。视图对齐与槽位豁免都会把它当成
+  // 「未 flush 的尾巴」原样保留，被删的消息静默复活。resume 时已回放进内存
+  // 的老 delete 不受影响（原消息不在内存里）。被删条目的原消息（replace 后
+  // 又 delete 时，条目现值是投影内容，也一并查）只要有一条还在 kept 里就拒
+  // 绝合并，连同 2.5 一起转兜底告警。
+  let kept_contains = fn(target : @message.Message) -> Bool {
+    for index in 0..<kept_length {
+      if kept(index) == target {
+        return true
+      }
+    }
+    false
   }
-  // 2.5) 容忍槽位对齐（R5-m2）：resume 已携带旧投影、文件里又多了本回合没
-  // 进内存的新投影时，严格对齐全部失败（差异恰好在新投影的槽位上）。逐槽
-  // 位比对投影后视图：只在**带投影痕迹的条目**（被 replace/delete 过、或
-  // insert_after 的合成条目）上豁免失配 —— 那些位置内存里还是旧版，文件里
-  // 是新版，取文件的新版就是合并。其余位置必须逐字节相等，无关历史依然
-  // 对不上，照旧走兜底告警。
+  // 真实条目在原始序列（acc.messages / acc.refs）里的下标：合成条目
+  // （insert_after 的产物）会让 entries 的下标相对原始序列整体后移，
+  // 按 ref 精确匹配找原位（找不到就是合成条目，返回 -1）。
+  let raw_index_of = fn(entry_index : Int) -> Int {
+    let entry = entries[entry_index]
+    for index in 0..<acc.refs.length() {
+      let raw = acc.refs[index]
+      if raw.line == entry.ref.line &&
+        raw.op == entry.ref.op &&
+        raw.index == entry.ref.index {
+        return index
+      }
+    }
+    -1
+  }
+  let keeps_a_deleted_message = fn() -> Bool {
+    for index in 0..<entries.length() {
+      let entry = entries[index]
+      if entry.deleted {
+        let raw_index = raw_index_of(index)
+        if raw_index >= 0 && kept_contains(acc.messages[raw_index]) {
+          return true
+        }
+        if kept_contains(entry.message) {
+          return true
+        }
+      }
+    }
+    false
+  }
+  let poisoned = keeps_a_deleted_message()
+  if !poisoned {
+    let projected_align = prefix_suffix_match(projected_all)
+    if projected_align > 0 {
+      return { messages, dropped: false, unmerged: false }
+    }
+  }
+  // 2.5) 容忍槽位对齐（R5-m2；R6-M3 收紧豁免）：resume 已携带旧投影、文件里
+  // 又多了本回合没进内存的**新 replace** 时，严格对齐全部失败（差异恰好在新
+  // 投影的槽位上）。逐槽位比对投影后视图：
+  // - 干净槽位必须逐字节相等，无关历史依然对不上，照旧走兜底告警；
+  // - 只豁免**被 replace 过的真实消息槽位**，且比对对象是投影**前**的原文
+  //   （acc.messages 同位）—— 内存持有旧版、文件持有新版，取新版就是合并；
+  // - 合成条目（insert_after 的产物）与被删除条目会让位置位移，不参与豁免：
+  //   位移类投影用槽位比对会静默丢消息 / 错位（R6-M3 P4/P5/P6/P8），内存与
+  //   视图相等（resume 已带的老插入）才放行，否则连同 poisoned 一起转兜底。
   let view_entry : Array[Int] = []
   for index in 0..<entries.length() {
     if !entries[index].deleted {
       view_entry.push(index)
     }
   }
-  let slot_projected = fn(view_index : Int) -> Bool {
-    let entry = entries[view_entry[view_index]]
-    !entry.projected_by.is_empty() || entry.ref.op == "project"
+  let slot_same = fn(view_index : Int, kept_message : @message.Message) -> Bool {
+    let entry_index = view_entry[view_index]
+    let entry = entries[entry_index]
+    if entry.ref.op == "project" || entry.projected_by.is_empty() {
+      // 合成条目或干净槽位：只能逐字节相等（老插入内存里也有，正好对上）。
+      return kept_message == projected_all[view_index]
+    }
+    // 被 replace 过的真实槽位：内存要么持有投影前原文（文件侧新 replace
+    // 没进内存，比对原文，取新版就是合并），要么已携带旧投影（resume 回放
+    // 进来的，与视图相等，取新版不变）。两者都安全；都不等说明内存对不上
+    // 这个槽位的投影历史，失配。
+    let raw_index = raw_index_of(entry_index)
+    if raw_index >= 0 {
+      return kept_message == acc.messages[raw_index] ||
+        kept_message == projected_all[view_index]
+    }
+    false
   }
   let tolerant_align = fn() -> Int {
     let limit = if kept_length < projected_all.length() {
@@ -514,7 +578,7 @@ async fn projection_merge(
       let mut same = true
       for index in 0..<candidate {
         let view_index = projected_all.length() - candidate + index
-        if kept(index) != projected_all[view_index] && !slot_projected(view_index) {
+        if !slot_same(view_index, kept(index)) {
           same = false
           break
         }
@@ -527,10 +591,22 @@ async fn projection_merge(
     0
   }
   let tolerant = tolerant_align()
-  if tolerant > 0 {
+  if tolerant > 0 && !poisoned {
     let region_start = view_entry[projected_all.length() - tolerant]
-    let dropped = dropped_before(region_start)
-    return { messages: merge_from(region_start, tolerant), dropped, unmerged: false }
+    let merged = merge_from(region_start, tolerant)
+    // 合并账目校验（R6-M3）：输出条数必须是「summary + 区间生效条目 +
+    // 未 flush 尾巴」。对不上说明区间里有未预料的位移条目，转兜底告警。
+    let mut region_live = 0
+    for index in region_start..<entries.length() {
+      if !entries[index].deleted {
+        region_live = region_live + 1
+      }
+    }
+    let expected = (if has_summary { 1 } else { 0 }) + region_live + (kept_length - tolerant)
+    if merged.length() == expected {
+      let dropped = dropped_before(region_start)
+      return { messages: merged, dropped, unmerged: false }
+    }
   }
   // 3) 兜底：有生效投影才告警（含合成条目）。
   let mut has_live_projection = false
