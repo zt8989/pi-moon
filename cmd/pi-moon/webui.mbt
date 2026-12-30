@@ -309,14 +309,16 @@ async fn web_handle(
     }
     match queue_kind {
       Some(kind) =>
-        agent.send(
+        // 只入队不跑环：send() 会在 handler 上下文里把整个在跑的 LLM 回合
+        // await 到结束，这个 HTTP 请求就卡到回合完。泵 ≤120ms 后会归约它。
+        agent.enqueue(
           @action.QueueInput({ text: expanded, content: [], kind, }),
         )
       None =>
         if agent.state.phase == @common.Idle {
           agent.enqueue(@action.UserMessage({ text: expanded, content: [], }))
         } else {
-          agent.send(
+          agent.enqueue(
             @action.QueueInput({
               text: expanded,
               content: [],
@@ -394,6 +396,9 @@ async fn web_handle(
 /// - **待切换的新会话只挂一个，后来者合并**：已挂起时直接返回同一个 id，
 ///   不再建第二个会话 —— 并发 / 连点不会产生「ok 但没有文件」的响应 id
 ///   （R5-M1b，单槽被后到覆盖的问题）；
+/// - **回合在跑先中止**：点「新会话」就是抛下当前回合；不等它收尾的话，
+///   剩余的回合输出会在收尾 persist 之后、reset 归约之前落到旧 state 上，
+///   被 reset 抹掉且没落盘（真机探针实测丢 6/10）；
 /// - **旧会话的尾巴先归约完、再落盘、最后才入队 reset**：先把已入队的动作等
 ///   泵归约完（只等归约，不等在跑的 effect），再 persist 到「一次 flush 期间
 ///   没有任何新动作归约」为止，然后才入队 reset —— 之后到达的消息 FIFO 排在
@@ -413,6 +418,24 @@ async fn web_new_session(
       return pending.paths
     }
     None => ()
+  }
+  // 回合在跑：先请求中止 —— 点「新会话」的语义就是抛下当前回合。不等的话，
+  // 回合剩余的输出（steer 注入、工具结果、迟到的 LlmDone）会在收尾 persist
+  // 之后、reset 归约之前落到旧 state 上，被 reset 抹掉且没落盘（真机探针
+  // 抓到过：连发 10 条 + 连点 10 次，6 条丢）。有界等待 effect 收尾（abort
+  // 后 provider 流会在下一个检查点退出），超时则继续 —— 不让一个卡死的
+  // 请求永远挡住换会话。
+  if agent.pending() {
+    shared.abort.val = true
+    agent.enqueue(@action.AbortRequest)
+    let mut waited = 0
+    while agent.pending() && waited < 500 {
+      @async.sleep(10)
+      waited = waited + 1
+    }
+    // 下一回合开工时 observer 会把 abort 清掉；这里先清，避免窗口期里
+    // 新入队的输入被旧的中断标志抬断。
+    shared.abort.val = false
   }
   // reset 排在队列最后：此刻队列里已入队的动作全都属于旧会话，必须先等泵把
   // 它们归约完（只等归约，不等在跑的 effect —— 回合进行中点新会话不能被卡到
