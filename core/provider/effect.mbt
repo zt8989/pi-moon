@@ -293,6 +293,13 @@ async fn read_sse_line_or_abort(
 }
 
 ///|
+///|
+/// 压缩被用户中断时的报错文案（CompactFailed 的 error 字段）。
+fn compact_aborted_text() -> String {
+  "压缩中止：用户中断（对话原样保留）"
+}
+
+///|
 fn truncate(text : String, width : Int32) -> String {
   if text.length() <= width {
     text
@@ -655,12 +662,15 @@ fn part_text(part : @message.AssistantPart) -> String {
 ///
 /// 失败用 `Err` 返回而不是 dispatch：调用方要先把两次摘要（历史 + 半轮前缀）
 /// 都拿到才 dispatch 一条 `compact.done`。
+/// 一次摘要调用。`should_abort` 在 SSE 行边界轮询（R7-m5）：压缩不再
+/// 无视中断 —— 轮询查到就放弃本次调用，历史原样保留。
 async fn summarization_call(
   resolved : ResolvedProvider,
   system_prompt : String,
   user_text : String,
   options : ChatOptions,
   max_tokens : Int32,
+  should_abort : () -> Bool,
 ) -> Result[SummaryResult, String] {
   let message : @message.Message = @message.UserMsg({
     content: [@message.Text(user_text)],
@@ -698,7 +708,11 @@ async fn summarization_call(
   }
   let accumulator = StreamAccumulator::new()
   while !accumulator.done {
-    let line = read_sse_line(client, options.idle_timeout_ms) catch {
+    let outcome = read_sse_line_or_abort(
+      client,
+      options.idle_timeout_ms,
+      should_abort,
+    ) catch {
       @async.TimeoutError =>
         return Err(
           "summary idle timeout after " +
@@ -706,6 +720,11 @@ async fn summarization_call(
           "ms",
         )
       err => return Err("stream error: " + err.to_string())
+    }
+    // 中断：放弃半截摘要（半截摘要本就不许进 messages）。
+    let line = match outcome {
+      Err(_abort) => return Err("用户中断了压缩")
+      Ok(line) => line
     }
     let line = match line {
       Some(line) => line
@@ -767,9 +786,19 @@ fn combine_usage(
 async fn run_compact_effect(
   config : PiConfig,
   options : ChatOptions,
+  should_abort : () -> Bool,
   state : @state.AgentState,
   dispatch : @runtime.Dispatch,
 ) -> Unit {
+  // 中断在压缩里同样生效（R7-m5）：run_compact 之前从不读 should_abort，
+  // 压缩中点「新会话」/按停止只能干等 1-2 次 LLM 调用结束。入口先查一次，
+  // 流内由 summarization_call 的行边界轮询查。
+  if should_abort() {
+    dispatch.send(
+      @action.CompactFailed({ error: compact_aborted_text(), }),
+    )
+    return
+  }
   let plan = match state.compact_plan {
     Some(plan) => plan
     None => {
@@ -809,6 +838,16 @@ async fn run_compact_effect(
       return
     }
   }
+  // 摘要调用的失败出口：中断与失败分开措辞（R7-m5）—— 中止不是故障，
+  // 树上的 error 节点要如实反映「是谁停的」；两者历史都原样保留。
+  let fail = fn(error : String) -> Unit raise {
+    let text = if should_abort() {
+      compact_aborted_text()
+    } else {
+      "上下文压缩失败（对话原样保留）：" + error
+    }
+    dispatch.send(@action.CompactFailed({ error: text, }))
+  }
   // 窗口小的模型要夹紧 reserve / keepRecent（理由见 `effective_settings`）。
   let settings = @compact.effective_settings(
     state.compact_settings,
@@ -826,15 +865,12 @@ async fn run_compact_effect(
     @compact.summarize_prompt(plan.summarized, previous),
     options,
     history_budget,
+    should_abort,
   )
   let history_result = match history {
     Ok(result) => result
     Err(error) => {
-      dispatch.send(
-        @action.CompactFailed({
-          error: "上下文压缩失败（对话原样保留）：" + error,
-        }),
-      )
+      fail(error)
       return
     }
   }
@@ -853,6 +889,7 @@ async fn run_compact_effect(
       @compact.turn_prefix_prompt(plan.turn_prefix),
       options,
       prefix_budget,
+      should_abort,
     )
     match prefix {
       Ok(result) => {
@@ -862,11 +899,7 @@ async fn run_compact_effect(
         usage = combine_usage(usage, result.usage)
       }
       Err(error) => {
-        dispatch.send(
-          @action.CompactFailed({
-            error: "上下文压缩失败（对话原样保留）：" + error,
-          }),
-        )
+        fail(error)
         return
       }
     }
@@ -961,7 +994,7 @@ pub fn effect_table_full(
     },
     run_tools,
     run_compact: async fn(state, dispatch) {
-      run_compact_effect(config, options, state, dispatch)
+      run_compact_effect(config, options, hooks.should_abort, state, dispatch)
     },
   }
 }
