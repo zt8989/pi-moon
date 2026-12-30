@@ -440,7 +440,9 @@ pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
     }
     let at = matches[0]
     let target = file.entries[at]
-    if op.action != "insert_after" && (target.deleted || deleted_by_ops[at]) {
+    // replace 对已删目标（文件或前面的 op 删的）是顺序错误，明确报错；
+    // delete 幂等（回放会再记一次 projected_by），重复删放行。
+    if op.action == "replace" && (target.deleted || deleted_by_ops[at]) {
       return patch_outcome_failed([
         "target.line=" +
         op.target_line.to_string() +

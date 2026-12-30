@@ -384,11 +384,23 @@ async test "M6：压缩 flush 时投影被烘进 compact（真实时序：patch 
     _ => abort("json")
   }
   assert_true(apply_patch(path, patch).ok)
-  // 压缩代数变化：messages 用**内存里的原序列**（投影不在内存里，这是真实时序）。
+  // **真实压缩形状**：messages = [summary] + kept（summary 是压缩 effect 现生成
+  // 的、从未落盘；kept 是压缩前的原序列 —— 内存里没有投影）。
+  let summary : @message.Message = @message.UserMsg({
+    content: [@message.Text("<summary>摘要</summary>")],
+    timestamp: 100,
+    compaction_summary: true,
+    tokens_before: 10,
+  })
+  let compacted_messages : Array[@message.Message] = [summary]
+  for message in state.messages {
+    compacted_messages.push(message)
+  }
   let compacted_state = {
     ..state,
     trace_path: path,
     compaction_epoch: 1,
+    messages: compacted_messages,
   }
   let (writer2, _) = writer.flush(compacted_state) catch {
     err => abort(err.to_string())
@@ -399,18 +411,19 @@ async test "M6：压缩 flush 时投影被烘进 compact（真实时序：patch 
     Some(loaded) => loaded
     None => abort("reload failed")
   }
-  let mut found = false
+  let texts : Array[String] = []
   for message in reloaded.messages {
-    if @message.contents_text(message.content()) == "投影后的问题" {
-      found = true
-    }
+    texts.push(@message.contents_text(message.content()))
   }
-  assert_true(found)
+  assert_true(texts.contains("投影后的问题"))
+  assert_false(texts.contains("你好"))
+  assert_true(texts.contains("<summary>摘要</summary>"))
   remove_file(path)
 }
 
+
 ///|
-async test "M6：delete / insert_after 投影过压缩不丢失（旧判据必挂的场景）" {
+async test "M6：delete / insert_after 投影过压缩不丢失（真实压缩形状）" {
   let path = session_test_path("patch-compact-delete")
   remove_file(path)
   // 一问一答落盘。
@@ -442,11 +455,23 @@ async test "M6：delete / insert_after 投影过压缩不丢失（旧判据必�
     _ => abort("json")
   }
   assert_true(apply_patch(path, insert).ok)
-  // 真实时序压缩：内存 messages 还是原序列（条数与投影后不同 —— 旧判据在这里失配）。
+  // 真实压缩形状：kept 是**原序列**（delete/insert 都只在文件里，内存不知道）。
+  // 条数与投影后序列不同 —— 旧判据（比条数）在这里必挂。
+  let summary : @message.Message = @message.UserMsg({
+    content: [@message.Text("<summary>摘要</summary>")],
+    timestamp: 100,
+    compaction_summary: true,
+    tokens_before: 10,
+  })
+  let compacted_messages : Array[@message.Message] = [summary]
+  for message in state.messages {
+    compacted_messages.push(message)
+  }
   let compacted_state = {
     ..state,
     trace_path: path,
     compaction_epoch: 1,
+    messages: compacted_messages,
   }
   let (writer2, _) = writer.flush(compacted_state) catch {
     err => abort(err.to_string())
@@ -464,6 +489,7 @@ async test "M6：delete / insert_after 投影过压缩不丢失（旧判据必�
   assert_false(texts.contains("你好"))
   assert_true(texts.contains("插入的消息"))
   assert_true(texts.contains("你好呀"))
+  assert_true(texts.contains("<summary>摘要</summary>"))
   remove_file(path)
 }
 
@@ -519,5 +545,67 @@ async test "Maj-2：ops 顺序预检 —— 先删后改同一条目要报错，
     "插入的",
   )
   assert_eq(validate_entries(file2.entries).length(), 0)
+  remove_file(path)
+}
+
+///|
+async test "m-2/m-5：链式 insert_after 紧挨合成锚；重复 delete 放行" {
+  let path = session_test_path("patch-chain-insert")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"L2\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"L3\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  let insert = fn(text : String, ts : Int64) -> Json {
+    @json.parse(
+      "{\"target\":{\"line\":2},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+      text +
+      "\"}],\"timestamp\":" +
+      ts.to_string() +
+      ",\"compaction_summary\":false,\"tokens_before\":0}}",
+    ) catch {
+      _ => abort("json")
+    }
+  }
+  // 同锚两条：A(P4)、B(P5) → 顺序 L2, A, B。
+  assert_true(apply_patch(path, insert("A", 4)).ok)
+  assert_true(apply_patch(path, insert("B", 5)).ok)
+  // 以合成条目 A 为锚再插 C：应紧挨 A 之后 → L2, A, C, B, L3。
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a_line = file.entries[1].ref.line
+  let chain = @json.parse(
+    "{\"target\":{\"line\":" +
+    a_line.to_string() +
+    ",\"op\":\"project\"},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"C\"}],\"timestamp\":6,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, chain).ok)
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let order : Array[String] = []
+  for entry in file2.entries {
+    order.push(@message.contents_text(entry.message.content()))
+  }
+  assert_eq(order.join(","), "L2,A,C,B,L3")
+  assert_eq(validate_entries(file2.entries).length(), 0)
+  // 重复 delete 同一条目：幂等，放行（两条投影行都记 projected_by）。
+  let del = @json.parse("{\"target\":{\"line\":2},\"action\":\"delete\"}")
+  assert_true(apply_patch(path, del catch { _ => abort("json") }).ok)
+  let del2 = @json.parse("{\"target\":{\"line\":2},\"action\":\"delete\"}")
+  let outcome = apply_patch(path, del2 catch { _ => abort("json") })
+  assert_true(outcome.ok)
+  let file3 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(file3.entries[0].projected_by.length(), 2)
   remove_file(path)
 }

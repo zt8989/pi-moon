@@ -319,16 +319,37 @@ fn now_unix_ms() -> Int64 {
 }
 
 ///|
-/// compact 内容的投影合并：读事实来源文件回放，**用投影前序列与
-/// state.messages 逐条相等**判定同源（delete / insert_after 投影会改变
-/// 投影后序列的条数，拿投影后序列比对必然失配 —— 那正是投影要生效的场景）；
-/// 同源才采用投影后序列，投影被烘进 compact 记录，旧 project 行随之失效
-/// 但不丢效果。不同源且文件里存在生效投影时，大声告警（投影会被 compact
-/// 重置掉，不能静默丢）。
+/// compact 内容的投影合并（真实压缩形状：`state.messages = [summary] + kept`，
+/// summary 是压缩 effect 现生成的、从未落盘，所以**不能拿整份序列与文件比对**
+/// —— 那个判据在生产路径恒为假）。
+///
+/// 做法：
+/// 1. 把 kept 从尾部与文件**投影前**序列逐条对齐（文件可能落后于未 flush 的
+///    消息，对齐到第一个不匹配为止）；对齐区间内的条目用投影后的视图替换
+///    （delete 去掉、replace 换内容、insert_after 的合成条目跟在锚后），
+///    产出 `[summary] + kept前缀 + 投影后对齐区间`。落在被摘要吞掉的历史上
+///    的投影随之失效（有就在 stderr 提醒）；
+/// 2. 原始对齐失败时，再试 kept 与投影后视图尾部全等（resume 后再压缩：
+///    内存序列本身已含投影）—— 全等则直接用内存，不误告警；
+/// 3. 兼底：仍有生效投影（deleted / projected_by / 合成条目）才告警；文案
+///    不再说「session get 能看到」—— compact 之后这些 project 行在回放中被
+///    跳过，确实看不到了。
 async fn projection_merged(
   trace_path : String,
   messages : Array[@message.Message],
 ) -> Array[@message.Message] {
+  if messages.is_empty() {
+    return messages
+  }
+  let has_summary = match messages[0] {
+    @message.UserMsg(part) => part.compaction_summary
+    _ => false
+  }
+  let kept_start = if has_summary { 1 } else { 0 }
+  if kept_start >= messages.length() {
+    return messages
+  }
+  let kept_length = messages.length() - kept_start
   let exists = @sys.exists(trace_path) catch { _ => false }
   if !exists {
     return messages
@@ -338,32 +359,85 @@ async fn projection_merged(
   }
   let acc = replay_file(text, "")
   let entries = apply_projects(acc)
-  // 同源判定：投影前的文件序列与内存逐条相等。
-  let mut same_origin = acc.messages.length() == messages.length()
-  if same_origin {
-    for index in 0..<messages.length() {
-      if acc.messages[index] != messages[index] {
-        same_origin = false
+  let raw_length = acc.messages.length()
+  // 1) 原始尾巴对齐：kept 与文件投影前序列从尾部逐条比对。
+  let mut align = 0
+  while align < kept_length &&
+    align < raw_length &&
+    messages[messages.length() - 1 - align] == acc.messages[raw_length - 1 - align] {
+    align = align + 1
+  }
+  if align > 0 {
+    let anchor = acc.refs[raw_length - align]
+    let mut region_start = -1
+    for index in 0..<entries.length() {
+      let entry = entries[index]
+      if entry.ref.line == anchor.line &&
+        entry.ref.op == anchor.op &&
+        entry.ref.index == anchor.index {
+        region_start = index
+        break
+      }
+    }
+    if region_start >= 0 {
+      // 对齐区间之前的条目若还有生效投影，它们落在被摘要吞掉的历史上。
+      let mut dropped = false
+      for index in 0..<region_start {
+        let entry = entries[index]
+        if entry.deleted || !entry.projected_by.is_empty() {
+          dropped = true
+          break
+        }
+      }
+      if dropped {
+        eprintln_sync(
+          "[session] 部分投影落在被压缩吞掉的历史上，已随摘要失效；需要的话压缩后重新 patch",
+        )
+      }
+      let out : Array[@message.Message] = []
+      if has_summary {
+        out.push(messages[0])
+      }
+      for index in 0..<(kept_length - align) {
+        out.push(messages[kept_start + index])
+      }
+      for index in region_start..<entries.length() {
+        let entry = entries[index]
+        if !entry.deleted {
+          out.push(entry.message)
+        }
+      }
+      return out
+    }
+  }
+  // 2) 内存尾巴已是投影后内容（resume 后再压缩）：kept 与投影后视图尾部全等。
+  let projected_all = entries_messages(entries)
+  let mut projected_match = projected_all.length() >= kept_length
+  if projected_match {
+    for index in 0..<kept_length {
+      if messages[messages.length() - 1 - index] !=
+        projected_all[projected_all.length() - 1 - index] {
+        projected_match = false
         break
       }
     }
   }
-  if same_origin {
-    return entries_messages(entries)
+  if projected_match {
+    return messages
   }
-  // 不同源：若文件里有生效投影（被覆盖 / 被删除 / 合成插入），compact 会
-  // 把投影重置掉 —— 不能静默，告诉调用方去看 session get。
+  // 3) 兼底：有生效投影才告警（含合成条目 —— insert_after 的产物
+  //    projected_by 为空、未删除，只靠 ref.op 才认得出来）。
   let mut has_live_projection = false
   for entry in entries {
-    if entry.deleted || !entry.projected_by.is_empty() {
+    if entry.deleted || !entry.projected_by.is_empty() || entry.ref.op == "project" {
       has_live_projection = true
       break
     }
   }
   if has_live_projection {
     eprintln_sync(
-      "[session] 投影与内存消息不同源，本次 compact 未合并投影；" +
-      "投影仍保留在文件里（pi-moon session get 查看）",
+      "[session] 本次 compact 未能合并文件里的投影（投影与内存不同源）；" +
+      "被压缩吞掉的投影已失效，需要的话压缩后重新 patch",
     )
   }
   messages
@@ -713,13 +787,16 @@ fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
       "insert_after" =>
         match project.message {
           Some(message) => {
-            // 插入点：锚目之后；若已有更早投影插进来的合成条目，排在它们后面，
-            // 保证同锚多次 insert_after 的顺序 = 投影行的文件顺序。
+            // 插入点：锚是真实消息时，跳过本投影之前已插进来的合成条目
+            //（同锚多次插入按文件顺序排）；锚本身是合成条目时**不跳过** ——
+            // 「insert_after 某合成条目」的语义就是紧挨它之后（链式插入）。
             let mut point = at + 1
-            while point < entries.length() &&
-              entries[point].ref.op == "project" &&
-              entries[point].ref.line <= project.line {
-              point = point + 1
+            if entries[at].ref.op != "project" {
+              while point < entries.length() &&
+                entries[point].ref.op == "project" &&
+                entries[point].ref.line <= project.line {
+                point = point + 1
+              }
             }
             entries.insert(
               point,
