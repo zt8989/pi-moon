@@ -169,7 +169,7 @@ moon run cmd/pi-moon -- --no-session -p "..."
 TUI 里 `/resume` 列 cwd 对应目录下的会话（修改时间倒序），其余目录的也会列出
 （文件头里带 cwd，恢复后接着那份写）。条目显示 id（退出提示用的就是它）。
 Enter 后用 `SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体装回，
-落盘器换成 `SessionWriter::restored` 的游标 —— 接着那两份文件写，不往旧文件
+落盘器换成 `SessionWriter::restored` 的游标 —— 接着同一份文件写，不往旧文件
 追加当前会话的历史。
 
 stderr 会打出这一次用的是哪个文件、恢复了多少：

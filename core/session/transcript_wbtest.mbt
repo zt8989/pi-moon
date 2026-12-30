@@ -609,3 +609,52 @@ async test "m-2/m-5：链式 insert_after 紧挨合成锚；重复 delete 放行
   assert_eq(file3.entries[0].projected_by.length(), 2)
   remove_file(path)
 }
+
+///|
+async test "m-3/m-8：严格解码 —— 未知 content type / 空 content / 浮点 line 拒绝" {
+  let path = session_test_path("patch-strict")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"U1\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  // 未知 content type：宽松解码会静默丢块写出空消息（P7 探针抓到的），现在必须拒。
+  let bogus = @json.parse(
+    "{\"target\":{\"line\":2},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"bogus\",\"text\":\"x\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, bogus)
+  assert_false(outcome.ok)
+  assert_true(outcome.errors[0].contains("严格解码"))
+  // 空 content：拒。
+  let empty = @json.parse(
+    "{\"target\":{\"line\":2},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_false(apply_patch(path, empty).ok)
+  // 浮点 target.line（5.9 被宽松版截成第 5 行）：拒。
+  let float_line = @json.parse(
+    "{\"target\":{\"line\":2.9},\"action\":\"delete\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_false(apply_patch(path, float_line).ok)
+  // toolResult 缺 tool_call_id：拒（宽松版置空串后只会报「悬空」，文案不指因）。
+  let no_id = @json.parse(
+    "{\"target\":{\"line\":2},\"action\":\"insert_after\",\"message\":{\"role\":\"toolResult\",\"tool_name\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"is_error\":false,\"timestamp\":9}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_false(apply_patch(path, no_id).ok)
+  // 文件没动过。
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(file.entries.length(), 1)
+  assert_eq(file.entries[0].projected_by.length(), 0)
+  remove_file(path)
+}

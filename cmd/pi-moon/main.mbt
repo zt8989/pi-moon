@@ -39,7 +39,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "                             ~/.pi/agent/skills 与 <cwd>/.pi/skills）\n" +
   "      --show-tool-progress 把工具输出（取最后一行）实时打到 stderr\n" +
   "  -s, --session <file|id>  会话文件路径或会话 id（存在则恢复，否则新建）\n" +
-  "  -c, --continue           恢复 sessions 目录里最新的会话\n" +
+  "  -c, --continue           恢复 traces 目录里最新的会话\n" +
   "      --no-session         不落盘 / 不恢复\n" +
   "  -i, --interactive        Web UI（默认交互模式；浏览器打开提示的地址）\n" +
   "                             TUI 里 /tools 换工具，/compact 压缩上下文，/exit 退出\n" +

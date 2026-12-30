@@ -635,3 +635,149 @@ pub fn decode_model_init(json : Json) -> @action.ModelSpec? {
     context_window: field_int(obj, "context_window").unwrap_or(0),
   })
 }
+
+// ─── 严格解码（patch 输入专用） ────────────────────────────────────────────────
+//
+// 回放走宽松口径（坏行跳过）；patch 是「先验证后落盘」的入口，必须严格：
+// 未知 content type、空 content、非字符串 arguments、空 tool_call_id 都要拒。
+
+///|
+/// content 数组的严格版：任何块无法识别返回 None（宽松版会静默跳过 —— m-3）。
+fn decode_contents_strict(
+  obj : Map[String, Json],
+  key : String,
+) -> Array[@message.Content]? {
+  match field_array(obj, key) {
+    Some(items) => {
+      let out : Array[@message.Content] = []
+      for item in items {
+        match decode_content(item) {
+          Some(content) => out.push(content)
+          None => return None
+        }
+      }
+      Some(out)
+    }
+    None => Some([])
+  }
+}
+
+///|
+/// JSON → 一条消息（严格口径）。与 `decode_message` 的差异：
+/// - 任一 content 块无法识别 → None（m-3：静默丢块会写出空消息）；
+/// - user / assistant / toolResult 的 content 不允许为空；
+/// - tool_call 的 id / name / arguments 必须是非空字符串（m-8：宽松版把
+///   非字符串 arguments 静默置 ""）；
+/// - toolResult 的 tool_call_id 必须非空（宽松版置 "" 后只会以「悬空」报错，
+///   文案不指向真正原因）。
+pub fn decode_message_strict(json : Json) -> @message.Message? {
+  let obj = match json {
+    Object(obj) => obj
+    _ => return None
+  }
+  let timestamp = field_int64(obj, "timestamp").unwrap_or(0L)
+  match field_string_or(obj, "role", "") {
+    "user" => {
+      let content = decode_contents_strict(obj, "content")
+      match content {
+        Some(content) =>
+          if content.is_empty() {
+            None
+          } else {
+            Some(
+              @message.UserMsg({
+                content,
+                timestamp,
+                compaction_summary: field_bool(obj, "compaction_summary")
+                .unwrap_or(false),
+                tokens_before: field_int(obj, "tokens_before").unwrap_or(0),
+              }),
+            )
+          }
+        None => None
+      }
+    }
+    "assistant" => {
+      let content = decode_contents_strict(obj, "content")
+      match content {
+        Some(content) => {
+          if content.is_empty() {
+            return None
+          }
+          // tool_call 块严格检查（宽松版在 decode_content 里把非字符串
+          // arguments 静默置空串）。
+          for block in content {
+            match block {
+              @message.ToolCallBlock(call) =>
+                if !json_arguments_is_string(obj, call.id) {
+                  return None
+                }
+              _ => ()
+            }
+          }
+          Some(
+            @message.AssistantMsg({
+              content,
+              stop_reason: field_string_or(obj, "stop_reason", ""),
+              error_message: field_string(obj, "error_message"),
+              usage: decode_usage(obj_field(obj, "usage")),
+              timestamp,
+            }),
+          )
+        }
+        None => None
+      }
+    }
+    "toolResult" => {
+      let tool_call_id = field_string(obj, "tool_call_id")
+      match tool_call_id {
+        Some(id) =>
+          if id.is_empty() {
+            None
+          } else {
+            let content = decode_contents_strict(obj, "content")
+            match content {
+              Some(content) =>
+                if content.is_empty() {
+                  None
+                } else {
+                  Some(
+                    @message.ToolResultMsg({
+                      tool_call_id: id,
+                      tool_name: field_string_or(obj, "tool_name", ""),
+                      content,
+                      is_error: field_bool(obj, "is_error").unwrap_or(false),
+                      timestamp,
+                    }),
+                  )
+                }
+              None => None
+            }
+          }
+        None => None
+      }
+    }
+    "system" | "developer" => decode_message(json)
+    _ => None
+  }
+}
+
+///|
+/// content 数组里 id 为 `call_id` 的 tool_call 块，其 arguments 是否为字符串。
+fn json_arguments_is_string(obj : Map[String, Json], call_id : String) -> Bool {
+  match field_array(obj, "content") {
+    Some(items) =>
+      for item in items {
+        match item {
+          Object(block) =>
+            if field_string_or(block, "type", "") == "tool_call" &&
+              field_string_or(block, "id", "") == call_id {
+              return field_string(block, "arguments") is Some(_)
+            }
+          _ => ()
+        }
+      }
+    None => ()
+  }
+  false
+}

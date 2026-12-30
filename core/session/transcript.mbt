@@ -34,6 +34,7 @@ pub async fn read_transcript(path : String) -> TranscriptFile? {
     model: acc.model,
     entries,
     line_count: count_lines(text),
+    text,
   })
 }
 
@@ -63,6 +64,8 @@ pub(all) struct TranscriptFile {
   entries : Array[TranscriptEntry]
   /// 文件实际行数（追加投影的第一行就是 line_count + 1）。
   line_count : Int
+  /// 文件原文（apply_patch 模拟用，避免二次读取的 TOCTOU 窗口，m-4）。
+  text : String
 }
 
 ///|
@@ -305,7 +308,7 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
     }
     let target = field_object(obj, "target")
     let target_line = match target {
-      Some(target) => field_int(target, "line").unwrap_or(-1)
+      Some(target) => field_line_int(target, "line")
       None => -1
     }
     let target_op = match target {
@@ -313,7 +316,7 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
       None => ""
     }
     let target_index = match target {
-      Some(target) => field_int(target, "index").unwrap_or(-1)
+      Some(target) => field_line_int(target, "index")
       None => -1
     }
     if target_line <= 0 {
@@ -329,10 +332,15 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
     }
     let message = match action {
       "replace" | "insert_after" =>
-        match decode_message(obj_field(obj, "message")) {
+        // 严格解码（m-3/m-8）：未知 content type、空 content、非字符串
+        // arguments、空 tool_call_id 都拒 —— 宽松解码会静默丢块写出空消息。
+        match decode_message_strict(obj_field(obj, "message")) {
           Some(message) => Some(message)
           None => {
-            errors.push(where_op + "message 缺失或无法解码成一条对话消息")
+            errors.push(
+              where_op +
+              "message 缺失或无法严格解码（未知 content type / 空 content / 坏 tool_call）",
+            )
             continue
           }
         }
@@ -460,9 +468,8 @@ pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
     records.push(project_record_line(op).stringify())
   }
   // 内存里模拟：与 append_file 完全相同的归一化前缀，两边字节一致。
-  let existing = @sys.read_text_lossy(path) catch {
-    _ => return patch_outcome_failed(["会话文件读取失败: " + path])
-  }
+  // existing 直接用 read_transcript 已读的原文（m-4：二次读取有 TOCTOU 窗口）。
+  let existing = file.text
   let prefix = append_prefix(existing)
   let simulated = existing + prefix + records.join("\n") + "\n"
   let acc = replay_file(simulated, file.session_id)
@@ -560,4 +567,19 @@ pub fn patch_outcome_json(outcome : PatchOutcome) -> Json {
     ("messages", num(outcome.message_count)),
     ("errors", jarr(errors)),
   ])
+}
+
+///|
+/// target.line / index 的严格整数解析（m-8）：必须是 ≥0 的整数，浮点
+/// （5.9）与负数都拒绝 —— 宽松版会把 5.9 截断成第 5 行。
+fn field_line_int(obj : Map[String, Json], key : String) -> Int {
+  match obj.get(key) {
+    Some(Number(n)) =>
+      if n >= 0.0 && n == n.floor() {
+        n.to_int()
+      } else {
+        -1
+      }
+    _ => -1
+  }
 }

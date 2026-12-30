@@ -18,6 +18,8 @@ pub fn decode_compaction(@json.Json) -> Array[@message.Message]?
 
 pub fn decode_message(@json.Json) -> @message.Message?
 
+pub fn decode_message_strict(@json.Json) -> @message.Message?
+
 pub fn decode_model_init(@json.Json) -> @action.ModelSpec?
 
 pub fn decode_node(@json.Json) -> @trace.TraceNode?
@@ -167,6 +169,7 @@ pub(all) struct TranscriptFile {
   model : @action.ModelSpec?
   entries : Array[TranscriptEntry]
   line_count : Int32
+  text : String
 }
 
 // Type aliases
