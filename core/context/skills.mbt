@@ -47,6 +47,33 @@ fn skill_collision(name : String, winner : String, loser : String) -> String {
 }
 
 ///|
+/// 技能目录的比对键：`\\` → `/`，折叠连续的 `/`，去掉尾部所有 `/`
+/// （`a/`、`a//`、`a` 同一目录；`a/` + `"/skills"` 拼出的 `a//skills` 也算 `a/skills`）。
+/// 只用于「这个目录扫过没有」的判重，不改真正去读的路径。
+fn normalize_skills_dir(directory : String) -> String {
+  let text = directory.replace_all(old="\\", new="/")
+  let out = StringBuilder::new()
+  let mut previous_slash = false
+  for ch in text {
+    if ch == '/' {
+      if previous_slash {
+        continue
+      }
+      previous_slash = true
+    } else {
+      previous_slash = false
+    }
+    out.write_char(ch)
+  }
+  let text = out.to_string()
+  let mut end = text.length()
+  while end > 1 && text.get_char(end - 1) == Some('/') {
+    end = end - 1
+  }
+  text[:end].to_owned()
+}
+
+///|
 /// 名字合法性照 pi 的 validateName（小写字母数字连字符，收诊断不拒绝）。
 fn validate_name(name : String) -> Array[String] {
   let errors : Array[String] = []
@@ -319,7 +346,16 @@ pub async fn load_skill_registry(
       }
     }
   }
+  // 已扫过的目录（normalize 后）。同一个目录只能扫一遍：R4 m-3 ——
+  // `PI_CODING_AGENT_DIR=~/.pi/agent` 时 `agent_dir + "/skills"` 与
+  // `home + "/.pi/agent/skills"` 是同一目录，扫两遍每个技能都报一条假「重名」。
+  let scanned : Array[String] = []
   let collect = async fn(directory : String, scope : String, root_files : Bool) {
+    let key = normalize_skills_dir(directory)
+    if scanned.contains(key) {
+      return
+    }
+    scanned.push(key)
     let scoped : SkillRegistry = { skills: [], diagnostics: [] }
     scan_skills_dir(directory, scope, root_files, scoped)
     for diagnostic in scoped.diagnostics {

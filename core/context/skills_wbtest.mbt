@@ -288,3 +288,31 @@ async test "load_skill_registry：包目录并入（scope=package），本地赢
     }
   }
 }
+
+///|
+async test "m-3：agent_dir 就是 ~/.pi/agent 时，pi 兼容层不再把同一目录扫第二遍" {
+  // R4 m-3：PI_CODING_AGENT_DIR=~/.pi/agent（本机 shell 默认就带）时，
+  // `collect(agent_dir + "/skills")` 与 `collect(home + "/.pi/agent/skills")` 指向
+  // 同一目录 → 每个技能一条假「重名」诊断（本机 30 个技能 → 30 行）。
+  let home = make_dir("m3-home")
+  let agent = home + "/.pi/agent"
+  put(agent + "/skills/foo/SKILL.md", skill_md(description="foo 技能"))
+  put(agent + "/skills/bar/SKILL.md", skill_md(description="bar 技能"))
+  let cwd = make_dir("m3-cwd")
+  // 带尾斜杠 / 反斜杠变体也算同一目录。
+  let agent_variant = agent + "/"
+  let registry = load_skill_registry(cwd, agent_variant, home_dir=home)
+  assert_eq(registry.skills.length(), 2)
+  let collisions = registry.diagnostics.filter(fn(d) { d.contains("重名") })
+  if collisions.length() != 0 {
+    abort("同一目录被扫两遍：\{collisions.join(" | ")}")
+  }
+  // 真正的另一个目录同名仍然要报（兼容层去重不能吞掉真实冲突）。
+  put(
+    home + "/.agents/skills/foo/SKILL.md",
+    skill_md(description="agents 层的 foo"),
+  )
+  let registry2 = load_skill_registry(cwd, agent, home_dir=home)
+  assert_eq(registry2.skills.length(), 2)
+  assert_true(registry2.diagnostics.any(fn(d) { d.contains("重名") && d.contains("foo") }))
+}
