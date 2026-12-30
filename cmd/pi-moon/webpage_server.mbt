@@ -75,6 +75,7 @@ async fn run_web_server(
       ),
       seed_data: web_saved_data(agent0.state, writer_seq(writer0)),
       factory,
+      compaction_enabled: config.compaction.enabled,
     }
     // 索引指向 0 号文件时预设 page_id（-c / --session 起在页面会话的文件上）。
     web_prekey_zero(shared)

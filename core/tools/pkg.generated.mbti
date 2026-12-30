@@ -35,6 +35,8 @@ pub fn exclude_tools(Array[String], Array[String]) -> Array[String]
 
 pub async fn execute(String, @message.ToolCall, env? : Map[String, String], enabled? : Array[String], should_abort? : () -> Bool, on_progress? : async (Array[@message.Content]) -> Unit) -> ToolOutcome
 
+pub let exposed_tool_names : Array[String]
+
 pub fn format_size(Int32) -> String
 
 pub fn glob_match(String, String) -> Bool
@@ -65,7 +67,7 @@ pub fn relative_to(String, String) -> String
 
 pub fn resolve_path(String, String) -> String
 
-pub fn resolve_tool_selection(Array[String]?) -> Array[String]
+pub fn resolve_tool_selection(Array[String]?, Bool) -> Array[String]
 
 pub fn split_lines(String) -> Array[String]
 
@@ -74,6 +76,8 @@ pub fn truncate_head(String, max_lines? : Int32, max_bytes? : Int32) -> Truncate
 pub fn truncate_line(String, max_chars? : Int32) -> (String, Bool)
 
 pub fn truncate_tail(String, max_lines? : Int32, max_bytes? : Int32) -> TruncatedText
+
+pub let windows_default_tool_names : Array[String]
 
 // Errors
 pub suberror ToolFailure {

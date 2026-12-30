@@ -1,16 +1,19 @@
 // 会话 JSONL：编解码、增量 flush、回放、坏行容错。
 
 ///|
-fn session_test_path(name : String) -> String {
+async fn session_test_path(name : String) -> String {
+  // 夹具目录必须在这里建：@fs.write_file 不建父目录，干净 checkout 上
+  // async 测试交错执行时可能先于任何 flush 跑到（M-D：201/201 曾依赖本机
+  // 残留目录，干净树上直接崩）。
+  @sys.mkdir_p("_build/session-test") catch {
+    _ => ()
+  }
   "_build/session-test/" + name + ".jsonl"
 }
 
 ///|
 async fn remove_file(path : String) -> Unit {
   @fs.remove(path) catch {
-    _ => ()
-  }
-  @fs.remove(path + ".trace") catch {
     _ => ()
   }
 }
@@ -28,6 +31,7 @@ fn session_state() -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id: "s-session",
     cwd: ".",
+    session_path: "",
     trace: None,
   })
 }
@@ -189,17 +193,13 @@ test "节点编解码：可选字段与 message 一起往返" {
 
 ///|
 async test "flush → load：messages / trace / 装载段都能重建，且重复 flush 不写重复行" {
-  println("T1-START")
   let path = session_test_path("basic")
-  println("T1-A")
   remove_file(path)
   let state = session_state_after_turn()
-  println("T1-B writer")
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  println("T1-C flushed cursor=" + cursor.to_string())
   assert_eq(
     cursor,
     @trace.node_seq(state.trace.order[state.trace.order.length() - 1]),
@@ -260,12 +260,10 @@ async test "pending 节点：先 add 后 close，回放出来是闭合的" {
     meta=[("tool", "read")],
   )
   let state = { ..state, trace: tree, }
-  println("T1-B writer")
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  println("T1-C flushed cursor=" + cursor.to_string())
   let closed = @trace.patch_node(
     state.trace,
     pending.id,
@@ -276,14 +274,6 @@ async test "pending 节点：先 add 后 close，回放出来是闭合的" {
   let (_writer, cursor2) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  println(
-    "PENDING cursor=" +
-    cursor.to_string() +
-    " cursor2=" +
-    cursor2.to_string() +
-    " pid=" +
-    pending.id,
-  )
   assert_eq(cursor2, cursor)
   let loaded = match load_session(path, "s-session") {
     Some(loaded) => loaded
@@ -304,7 +294,7 @@ async test "恢复继续写：游标接上，不重写历史" {
   let path = session_test_path("restore")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (_writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -314,7 +304,7 @@ async test "恢复继续写：游标接上，不重写历史" {
     Some(loaded) => loaded
     None => abort("load failed")
   }
-  let restored = SessionWriter::restored(path, path + ".trace", loaded)
+  let restored = SessionWriter::restored(path, loaded)
   let (_restored, _cursor) = restored.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -329,7 +319,7 @@ async test "坏行（崩溃截断）跳过，不影响前面的记录" {
   let path = session_test_path("badline")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (_writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -348,7 +338,7 @@ async test "坏行（崩溃截断）跳过，不影响前面的记录" {
 }
 
 ///|
-async test "会话路径：时间戳命名、--continue 取最新、id 从文件名来" {
+async test "会话路径：pi 同形命名（sessions/ 布局）、--continue 取最新、id 从文件名来" {
   let dir = "_build/session-test/dir"
   @fs.rmdir(dir, recursive=true) catch {
     _ => ()
@@ -375,9 +365,43 @@ async test "会话路径：时间戳命名、--continue 取最新、id 从文件
   let id = new_session_id(1792919052172L)
   assert_eq(id.length(), 36)
   assert_true(id.get_char(14) == Some('7'))
+  assert_true(id.get_char(19) == Some('8') || id.get_char(19) == Some('9') ||
+  id.get_char(19) == Some('a') || id.get_char(19) == Some('b'))
+  // 新布局：sessions/<cwd 编码>/<时间戳>_<id>.jsonl。
+  let paths = new_session_paths(dir, "/a/b", 1792919052172L)
+  assert_true(paths.file.has_prefix(dir + "/sessions/"))
+  assert_true(paths.file.contains("--a-b--/"))
+  assert_true(paths.file.has_suffix(".jsonl"))
+  // 文件名里的 id 就是 paths.id（文件身份 = 会话身份）。
+  assert_eq(session_id_from_path(paths.file), paths.id)
   @fs.rmdir(dir, recursive=true) catch {
     _ => ()
   }
+}
+
+///|
+async test "旧 traces/ 默认不读：按 id 解析只找 sessions/（Owner 决定，锁定）" {
+  let root = "_build/session-test/legacy"
+  @fs.rmdir(root, recursive=true) catch {
+    _ => ()
+  }
+  // 只在旧 traces/ 下放一个 id 匹配的文件：解析必须 NotFound，不回落旧目录。
+  let encoded = encode_cwd("/a/b")
+  @fs.mkdir(root + "/traces/" + encoded, recursive=true)
+  @fs.write_file(
+    root + "/traces/" + encoded + "/2026-12-30T00-00-00-000Z_legacy-id.jsonl",
+    "{}\n",
+  )
+  let result = resolve_session_paths(root, "/a/b", "legacy-id") catch {
+    err => {
+      assert_true(err is SessionError::NotFound(_))
+      @fs.rmdir(root, recursive=true) catch {
+        _ => ()
+      }
+      return
+    }
+  }
+  abort("不该找到: " + result.file)
 }
 
 ///|
@@ -392,7 +416,7 @@ async test "tools.changed 落盘：恢复出当前工具集，head 仍是装载�
   }
   let current = [session_tool(), grep_tool]
   // 先落一次盘：prompt.init 记的是**装载时**那批（read）。
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -414,7 +438,7 @@ async test "tools.changed 落盘：恢复出当前工具集，head 仍是装载�
   // 恢复出来的 writer 已经知道当前工具集，不会把 tools.changed 再写一遍。
   let before = (@fs.read_file(path) catch { _ => abort("file missing") }).binary()
   let before_lines = @utf8.decode_lossy(before).split("\n").count()
-  let restored = SessionWriter::restored(path, path + ".trace", loaded)
+  let restored = SessionWriter::restored(path, loaded)
   let (_restored, _cursor) = restored.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -429,7 +453,7 @@ async test "压缩落盘：写一条 compact 记录，回放出来就是压缩�
   let path = session_test_path("compact")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -461,7 +485,6 @@ async test "压缩落盘：写一条 compact 记录，回放出来就是压缩�
   }
   let (next_writer, _cursor) = SessionWriter::restored(
     path,
-    path + ".trace",
     loaded,
   ).flush(next_state) catch {
     err => abort(err.to_string())
@@ -477,11 +500,11 @@ async test "压缩落盘：写一条 compact 记录，回放出来就是压缩�
 }
 
 ///|
-async test "UI 事件不落盘：随便翻页滚动，flush 前后两个文件一个字都不多" {
+async test "UI 事件不落盘：随便翻页滚动，flush 前后文件一个字都不多" {
   let path = session_test_path("ui-events")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -490,7 +513,6 @@ async test "UI 事件不落盘：随便翻页滚动，flush 前后两个文件�
     @utf8.decode_lossy(text).split("\n").count()
   }
   let session_lines = line_count(path)
-  let trace_lines = line_count(path + ".trace")
   // 一串界面操作：翻页、滚动、开面板、移选中、关面板。
   let events : Array[@action.AgentAction] = [
     @action.Ui(@action.PageToggled),
@@ -519,15 +541,76 @@ async test "UI 事件不落盘：随便翻页滚动，flush 前后两个文件�
   }
   assert_eq(cursor_after, cursor)
   assert_eq(line_count(path), session_lines)
-  assert_eq(line_count(path + ".trace"), trace_lines)
   remove_file(path)
 }
 
 ///|
-/// 规范布局（sessions/ 与 traces/ 同名不同目录）下，trace_path 必须显式指过去：
-/// 不传时按老布局找 path + ".trace"，轨迹读不到（这正是 Web 桥盘装 /
-/// `--session <id>` 恢复曾经丢轨迹的根因）。
-async test "load_session：trace_path 指向规范布局的轨迹文件" {
+test "Q2：encode_cwd 与 pi 逐字符一致 —— 空格不再替换" {
+  assert_eq(encode_cwd("/a/b c"), "--a-b c--")
+  assert_eq(encode_cwd("/home/u/.guard-proj"), "--home-u-.guard-proj--")
+}
+
+///|
+test "M-2：同一毫秒两次 new_session_id 必须不同（随机位不能是固定 seed 的常量）" {
+  // R4 M-2：`Rand::chacha8()` 无参用固定默认 seed，每次 new_session_id 都
+  // new 一个同 seed 生成器 → 随机 74 位恒为常量，id 退化为毫秒的纯函数。
+  // 并行启动的两个进程落在同一毫秒就写进同一个文件。
+  let now = 1792919052172L
+  let ids : Array[String] = []
+  for _ in 0..<64 {
+    ids.push(new_session_id(now))
+  }
+  // 时间戳位必须全部相同（同一毫秒）—— 证明差异只来自随机位。
+  for id in ids {
+    assert_eq(id[:13], ids[0][:13])
+  }
+  let distinct = {
+    let set = @ihm.HashMap::empty()
+    let mut acc = set
+    for id in ids {
+      acc = acc.insert(id, true)
+    }
+    acc
+  }
+  assert_eq(distinct.size(), 64)
+}
+
+///|
+async test "M-2：new_session_paths 同毫秒并发 → 两个不同文件；文件名 id == header id" {
+  // 真实场景：两个进程同一毫秒启动，各自 new_session_paths；撞上就是双 header
+  // 消息交叉写进同一个文件（R4 真机 12 次并行撞 1 次）。
+  let dir = "_build/session-test/m2"
+  @sys.mkdir_p(dir) catch { _ => abort("mkdir") }
+  @fs.rmdir(dir, recursive=true) catch { _ => () }
+  @sys.mkdir_p(dir) catch { _ => abort("mkdir") }
+  let now = 1792919052172L
+  let a = new_session_paths(dir, "/a/b", now)
+  let b = new_session_paths(dir, "/a/b", now)
+  assert_false(a.file == b.file)
+  assert_false(a.id == b.id)
+  // 各自写 header：文件名 id 与 header id 一致，两个文件互不串。
+  let state = session_state()
+  let wa = SessionWriter::new(a.file, a.id)
+  let wb = SessionWriter::new(b.file, b.id)
+  let (_wa2, _) = wa.flush(state) catch { err => abort(err.to_string()) }
+  let (_wb2, _) = wb.flush(state) catch { err => abort(err.to_string()) }
+  let ha = (@fs.read_file(a.file) catch { _ => abort("a missing") }).text()
+  let hb = (@fs.read_file(b.file) catch { _ => abort("b missing") }).text()
+  let header_a = ha.split("\n").collect()[0]
+  let header_b = hb.split("\n").collect()[0]
+  assert_true(header_a.contains("\"id\":\"" + a.id + "\""))
+  assert_true(header_b.contains("\"id\":\"" + b.id + "\""))
+  assert_eq(session_id_from_path(a.file), a.id)
+  assert_eq(session_id_from_path(b.file), b.id)
+  assert_false(session_id_from_path(a.file) == session_id_from_path(b.file))
+  @fs.rmdir(dir, recursive=true) catch { _ => () }
+}
+
+///|
+/// 集成自 origin 的 trace_path 回归（原测试前提「sessions/ 与 traces/ 同名
+/// 不同目录」随独立轨迹层级消失而失效）：规范布局下 load_session 从会话
+/// JSONL 一把装回消息与轨迹，不需要也不能再单独指轨迹路径。
+async test "load_session：规范布局一把装回消息与轨迹（原 trace_path 回归的替身）" {
   // 独立根目录：_build/session-test 是既有用例的共享区，那里有已知的
   // mkdir 竞态，别再给它们添一个并发建目录的。
   let root = "_build/session-trace-test"
@@ -535,24 +618,16 @@ async test "load_session：trace_path 指向规范布局的轨迹文件" {
     _ => ()
   }
   let paths = new_session_paths(root, "web-test-cwd", @sys.now())
-  let writer = SessionWriter::new(paths.session, paths.trace, paths.id)
+  let writer = SessionWriter::new(paths.file, paths.id)
   let (_writer, _cursor) = writer.flush(session_state_after_turn()) catch {
     err => abort(err.to_string())
   }
-  // 显式给 trace_path：消息与轨迹都装回。
-  let loaded = match load_session(paths.session, paths.id, trace_path=paths.trace) {
+  let loaded = match load_session(paths.file, paths.id) {
     Some(loaded) => loaded
     None => abort("load failed")
   }
   assert_eq(loaded.messages, session_state_after_turn().messages)
   assert_true(loaded.trace.order.length() > 0)
-  // 不传 trace_path：老布局的兄弟文件不存在，消息照样装回，轨迹为空。
-  let loaded2 = match load_session(paths.session, paths.id) {
-    Some(loaded) => loaded
-    None => abort("load failed")
-  }
-  assert_eq(loaded2.messages.length(), 2)
-  assert_true(loaded2.trace.order.is_empty())
   @sys.remove_dir(root) catch {
     _ => ()
   }

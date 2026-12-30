@@ -95,12 +95,15 @@ pub async fn tmpdir(prefix : String) -> String raise SysError {
 }
 
 ///|
-/// 修改时间（Unix 毫秒）。会话面板按它排序。
+/// 修改时间（Unix **毫秒**）。Web UI 侧栏按它排序、显示。
+///
+/// `@fs.mtime` 返回的是 `(秒, 纳秒)`（见 moonbitlang/async/fs/utils.mbt），以前
+/// 直接把秒当毫秒用 → Web UI 侧栏所有会话的 time 都是 1970 年（R4 m-4）。
 pub async fn mtime(path : String) -> Int64 raise SysError {
-  let (mtime, _) = @fs.mtime(path) catch {
+  let (seconds, nanos) = @fs.mtime(path) catch {
     err => raise SysError(err.to_string())
   }
-  mtime
+  seconds * 1000L + nanos.to_int64() / 1000000L
 }
 
 ///|
@@ -116,4 +119,50 @@ pub async fn remove_dir(path : String) -> Unit raise SysError {
   @fs.rmdir(path, recursive=true) catch {
     err => raise SysError(err.to_string())
   }
+}
+
+///|
+/// 解析后的自身可执行路径（注入 `PI_MOON_BIN` 用，R4 m-2）：
+///
+/// 1. argv[0] 含 `/` → 原样（调用方给了路径；开发态 `moon run` / 绝对路径都走这）；
+/// 2. 裸名字（`pi-moon`、按 PATH 启动）→ 在 `PATH` 上找存在且可执行的，解析成绝对
+///    路径（相对路径在 bash 里 `cd` 之后就失效）；
+/// 3. 都没有 → 空串（调用方不设环境变量，与旧行为一致）。
+pub async fn self_exe_path_resolved() -> String {
+  let raw = @env.args()
+  let skip = args_skip()
+  let argv0 = if skip >= 1 && skip <= raw.length() {
+    raw[skip - 1]
+  } else {
+    ""
+  }
+  let direct = self_exe_path_from_argv0(argv0)
+  if !direct.is_empty() {
+    // R5-m5：相对路径（如 `./pi-moon`）也要解析成绝对路径 —— 模型 cd 走以后
+    // `"$PI_MOON_BIN"` 才不会失效。解析失败（文件被移走等）退回原样。
+    return @fs.realpath(direct) catch { _ => direct }
+  }
+  if argv0.is_empty() {
+    return ""
+  }
+  let candidates = path_candidates(argv0, @env.get_env_var("PATH"))
+  let mut hit : String? = None
+  for candidate in candidates {
+    let exists = @fs.exists(candidate) catch { _ => false }
+    if exists && (@fs.can_execute(candidate) catch { _ => false }) {
+      hit = Some(candidate)
+      break
+    }
+  }
+  match hit {
+    Some(candidate) => @fs.realpath(candidate) catch { _ => candidate }
+    None => ""
+  }
+}
+
+///|
+/// 路径的规范绝对路径（解析符号链接 / `.` / `..`）。失败退回原样 ——
+/// 判重键拿不到规范路径时调用方退回词法路径（R5-m6）。
+pub async fn realpath(path : String) -> String {
+  @fs.realpath(path) catch { _ => path }
 }

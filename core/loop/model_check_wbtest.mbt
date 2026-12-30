@@ -22,6 +22,7 @@ fn mc_seed() -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id: "s-mc",
     cwd: "/tmp",
+    session_path: "",
     trace: None,
   })
 }

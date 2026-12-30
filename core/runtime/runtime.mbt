@@ -91,7 +91,20 @@ pub(all) struct Agent {
   /// 归约途中产生、等当前 effect 返回后再执行的 effect 命令。
   deferred : Array[@loop.Cmd]
   /// 还能处理多少条 action —— 防「effect 又发回同一条 action」的死循环。
+  ///
+  /// 每归约一条 action（含 reduce_inline 的 SessionPersisted）减一，归零后
+  /// pump/reduce_inline 抛 BudgetExhausted 且永不回填（obs-4 已验证）：环
+  /// 当场死掉、state 不再前进，后续任何归约都抛同一错误。调用方口径：CLI
+  /// 的 send 带 catch（报错退出，main.mbt 的 runtime_failure）；Web UI 泵
+  /// 任务的 agent.run() 没有 catch，耗尽即泵任务带错退场。消耗速度：每个
+  /// 流式 delta / 工具事件 / 400ms 落盘回执各一条，10 万条在单次运行内
+  /// 通常到不了，但超长会话（数万条流式 delta 的重度使用）需要留意。
   mut budget : Int32
+  /// 正在 await 的 effect 数：flush_deferred 把 deferred 条目 remove(0) 之后就
+  /// await，所以 effect 在跑期间 pending() 恒为 false（queue 空 + deferred 空）。
+  /// 换会话这类「有没有活还在跑」的判断必须看 busy()，不能只看 pending()
+  /// （R6-M1：流式中点新会话因此根本不发 AbortRequest）。
+  mut in_flight : Int
   /// 已经处理过的 action 数（测试与演示用）。
   mut processed : Int32
   /// 每归约一条 action 调一次（渲染层订阅增量用）。
@@ -116,6 +129,7 @@ pub fn Agent::new(
     head: 0,
     deferred: [],
     budget: 100000,
+    in_flight: 0,
     processed: 0,
     observer: None,
     sink: None,
@@ -265,12 +279,24 @@ async fn Agent::flush_deferred(self : Agent) -> Unit {
     let cmd = self.deferred.remove(0)
     let dispatch : Dispatch = { emit: action => self.pump(action), }
     match cmd {
-      @loop.RunAgent(_text) =>
+      @loop.RunAgent(_text) => {
+        // 在飞计数包住 await：effect 在跑期间 busy() 为真，换会话的收尾
+        // 循环靠它等到回合真正落地。
+        self.in_flight = self.in_flight + 1
         // effect 读的是**当前** state（reduce 已把它换成了迁移之后的那一版）。
         (self.table.run_agent)(self.state, dispatch)
-      @loop.RunTools(calls) =>
+        self.in_flight = self.in_flight - 1
+      }
+      @loop.RunTools(calls) => {
+        self.in_flight = self.in_flight + 1
         (self.table.run_tools)(self.state, calls, dispatch)
-      @loop.RunCompact => (self.table.run_compact)(self.state, dispatch)
+        self.in_flight = self.in_flight - 1
+      }
+      @loop.RunCompact => {
+        self.in_flight = self.in_flight + 1
+        (self.table.run_compact)(self.state, dispatch)
+        self.in_flight = self.in_flight - 1
+      }
       @loop.Redispatch(action) => self.pump(action)
       _ => ()
     }
@@ -287,6 +313,54 @@ pub async fn Agent::pump_pending(self : Agent) -> Unit {
 /// 环上还有待处理的 action 吗。
 pub fn Agent::pending(self : Agent) -> Bool {
   self.head < self.queue.length() || !self.deferred.is_empty()
+}
+
+///|
+/// 已入队、还没归约的 action 条数（不含在跑的 effect）。
+///
+/// 供换会话这类「先把已收下的输入归约完、再切换」的调用方等待用：只等归约，
+/// 不等 effect（`pending` 里的 deferred 会让它等到整个回合结束）。
+pub fn Agent::queued(self : Agent) -> Int {
+  self.queue.length() - self.head.to_int()
+}
+
+///|
+/// 有 effect 正在 await 吗（LLM 流式 / 工具执行 / 压缩）。
+///
+/// `pending()` 在 effect 在跑期间恒为 false（条目已从 deferred remove 出来），
+/// 「回合还在跑」的判断必须是 `pending() || busy()`（R6-M1）。
+pub fn Agent::busy(self : Agent) -> Bool {
+  self.in_flight > 0
+}
+
+///|
+/// 同步归约一条**纯状态** action：不经过 `run()` 的事件循环，队列里其他动作、
+/// deferred 里的 effect 都不会被它带起来。
+///
+/// 供落盘回执（`SessionPersisted`）这类纯状态更新用：在任意上下文里直接调
+/// 都安全 —— 用 `send()` 收尾会在调用者上下文里把整个环跑起来，队列里正好
+/// 排着一条未归约的 user 输入时，连整个 LLM 回合都会被它带起来。
+pub fn Agent::reduce_inline(
+  self : Agent,
+  action : @action.AgentAction,
+) -> Unit raise {
+  if self.budget <= 0 {
+    raise AgentError::BudgetExhausted
+  }
+  self.budget = self.budget - 1
+  let now = (self.clock)()
+  let (next, cmds) = @loop.reduce(self.state, action, now)
+  self.state = next
+  self.processed = self.processed + 1
+  match self.observer {
+    Some(observe) => observe(action)
+    None => ()
+  }
+  match self.sink {
+    Some(_) => self.events.push(action)
+    None => ()
+  }
+  self.absorb(cmds)
 }
 
 ///|

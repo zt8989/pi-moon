@@ -47,6 +47,33 @@ fn skill_collision(name : String, winner : String, loser : String) -> String {
 }
 
 ///|
+/// 技能目录的比对键：`\\` → `/`，折叠连续的 `/`，去掉尾部所有 `/`
+/// （`a/`、`a//`、`a` 同一目录；`a/` + `"/skills"` 拼出的 `a//skills` 也算 `a/skills`）。
+/// 只用于「这个目录扫过没有」的判重，不改真正去读的路径。
+fn normalize_skills_dir(directory : String) -> String {
+  let text = directory.replace_all(old="\\", new="/")
+  let out = StringBuilder::new()
+  let mut previous_slash = false
+  for ch in text {
+    if ch == '/' {
+      if previous_slash {
+        continue
+      }
+      previous_slash = true
+    } else {
+      previous_slash = false
+    }
+    out.write_char(ch)
+  }
+  let text = out.to_string()
+  let mut end = text.length()
+  while end > 1 && text.get_char(end - 1) == Some('/') {
+    end = end - 1
+  }
+  text[:end].to_owned()
+}
+
+///|
 /// 名字合法性照 pi 的 validateName（小写字母数字连字符，收诊断不拒绝）。
 fn validate_name(name : String) -> Array[String] {
   let errors : Array[String] = []
@@ -288,13 +315,14 @@ async fn add_skill_path(
 ///|
 /// 全部技能。发现位置与顺序照 pi 的 package-manager（先装载的赢家）：
 ///
-/// 1. `<agent dir>/skills`（`~/.pi/agent/skills`，pi 层 user）
-/// 2. `<家>/.agents/skills`（agents 层 user —— Claude Code 风格的技能都在这）
-/// 3. `<cwd>/.pi/skills`（pi 层 project）
-/// 4. cwd 祖先链每层的 `.agents/skills`（离 cwd 越近越靠后）
-/// 5. 包声明的技能目录（scope `package`，settings.json `packages` 的包，
+/// 1. `<agent dir>/skills`（`~/.pi-moon/skills`，pi-moon 层 user）
+/// 2. `~/.pi/agent/skills`（pi 层 user，兼容保留 —— 配置根已分开，技能共享）
+/// 3. `<家>/.agents/skills`（agents 层 user —— Claude Code 风格的技能都在这）
+/// 4. `<cwd>/.pi/skills`（pi 层 project）
+/// 5. cwd 祖先链每层的 `.agents/skills`（离 cwd 越近越靠后）
+/// 6. 包声明的技能目录（scope `package`，settings.json `packages` 的包，
 ///    本地赢重名 —— 用户可以本地同名覆盖包技能）
-/// 6. `--skill` 给的额外路径（path）
+/// 7. `--skill` 给的额外路径（path）
 ///
 /// 与 pi 的差异：祖先链的 `.agents/skills` pi 只收到 git 仓库根为止，这里
 /// 一直收到文件系统根（与本项目 AGENTS.md 祖先链的口径一致）。
@@ -318,7 +346,19 @@ pub async fn load_skill_registry(
       }
     }
   }
+  // 已扫过的目录（判重键见下）。同一个目录只能扫一遍：R4 m-3 ——
+  // `PI_CODING_AGENT_DIR=~/.pi/agent` 时 `agent_dir + "/skills"` 与
+  // `home + "/.pi/agent/skills"` 是同一目录，扫两遍每个技能都报一条假「重名」。
+  let scanned : Array[String] = []
   let collect = async fn(directory : String, scope : String, root_files : Bool) {
+    // 判重键用规范绝对路径（R5-m6）：词法 normalize 认不出 `./`、符号链接、
+    // 相对 agent_dir 这些同一目录的变体；realpath 把它们折叠成同一个键。
+    // realpath 失败（目录还不存在等）退回词法 normalize。
+    let key = normalize_skills_dir(@sys.realpath(directory))
+    if scanned.contains(key) {
+      return
+    }
+    scanned.push(key)
     let scoped : SkillRegistry = { skills: [], diagnostics: [] }
     scan_skills_dir(directory, scope, root_files, scoped)
     for diagnostic in scoped.diagnostics {
@@ -330,6 +370,19 @@ pub async fn load_skill_registry(
   }
   let normalized_cwd = cwd.replace_all(old="\\", new="/")
   collect(agent_dir + "/skills", "user", true)
+  // pi 兼容：pi-moon 配置根已迁到 ~/.pi-moon，pi 的用户技能目录继续扫
+  //（先装载的赢家 —— pi-moon 自己的 skills 目录排在前面，重名时赢）。
+  match home_dir {
+    Some(home) =>
+      if !home.is_empty() {
+        collect(
+          home.replace_all(old="\\", new="/") + "/.pi/agent/skills",
+          "user",
+          true,
+        )
+      }
+    None => ()
+  }
   match home_dir {
     Some(home) =>
       if !home.is_empty() {

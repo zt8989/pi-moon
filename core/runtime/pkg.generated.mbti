@@ -25,11 +25,13 @@ pub(all) struct Agent {
   mut head : Int32
   deferred : Array[@loop.Cmd]
   mut budget : Int32
+  mut in_flight : Int32
   mut processed : Int32
   mut observer : ((@action.AgentAction) -> Unit)?
   mut sink : EventSink?
   events : Array[@action.AgentAction]
 }
+pub fn Agent::busy(Self) -> Bool
 pub fn Agent::deliver_actions(Self, EventSink) -> Unit
 pub fn Agent::dispatch_ui(Self, @action.AgentAction) -> Unit raise
 pub fn Agent::enqueue(Self, @action.AgentAction) -> Unit
@@ -37,6 +39,8 @@ pub fn Agent::new(@state.AgentState, EffectTable, () -> Int64) -> Self
 pub fn Agent::observe(Self, (@action.AgentAction) -> Unit) -> Unit
 pub fn Agent::pending(Self) -> Bool
 pub async fn Agent::pump_pending(Self) -> Unit
+pub fn Agent::queued(Self) -> Int32
+pub fn Agent::reduce_inline(Self, @action.AgentAction) -> Unit raise
 pub async fn Agent::run(Self) -> Unit
 pub async fn Agent::send(Self, @action.AgentAction) -> Unit
 

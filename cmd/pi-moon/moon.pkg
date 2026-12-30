@@ -36,6 +36,7 @@ warnings = "-79-67"
 
 import {
   "moonbitlang/core/immut/hashmap" @ihm,
+  "moonbitlang/async/fs" @fs,
 } for "wbtest"
 
 // Web UI 的 HTTP server（moonbitlang/async/http）只有 native 实现：

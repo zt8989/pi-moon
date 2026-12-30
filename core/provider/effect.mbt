@@ -293,6 +293,61 @@ async fn read_sse_line_or_abort(
 }
 
 ///|
+/// 等响应头（写完请求体之后的 `end_request()`），同时轮询中断（R8-m2）。
+///
+/// 网关在首个 token 就绪时才回响应头，历史越大 TTFT 越长 —— 不纳入检查点
+/// 的话，压缩中点「新会话」要干等完整 TTFT（真机实测 12–27s 基线缩到
+/// 2.8s 后剩下的全是这段）。与 `read_sse_line_or_abort` 同一套 task group
+/// 竞速：谁先完成谁 `return_immediately`，轮询每 100ms 查一次。
+///
+/// 返回 `Ok(response)`：头到了。`Err(())`：轮询查到中断 —— 连接就此废弃
+/// （调用方的 `defer client.close()` 收尾，被取消的读任务丢掉的是中断
+/// 场景下的废弃数据）。transport 错误从 `end_request()` 原样向上抛，
+/// 调用方照旧报 transport error。
+async fn end_request_or_abort(
+  client : @http.Client,
+  should_abort : () -> Bool,
+) -> Result[@http.Response, Unit] {
+  let winner : @ref.Ref[Bool] = @ref.Ref(false)
+  let result : @ref.Ref[Result[@http.Response, Unit]] = @ref.Ref(Err(()))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(async fn() {
+      // 等响应头：transport 错误从这里向上传播。
+      let response = client.end_request()
+      if winner.val {
+        return
+      }
+      winner.val = true
+      result.val = Ok(response)
+      group.return_immediately(())
+      return
+    })
+    group.spawn_bg(async fn() {
+      // 中断轮询：查到就返回 Err（result 初始值）。
+      while !should_abort() {
+        if winner.val {
+          return
+        }
+        @async.sleep(100)
+      }
+      if winner.val {
+        return
+      }
+      winner.val = true
+      group.return_immediately(())
+      return
+    })
+  }
+  result.val
+}
+
+///|
+/// 压缩被用户中断时的报错文案（CompactFailed 的 error 字段）。
+fn compact_aborted_text() -> String {
+  "压缩中止：用户中断（对话原样保留）"
+}
+
+///|
 fn truncate(text : String, width : Int32) -> String {
   if text.length() <= width {
     text
@@ -504,6 +559,12 @@ pub async fn run_tools_with_hooks(
     if !state.model.thinking_level.is_empty() {
       env["PI_REASONING_LEVEL"] = state.model.thinking_level
     }
+    // 自身会话的事实来源文件（会话 JSONL）。模型在 bash 里用它对自己做
+    // `pi-moon session get` / `pi-moon session patch`（append-only 投影）。
+    if !state.session_path.is_empty() {
+      env["PI_MOON_SESSION"] = state.session_path
+      env["PI_MOON_SESSION_ID"] = state.session_id
+    }
     // 扩展的事件钩子：开始那头必须在工具真的跑之前（钩子可能想记下将要发生的事）。
     match external {
       Some(runner) =>
@@ -649,12 +710,16 @@ fn part_text(part : @message.AssistantPart) -> String {
 ///
 /// 失败用 `Err` 返回而不是 dispatch：调用方要先把两次摘要（历史 + 半轮前缀）
 /// 都拿到才 dispatch 一条 `compact.done`。
+/// 一次摘要调用。`should_abort` 在「等响应头」与 SSE 行边界轮询（R7-m5；
+/// 响应头段是 R8-m2 外扩的检查点）：压缩不再无视中断 —— 轮询查到就放弃
+/// 本次调用，历史原样保留。
 async fn summarization_call(
   resolved : ResolvedProvider,
   system_prompt : String,
   user_text : String,
   options : ChatOptions,
   max_tokens : Int32,
+  should_abort : () -> Bool,
 ) -> Result[SummaryResult, String] {
   let message : @message.Message = @message.UserMsg({
     content: [@message.Text(user_text)],
@@ -682,7 +747,12 @@ async fn summarization_call(
   defer client.close()
   let response = try {
     client.write(body)
-    client.end_request()
+    // 等响应头也在检查点内（R8-m2）：网关在首个 token 就绪时才回头，历史
+    // 越大 TTFT 越长 —— 不纳入的话压缩中点「新会话」要干等完整 TTFT。
+    match end_request_or_abort(client, should_abort) {
+      Ok(response) => response
+      Err(_) => return Err("用户中断了压缩")
+    }
   } catch {
     err => return Err("transport error: " + err.to_string())
   }
@@ -692,7 +762,11 @@ async fn summarization_call(
   }
   let accumulator = StreamAccumulator::new()
   while !accumulator.done {
-    let line = read_sse_line(client, options.idle_timeout_ms) catch {
+    let outcome = read_sse_line_or_abort(
+      client,
+      options.idle_timeout_ms,
+      should_abort,
+    ) catch {
       @async.TimeoutError =>
         return Err(
           "summary idle timeout after " +
@@ -700,6 +774,11 @@ async fn summarization_call(
           "ms",
         )
       err => return Err("stream error: " + err.to_string())
+    }
+    // 中断：放弃半截摘要（半截摘要本就不许进 messages）。
+    let line = match outcome {
+      Err(_abort) => return Err("用户中断了压缩")
+      Ok(line) => line
     }
     let line = match line {
       Some(line) => line
@@ -761,9 +840,20 @@ fn combine_usage(
 async fn run_compact_effect(
   config : PiConfig,
   options : ChatOptions,
+  should_abort : () -> Bool,
   state : @state.AgentState,
   dispatch : @runtime.Dispatch,
 ) -> Unit {
+  // 中断在压缩里同样生效（R7-m5）：run_compact 之前从不读 should_abort，
+  // 压缩中点「新会话」/按停止只能干等 1-2 次 LLM 调用结束。入口先查一次，
+  // 连接/写请求/等响应头由 end_request_or_abort 的轮询查（R8-m2），响应头
+  // 之后由 summarization_call 的行边界轮询查。
+  if should_abort() {
+    dispatch.send(
+      @action.CompactFailed({ error: compact_aborted_text(), }),
+    )
+    return
+  }
   let plan = match state.compact_plan {
     Some(plan) => plan
     None => {
@@ -803,6 +893,16 @@ async fn run_compact_effect(
       return
     }
   }
+  // 摘要调用的失败出口：中断与失败分开措辞（R7-m5）—— 中止不是故障，
+  // 树上的 error 节点要如实反映「是谁停的」；两者历史都原样保留。
+  let fail = fn(error : String) -> Unit raise {
+    let text = if should_abort() {
+      compact_aborted_text()
+    } else {
+      "上下文压缩失败（对话原样保留）：" + error
+    }
+    dispatch.send(@action.CompactFailed({ error: text, }))
+  }
   // 窗口小的模型要夹紧 reserve / keepRecent（理由见 `effective_settings`）。
   let settings = @compact.effective_settings(
     state.compact_settings,
@@ -820,15 +920,12 @@ async fn run_compact_effect(
     @compact.summarize_prompt(plan.summarized, previous),
     options,
     history_budget,
+    should_abort,
   )
   let history_result = match history {
     Ok(result) => result
     Err(error) => {
-      dispatch.send(
-        @action.CompactFailed({
-          error: "上下文压缩失败（对话原样保留）：" + error,
-        }),
-      )
+      fail(error)
       return
     }
   }
@@ -847,6 +944,7 @@ async fn run_compact_effect(
       @compact.turn_prefix_prompt(plan.turn_prefix),
       options,
       prefix_budget,
+      should_abort,
     )
     match prefix {
       Ok(result) => {
@@ -856,11 +954,7 @@ async fn run_compact_effect(
         usage = combine_usage(usage, result.usage)
       }
       Err(error) => {
-        dispatch.send(
-          @action.CompactFailed({
-            error: "上下文压缩失败（对话原样保留）：" + error,
-          }),
-        )
+        fail(error)
         return
       }
     }
@@ -955,7 +1049,7 @@ pub fn effect_table_full(
     },
     run_tools,
     run_compact: async fn(state, dispatch) {
-      run_compact_effect(config, options, state, dispatch)
+      run_compact_effect(config, options, hooks.should_abort, state, dispatch)
     },
   }
 }

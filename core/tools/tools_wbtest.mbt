@@ -4,33 +4,46 @@
 // 跑完就删。
 
 ///|
-test "默认开启集合与 pi 的 DEFAULT_TOOL_NAMES 一致" {
-  assert_eq(resolve_tool_selection(None).join(","), "read,bash,edit,write")
-  // 空数组也走默认（pi 的 resolveDefaultTools 同一条分支）。
-  assert_eq(resolve_tool_selection(Some([])).join(","), "read,bash,edit,write")
+test "默认开启集合：Windows 是 bash+powershell，其它平台只有 bash" {
+  assert_eq(resolve_tool_selection(None, false).join(","), "bash")
+  assert_eq(resolve_tool_selection(None, true).join(","), "bash,powershell")
+  // 空数组也走默认。
+  assert_eq(resolve_tool_selection(Some([]), false).join(","), "bash")
+  assert_eq(resolve_tool_selection(Some([]), true).join(","), "bash,powershell")
 }
 
 ///|
-test "defaultTools：带前缀的增删、不带前缀的替换" {
-  // 只有 +/− → 在默认集合上打补丁。
+test "defaultTools：带前缀的增删、不带前缀的替换（M-B：非暴露面名字被滤掉）" {
+  // 只有 +/− → 在平台默认集合上打补丁；非暴露面的名字（grep 不在 bash/powershell 里）被忽略。
   assert_eq(
-    resolve_tool_selection(Some(["-read", "+grep"])).join(","),
-    "bash,edit,write,grep",
+    resolve_tool_selection(Some(["+grep"]), false).join(","),
+    "bash",
   )
-  // 出现 plain → 整份替换，+/− 再打补丁。
   assert_eq(
-    resolve_tool_selection(Some(["read", "ls", "+grep", "-ls"])).join(","),
-    "read,grep",
+    resolve_tool_selection(Some(["-powershell"]), true).join(","),
+    "bash",
+  )
+  // pi 老用户的 settings.json 写着 read/write/edit/bash：过滤后只剩 bash，
+  // 不会把 bash-only 工具面静默打回四个工具（M-B 主场景）。
+  assert_eq(
+    resolve_tool_selection(Some(["read", "bash", "edit", "write"]), false)
+    .join(","),
+    "bash",
+  )
+  // 出现 plain 但全被滤掉 → 回平台默认。
+  assert_eq(
+    resolve_tool_selection(Some(["read", "ls", "+grep", "-ls"]), false).join(","),
+    "bash",
   )
   // 重复的 + 不产生重复项。
   assert_eq(
-    resolve_tool_selection(Some(["read", "+grep", "+grep"])).join(","),
-    "read,grep",
+    resolve_tool_selection(Some(["bash", "+powershell", "+powershell"]), true)
+    .join(","),
+    "bash,powershell",
   )
-  // 未知名字不报错也不剔除（pi 的行为：那个工具不存在，于是没开成）。
-  let names = resolve_tool_selection(Some(["read", "not-a-tool"]))
-  assert_eq(names.join(","), "read,not-a-tool")
-  assert_eq(definitions_for(names).length(), 1)
+  // 未知名字不报错也不剔除；显式点名非暴露面工具走 CLI -t 逃生口（不经本函数）。
+  let names = resolve_tool_selection(Some(["read", "not-a-tool"]), false)
+  assert_eq(names.join(","), "bash")
 }
 
 ///|
@@ -42,8 +55,14 @@ test "exclude_tools 从选择里去掉名字" {
 }
 
 ///|
-test "八个内置工具都有定义，schema 是合法 JSON" {
-  assert_eq(builtin_tool_names.length(), 8)
+test "内置名单与工具面：两个名单各司其职，schema 是合法 JSON" {
+  // 实现名单（8 个，与 pi / 远程宿主注册表同源）。
+  assert_eq(
+    builtin_tool_names.join(","),
+    "read,write,edit,bash,powershell,grep,find,ls",
+  )
+  // 工具面（暴露给模型的）只有 shell。
+  assert_eq(exposed_tool_names.join(","), "bash,powershell")
   for name in builtin_tool_names {
     let definition = match builtin_tool_definition(name) {
       Some(definition) => definition
@@ -388,4 +407,20 @@ async test "bash：should_abort 中途查到真值，进程被杀、快速返回
   let text = @message.contents_text(outcome.content)
   assert_eq(outcome.is_error, true)
   assert_true(text.contains("用户中断"))
+}
+
+///|
+test "M-C：prompt guideline 交代会话自改的接法（PI_MOON_SESSION / PI_MOON_BIN）" {
+  let bash = prompt_guidelines("bash").join("\n")
+  assert_true(bash.contains("PI_MOON_SESSION"))
+  assert_true(bash.contains("PI_MOON_BIN"))
+  assert_true(bash.contains("session get"))
+  assert_true(bash.contains("session patch"))
+  assert_true(bash.contains("written"))
+  // 措辞锁定：会话文件不说成 trace JSONL（trace 层级已消失）。
+  assert_false(bash.contains("trace JSONL"))
+  assert_true(bash.contains("session file"))
+  let pwsh = prompt_guidelines("powershell").join("\n")
+  assert_true(pwsh.contains("PI_MOON_SESSION"))
+  assert_true(pwsh.contains("PI_MOON_BIN"))
 }

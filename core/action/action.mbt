@@ -140,6 +140,10 @@ pub(all) struct SessionRestoredData {
 /// 清空对话（可选换一个新会话 id）。
 pub(all) struct ConversationResetData {
   session_id : String?
+  /// 新会话的会话文件路径；None = 沿用旧路径。
+  /// Web UI「＋ 新会话」必须给：复用旧路径会把旧对话泄漏进新会话、
+  /// 文件里出现双 header，且 PI_MOON_SESSION 仍指向旧文件。
+  session_path : String?
 } derive(Eq, Debug)
 
 ///|
@@ -176,7 +180,8 @@ pub(all) enum AgentAction {
   QueueInput(QueuedInputAction)
   /// 一条排队的输入已被取出并组装成 user 消息。
   QueueDelivered(QueuedInputAction)
-  /// 清空两条队列（不再投递）。
+  /// 清空两条队列（不再投递）。每条排队输入落一个 Aborted 轨迹节点
+  /// （全文进 detail），不进 messages —— 清掉的输入留痕但不发给模型。
   QueueClear
   /// 一次用户输入引发的整个回合。
   TurnStart
@@ -213,7 +218,7 @@ pub(all) enum AgentAction {
   /// 一批工具跑完了。
   ToolBatchDone(Int32)
   /// 轨迹节点已落盘（游标推回来）。
-  TracePersisted(Int32)
+  SessionPersisted(Int32)
   /// 当前工具集变了（`tools.changed`）。**只改当前声明**；差额由下一次
   /// `AgentRun` 作为一条 system 消息追加到 messages 里。
   ToolsChanged(Array[PromptToolDefinition])
@@ -252,7 +257,7 @@ pub(all) struct UiPickerItem {
   provider : String
   model_id : String
   level : String
-  /// 会话面板的路径（其余面板为空）。
+  /// 会话恢复面板的路径（其余面板为空）。
   path : String
 } derive(Eq, Debug)
 
@@ -344,7 +349,7 @@ pub fn AgentAction::name(self : AgentAction) -> String {
     ToolProgress(_) => "tool.progress"
     ToolResult(_) => "tool.result"
     ToolBatchDone(_) => "tool.batch.done"
-    TracePersisted(_) => "trace.persisted"
+    SessionPersisted(_) => "session.persisted"
     ToolsChanged(_) => "tools.changed"
     SessionRestored(_) => "session.restored"
     ConversationReset(_) => "conversation.reset"

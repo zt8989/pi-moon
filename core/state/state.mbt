@@ -130,6 +130,9 @@ pub(all) struct AgentState {
   // ── 会话身份 ──
   session_id : String
   cwd : String
+  /// 本会话的会话文件路径（事实来源，sessions/ 下）。空串 = 不落盘。
+  /// 工具执行时注入为 `PI_MOON_SESSION`，模型用它对自己做 session get / patch。
+  session_path : String
   // ── prompt / model 两块 ──
   prompt : PromptState
   model : ModelState
@@ -256,6 +259,8 @@ pub(all) struct InitialStateOptions {
   llm_timeout_ms : Int64
   session_id : String
   cwd : String
+  /// 本会话的会话文件路径（注入 `PI_MOON_SESSION` 用）。空串 = 不落盘。
+  session_path : String
   /// 注入已存在的轨迹（从 JSONL 回放时用）。
   trace : @trace.TraceTree?
 } derive(Debug)
@@ -276,6 +281,7 @@ pub fn InitialStateOptions::defaults(
     llm_timeout_ms: default_llm_timeout_ms,
     session_id,
     cwd,
+    session_path: "",
     trace: None,
   }
 }
@@ -307,6 +313,7 @@ pub fn create_initial_state(options : InitialStateOptions) -> AgentState {
     phase: @common.Idle,
     session_id: options.session_id,
     cwd: options.cwd,
+    session_path: options.session_path,
     prompt: empty_prompt,
     model: empty_model,
     system_prompt: options.system_prompt,

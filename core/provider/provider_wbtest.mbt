@@ -241,6 +241,7 @@ test "请求体：system 在前、工具与思考参数按 compat 发" {
     llm_timeout_ms: 120000L,
     session_id: "s1",
     cwd: "/tmp",
+    session_path: "",
     trace: None,
   })
   let (state, _) = @loop.reduce(
@@ -467,6 +468,7 @@ async test "run_tools 把 bash 的中间输出变成 ToolProgress" {
     llm_timeout_ms: 120000L,
     session_id: "s-tools",
     cwd: ".",
+    session_path: "",
     trace: None,
   })
   let (state, _) = @loop.reduce(
@@ -603,6 +605,55 @@ async test "read_sse_line_or_abort 无中断时正常读行" {
 
 ///|
 
+///|
+/// R8-m2：等响应头也在中断检查点内。server 收下请求但不回头（客户端挂在
+/// end_request 上，等价于 TTFT 阶段的网关），中断立刻立起 —— 修前这里要
+/// 干等 server 回头，压缩中点「新会话」要等完整 TTFT。
+async test "end_request_or_abort 在响应头前返回中断" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, _conn) => {
+        // 不 send_response：客户端挂在等响应头上。
+        return
+      })
+    }
+    group.add_defer(() => server.close())
+    let client = @http.post_stream("http://127.0.0.1:\{server.addr.port()}")
+    defer client.close()
+    client.write("{}")
+    let started = @async.now()
+    let outcome = end_request_or_abort(client, fn() { true })
+    let elapsed = @async.now() - started
+    assert_true(outcome is Err(_))
+    assert_true(elapsed < 5000)
+  }
+}
+
+///|
+/// 没有中断时行为不变：server 正常回头，拿到响应。
+async test "end_request_or_abort 无中断时拿到响应头" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let client = @http.post_stream("http://127.0.0.1:\{server.addr.port()}")
+    defer client.close()
+    client.write("{}")
+    let outcome = end_request_or_abort(client, fn() { false })
+    assert_true(outcome is Ok(response) && response.code == 200)
+  }
+}
+
+///|
+
 // ─── 外部工具（扩展注册的工具）────────────────────────────────────────────────
 
 ///|
@@ -620,6 +671,7 @@ async test "外部工具：按名字路由，事件两头都发，内置工具�
     llm_timeout_ms: 120000L,
     session_id: "s-ext",
     cwd: ".",
+    session_path: "",
     trace: None,
   })
   let (state, _) = @loop.reduce(
@@ -686,4 +738,61 @@ async test "外部工具：按名字路由，事件两头都发，内置工具�
   assert_eq(results.length(), 2)
   assert_eq(results[0], "扩展收到：{\"text\":\"hi\"}")
   assert_true(results[1].contains("missing-file"))
+}
+
+///|
+test "resolve_agent_dir：默认 ~/.pi-moon；PI_MOON_AGENT_DIR > PI_CODING_AGENT_DIR" {
+  let base : Map[String, String] = Map([
+    ("HOME", "/home/u"),
+    ("USERPROFILE", "/home/u"),
+  ])
+  // 不再默认读 pi 的 ~/.pi/agent（R3 M-B 根因）。
+  assert_eq(resolve_agent_dir(base), "/home/u/.pi-moon")
+  // PI_CODING_AGENT_DIR 兼容保留。
+  let pi_dir : Map[String, String] = Map([
+    ("HOME", "/home/u"),
+    ("PI_CODING_AGENT_DIR", "/old/pi"),
+  ])
+  assert_eq(resolve_agent_dir(pi_dir), "/old/pi")
+  // pi-moon 自己的键优先于 pi 兼容键。
+  let both : Map[String, String] = Map([
+    ("HOME", "/home/u"),
+    ("PI_MOON_AGENT_DIR", "/new/moon"),
+    ("PI_CODING_AGENT_DIR", "/old/pi"),
+  ])
+  assert_eq(resolve_agent_dir(both), "/new/moon")
+  // 空串视为未设置。
+  let empty_moon : Map[String, String] = Map([
+    ("HOME", "/home/u"),
+    ("PI_MOON_AGENT_DIR", ""),
+    ("PI_CODING_AGENT_DIR", "/old/pi"),
+  ])
+  assert_eq(resolve_agent_dir(empty_moon), "/old/pi")
+}
+
+///|
+async test "load_pi_config：无目录首启自建；缺 settings 回默认；自己的 settings 生效" {
+  let dir = "_build/config-test/home"
+  // 清掉上次可能留下的 settings。
+  @fs.remove(dir + "/settings.json") catch { _ => () }
+  let config = load_pi_config(agent_dir=dir)
+  // 首启自建：目录被创建。
+  assert_true((@sys.exists(dir) catch { _ => false }))
+  // 缺 settings.json → 默认值（不是错误）。
+  assert_true(config.default_provider is None)
+  assert_true(config.default_tools is None)
+  assert_true(config.diagnostics.is_empty())
+  // 自己目录里的 settings.json 生效。
+  @sys.write_text(
+    dir + "/settings.json",
+    "{\"defaultProvider\":\"prov-x\",\"defaultTools\":[\"bash\"]}",
+    append=false,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let config2 = load_pi_config(agent_dir=dir)
+  assert_eq(config2.default_provider, Some("prov-x"))
+  assert_eq(config2.default_tools, Some(["bash"]))
+  assert_true(config2.diagnostics.is_empty())
+  @fs.remove(dir + "/settings.json") catch { _ => () }
 }

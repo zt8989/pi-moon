@@ -52,8 +52,10 @@ messages = [
 工具还在跑时换，那条流回来就找不到自己的 `toolCallId`。
 
 `pi-moon` 的 `agent.send()` 恰好在「队列空 + effect 队列空」时才返回，所以 CLI
-在 `send` 之后判一次就够 —— 不需要原项目那个盯 `phase` 的订阅器。`enabled:
-false` 关掉的只是**自动**压缩；手动 `/compact` 仍然能用。
+在 `send` 之后判一次就够 —— 不需要原项目那个盯 `phase` 的订阅器。Web UI 模式
+（`pi-moon -i`）由环驱动器在 `agent.run()` 返回后判一次 —— 同一「环彻底停下
+来」的时机，长会话不再只靠手敲 `/compact`。`enabled: false` 关掉的只是
+**自动**压缩；手动 `/compact`（按钮与 `/api/compact`）仍然能用。
 
 ## 三个守卫
 
@@ -104,7 +106,7 @@ dispatch 一条 `compact.failed`：树上 `compact` 节点标 error、下面挂�
 
 ## 配置
 
-`~/.pi/agent/settings.json` 的 `compaction` 段（pi 的官方键名，两边同一份配置）：
+`~/.pi-moon/settings.json` 的 `compaction` 段（键名与 pi 相同）：
 
 ```json
 {

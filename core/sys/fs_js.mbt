@@ -208,3 +208,58 @@ pub async fn remove_dir(path : String) -> Unit raise SysError {
   js_remove_dir(path)
   raise_pending_error()
 }
+
+///|
+extern "js" fn js_can_execute(path : String) -> Bool =
+  #| (path) => {
+  #|   try { require('node:fs').accessSync(path, require('node:fs').constants.X_OK); return true }
+  #|   catch (e) { return false }
+  #| }
+
+///|
+extern "js" fn js_realpath(path : String) -> String =
+  #| (path) => {
+  #|   try { return require('node:fs').realpathSync(path) }
+  #|   catch (e) { return path }
+  #| }
+
+///|
+/// 路径的规范绝对路径（解析符号链接 / `.` / `..`）。失败退回原样 ——
+/// 判重键拿不到规范路径时调用方退回词法路径（R5-m6）。
+pub async fn realpath(path : String) -> String {
+  js_realpath(path)
+}
+
+///|
+/// 解析后的自身可执行路径（注入 `PI_MOON_BIN` 用，R4 m-2）：
+/// argv[0] 含 `/` 原样；裸名字在 `PATH` 上找（存在 + 可执行）并解析成绝对路径；
+/// 都没有返回空串。与 native 同一语义。
+pub async fn self_exe_path_resolved() -> String {
+  let raw = @env.args()
+  let skip = args_skip()
+  let argv0 = if skip >= 1 && skip <= raw.length() {
+    raw[skip - 1]
+  } else {
+    ""
+  }
+  let direct = self_exe_path_from_argv0(argv0)
+  if !direct.is_empty() {
+    // R5-m5：相对路径（如 `./pi-moon`）也要解析成绝对路径；失败退回原样。
+    return js_realpath(direct)
+  }
+  if argv0.is_empty() {
+    return ""
+  }
+  let candidates = path_candidates(argv0, @env.get_env_var("PATH"))
+  let mut hit : String? = None
+  for candidate in candidates {
+    if js_exists(candidate) && js_can_execute(candidate) {
+      hit = Some(candidate)
+      break
+    }
+  }
+  match hit {
+    Some(candidate) => js_realpath(candidate)
+    None => ""
+  }
+}

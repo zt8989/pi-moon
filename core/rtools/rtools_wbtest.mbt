@@ -137,7 +137,8 @@ async fn fake_host(mode~ : String = "ok") -> (@sys.Session, Int, String) {
 
 ///|
 async fn wait_port(port_file : String) -> Int? {
-  for _i in 0..<100 {
+  // 300 × 50ms = 15s：node 子进程在包级并行下冷启动偶尔超过 5s（偶发失败签名）。
+  for _i in 0..<300 {
     let there = @sys.exists(port_file) catch { _ => false }
     if there {
       let text = @sys.read_text_lossy(port_file) catch { _ => return None }
@@ -155,7 +156,7 @@ async fn wait_port(port_file : String) -> Int? {
 ///|
 /// 等一个文件出现并读出内容（端口回执 / 元数据落盘都靠它）。
 async fn wait_text(path : String) -> String? {
-  for _i in 0..<100 {
+  for _i in 0..<300 {
     let there = @sys.exists(path) catch { _ => false }
     if there {
       let text = @sys.read_text_lossy(path) catch { _ => return None }
@@ -446,6 +447,7 @@ async fn run_routing(
       llm_timeout_ms: 120000L,
       session_id: "s-route",
       cwd: "_build/rtools-e2e",
+      session_path: "",
       trace: None,
     }),
     routing_table(names),
@@ -537,6 +539,7 @@ async test "整环：send(用户消息) → 工具经 RPC 执行 → tool.batch.
       llm_timeout_ms: 120000L,
       session_id: "s-loop",
       cwd: ".",
+      session_path: "",
       trace: None,
     }),
     {
@@ -710,6 +713,7 @@ async test "tools.changed：换集后执行侧立刻生效，远程吃同一套�
       llm_timeout_ms: 120000L,
       session_id: "s-switch",
       cwd: ".",
+      session_path: "",
       trace: None,
     }),
     {
@@ -903,6 +907,7 @@ async test "整环故障：宿主报 fatal，当前调用折错误、环到 idle
       llm_timeout_ms: 120000L,
       session_id: "s-fatal",
       cwd: ".",
+      session_path: "",
       trace: None,
     }),
     failure_table(
@@ -976,6 +981,7 @@ async test "整环故障：宿主断线后，远程失败而本地与扩展工�
       llm_timeout_ms: 120000L,
       session_id: "s-drop",
       cwd: "_build/rtools-e2e",
+      session_path: "",
       trace: None,
     }),
     failure_table(
@@ -1118,10 +1124,18 @@ fn sorted_names(names : Array[String]) -> Array[String] {
 }
 
 ///|
-test "真宿主的注册表名字与内置八件套一致（离线比对口径）" {
-  // 内置表的顺序与内容来自 core/tools；真宿主组在缺 bun 时跳过，
-  // 名单对齐这一层不依赖 bun —— 在这里钉住。
-  assert_eq(sorted_names(builtin_names_copy()).join(","), "bash,edit,find,grep,ls,powershell,read,write")
+test "真宿主的注册表名字与内置实现名单一致（离线比对口径）" {
+  // 内置表（实现名单，8 个）与 pi 的 BUILTIN_TOOL_NAMES / 真宿主注册表同源；
+  // 真宿主组在缺 bun 时跳过，名单对齐这一层不依赖 bun —— 在这里钉住。
+  // 工具面（暴露给模型的）是另一张表 exposed_tool_names，别混。
+  assert_eq(
+    sorted_names(builtin_names_copy()).join(","),
+    "bash,edit,find,grep,ls,powershell,read,write",
+  )
+  assert_eq(
+    sorted_names(@tools.exposed_tool_names.copy()).join(","),
+    "bash,powershell",
+  )
 }
 
 ///|

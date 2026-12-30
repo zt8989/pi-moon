@@ -28,13 +28,17 @@ reducer ──► Cmd::RunAgent ──► Agent 的 deferred 队列
 传输仍然走 `moonbitlang/async` 的 `@http.post_stream`，每读一行套一个**空闲**超时。
 native 走 socket + TLS，js 走 `fetch`（`@http` 自己按目标选了实现）。
 
-## 配置：与 pi 同址、同形状
+## 配置：与 pi 同形状、异址
 
-目录解析与 pi 一致：
+形状与 pi 一致，位置是 pi-moon 自己的（`~/.pi-moon`，与 pi 的 `~/.pi/agent` 分开）。
+优先级从高到低：
 
 ```
-PI_CODING_AGENT_DIR   （有就用）
-USERPROFILE | HOME    →  /.pi/agent
+--agent-dir <path>    （命令行给了就用它，压过下面所有环境变量）
+PI_MOON_AGENT_DIR     （有就用）
+PI_CODING_AGENT_DIR   （pi 兼容回落：有就用 —— 注意此时 agent_dir 与 pi 同一个，
+                       skills 兼容层不会把 ~/.pi/agent/skills 扫两遍）
+USERPROFILE | HOME    →  /.pi-moon
 ```
 
 三份文件，缺一份不是错误（读不动 / JSON 坏掉会进 `PiConfig.diagnostics`，
@@ -206,7 +210,7 @@ echo "总结这段日志" | pi-moon --no-trace
   `ToolProgress` action 本身无论开不开都会回环（见 [tools](tools.md)）。
 - `-s/--session <file>` / `-c/--continue` / `-i/--interactive` / `--no-session`：
   JSONL 会话（恢复 / 最新 / 多轮 / 不落盘），见 [session](session.md)。
-- `--agent-dir` 指向另一份 pi 配置（默认 `~/.pi/agent`）。
+- `--agent-dir` 指向另一份配置（默认 `~/.pi-moon`）。
 - 退出码：参数 / 配置 / 网络错误为 1。
 
 ## 已验证

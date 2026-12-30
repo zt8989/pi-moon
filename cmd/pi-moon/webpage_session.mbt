@@ -67,12 +67,15 @@ struct KernelSession {
 /// 闭包进来。0 号条目与后续条目都经它造，保证 hooks / effect 表同一套。
 struct WebAgentFactory {
   /// restore 有值 → SessionRestored 装回；没有 → seed（prompt.init + model.init）。
-  /// abort 是这个 Agent 自己的中断标志。造出来的 Agent 没有驱动任务，
+  /// abort 是这个 Agent 自己的中断标志。第四个参数是会话文件路径（state 的
+  /// session_path，工具执行时注入为 PI_MOON_SESSION —— 自会话编辑的集成口径；
+  /// --no-session 传空串）。造出来的 Agent 没有驱动任务，
   /// 工厂内部用 send 是安全的；observer 由调用方（web_attach_observer）另挂。
   create : async (
     String,
     @action.SessionRestoredData?,
     @ref.Ref[Bool],
+    String,
   ) -> @runtime.Agent
 }
 
@@ -94,6 +97,9 @@ struct WebShared {
   /// 盘装缺段时的兜底（启动 Agent 的 prompt / model）。
   seed_data : @action.SessionRestoredData
   factory : WebAgentFactory
+  /// 自动压缩开关（R6-m2 集成）：来自 `settings.json` 的 `compaction.enabled`，
+  /// 驱动任务在回合完全停下后调 maybe_auto_compact 用。
+  compaction_enabled : Bool
 }
 
 ///|
@@ -371,7 +377,7 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
     zero.last_used.val = @sys.now()
     if indexed is None {
       match zero.paths {
-        Some(paths) => web_bind_index(shared, page_id, paths.id, paths.session)
+        Some(paths) => web_bind_index(shared, page_id, paths.id, paths.file)
         None => web_bind_index(shared, page_id, zero_id, "")
       }
     }
@@ -385,8 +391,8 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
   }
   let (paths, data, writer) = match from_disk {
     Some((paths, loaded)) => {
-      let restored = @session.SessionWriter::restored(paths.session, paths.trace, loaded)
-      eprintln("[session] 页面会话 " + page_id + " → 从盘装回 " + paths.session)
+      let restored = @session.SessionWriter::restored(paths.file, loaded)
+      eprintln("[session] 页面会话 " + page_id + " → 从盘装回 " + paths.file)
       (Some(paths), Some(web_restore_data(loaded, shared.seed_data)), Some(restored))
     }
     None => {
@@ -396,7 +402,7 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
       let paths : @session.SessionPaths? = match shared.session_root {
         Some(root) => {
           let paths = @session.new_session_paths(root, zero.agent.state.cwd, now)
-          eprintln("[session] 页面会话 " + page_id + " → 新内核会话 " + paths.session)
+          eprintln("[session] 页面会话 " + page_id + " → 新内核会话 " + paths.file)
           Some(paths)
         }
         None => None
@@ -404,8 +410,8 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
       let writer : @session.SessionWriter? = Some(
         match paths {
           Some(paths) =>
-            @session.SessionWriter::new(paths.session, paths.trace, paths.id)
-          None => @session.SessionWriter::new("", "", @session.new_session_id(now))
+            @session.SessionWriter::new(paths.file, paths.id)
+          None => @session.SessionWriter::new("", @session.new_session_id(now))
         },
       )
       web_bind_index(
@@ -420,7 +426,7 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
             }
         },
         match paths {
-          Some(paths) => paths.session
+          Some(paths) => paths.file
           None => ""
         },
       )
@@ -436,7 +442,15 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
         None => "s-" + @sys.now().to_string()
       }
   }
-  let agent = (shared.factory.create)(session_id, data, abort) catch {
+  let agent = (shared.factory.create)(
+    session_id,
+    data,
+    abort,
+    match paths {
+      Some(paths) => paths.file
+      None => ""
+    },
+  ) catch {
     err => {
       eprintln(
         "[session] 页面会话 " + page_id + " 造内核会话失败：" + err.to_string(),
@@ -465,8 +479,10 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
 }
 
 ///|
-/// 索引命中后的盘装：内核 id 过校验 → resolve_session_paths → load_session
-/// （显式给 trace_path：规范布局里轨迹与会话同名不同目录）。失败返回 None。
+/// 索引命中后的盘装：内核 id 过校验 → resolve_session_paths → load_session。
+/// 集成说明：旧签名的 trace_path 参数随独立轨迹层级消失 —— 会话文件本身就是
+/// 原 trace JSONL（含轨迹记录），一把装回，不再有 traces/ 同名文件可指。
+/// 失败返回 None。
 async fn web_load_bound(
   root : String,
   cwd : String,
@@ -478,7 +494,7 @@ async fn web_load_bound(
   let paths = @session.resolve_session_paths(root, cwd, kernel_id) catch {
     _ => return None
   }
-  let loaded = @session.load_session(paths.session, kernel_id, trace_path=paths.trace) catch {
+  let loaded = @session.load_session(paths.file, kernel_id) catch {
     _ => None
   }
   match loaded {
@@ -596,6 +612,10 @@ fn web_turn_spawn(shared : WebShared, entry : KernelSession) -> Unit {
             web_recycle_agent(shared, entry)
           }
         }
+        // 自动压缩检查点（R6-m2 集成）：run() 返回 = 环完全停下来（队列空 +
+        // effect 空），与 CLI 的 agent.send() 返回同一时机，是唯一安全的压缩
+        // 发起点。压缩若入队新动作，while 的 pending() 复查会再跑一轮。
+        maybe_auto_compact(entry.agent, shared.compaction_enabled)
       }
     } catch {
       err =>
@@ -621,6 +641,7 @@ async fn web_recycle_agent(shared : WebShared, entry : KernelSession) -> Unit {
     snapshot.session_id,
     Some(web_saved_data(snapshot, writer_seq(entry.writer.val))),
     entry.abort,
+    snapshot.session_path,
   )
   let carried : Array[@action.AgentAction] = []
   let mut i = old.head
@@ -637,7 +658,8 @@ async fn web_recycle_agent(shared : WebShared, entry : KernelSession) -> Unit {
 }
 
 ///|
-/// 一个条目的落盘：flush + enqueue(TracePersisted)。不用 agent.send —— 驱动任务
+/// 一个条目的落盘：flush + enqueue(SessionPersisted)（集成改名，语义同旧
+/// TracePersisted：只推进持久化游标）。不用 agent.send —— 驱动任务
 /// 可能正在 effect 里 await，send 会把 deferred 里的 effect 拉起来并发跑
 /// （provider/effect.mbt 的 on_tick 注释）。失败只报 stderr，游标留在旧 writer，
 /// 下个周期重试（现有策略）。
@@ -651,7 +673,7 @@ async fn web_persist_entry(entry : KernelSession) -> Unit {
       try {
         let (next, cursor) = writer.flush(entry.agent.state)
         entry.writer.val = Some(next)
-        entry.agent.enqueue(@action.TracePersisted(cursor))
+        entry.agent.enqueue(@action.SessionPersisted(cursor))
       } catch {
         err => eprintln("[session] 会话落盘失败：" + err.to_string())
       }

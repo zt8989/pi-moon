@@ -46,7 +46,7 @@ reducer ──► Cmd::RunTools(calls)
   不重连），路由链其余部分（本地 / 扩展）照常；逐行诊断以 `[rtools]` 前缀进
   stderr（措辞带上宿主最近的噪音行）。
 - **启动**：连不上 / 握手失败直接退出（stderr `[rtools]` 前缀），不静默退回
-  本地工具 —— 模型声明与真实可执行的必须一致。TUI 启动横幅出 `[Remote tools]`
+  本地工具 —— 模型声明与真实可执行的必须一致。启动横幅出 `[Remote tools]`
   段：来源地址 + 当次生效的远程工具清单。
 - **宿主部署**：常驻守护进程，bun 直接启动，不依赖 pi-moon 进程——
 
@@ -71,34 +71,35 @@ reducer ──► Cmd::RunTools(calls)
 
 名字、描述、参数 schema 与 pi 的 `BUILTIN_TOOL_NAMES` 一致：
 
-| 工具 | 默认 | 做什么 |
-| --- | --- | --- |
-| `read` | **开** | 读文件（文本 / 图片；`offset` / `limit`；头截断 2000 行 / 50KB） |
-| `write` | **开** | 写文件（自动建父目录；覆盖） |
-| `edit` | **开** | 多段精确文本替换（必须唯一、不重叠；保留 CRLF / BOM） |
-| `bash` | **开** | 跑 shell 命令（Git Bash / PATH 上的 bash；Unix 用 `/bin/bash` 或 `sh`） |
-| `powershell` | **关** | 跑 PowerShell 命令（仅 Windows；`pwsh.exe` 优先） |
-| `grep` | **关** | `rg --json` 搜内容（尊重 .gitignore；长行截到 500 字符） |
-| `find` | **关** | glob 找文件（`rg --files` 的清单 + 本项目的 glob 匹配器，尊重 .gitignore） |
-| `ls` | **关** | 列目录（按字母排序，目录加 `/`；含 dotfile） |
+| 工具 | 默认（Windows） | 默认（其它平台） | 做什么 |
+| --- | --- | --- | --- |
+| `bash` | **开** | **开** | 跑 shell 命令（Git Bash / PATH 上的 bash；Unix 用 `/bin/bash` 或 `sh`） |
+| `powershell` | **开** | 关 | 跑 PowerShell 命令（仅 Windows；`pwsh.exe` 优先） |
+| `read` / `write` / `edit` / `grep` / `find` / `ls` | 关 | 关 | 内置实现仍在，但不再暴露给模型；读文件 / 搜内容都让模型走 bash |
 
-默认开启的是 pi 的 `DEFAULT_TOOL_NAMES`：`read` / `bash` / `edit` / `write`。
+默认开启集合随平台变化：**Windows 是 `bash` + `powershell`**（很多 Windows
+机器没有 bash，只有 PowerShell），其它平台只有 `bash`。
+
+**`settings.json` 里的 `defaultTools` 优先于平台默认**。配置根是 pi-moon
+自己的 `~/.pi-moon`（不读 pi 的 `~/.pi/agent`）；`defaultTools` 里非暴露面
+的名字会被过滤（只留 shell）并在启动时 stderr 提示哪些被忽略了。要恢复
+平台默认就删掉该项；显式点名用 CLI 的 `-t`（不经过滤，是逃生口）。
 
 ## 开关：与 pi 的 `resolveDefaultTools()` 逐条一致
 
-配置文件与 pi 同址：`<agent dir>/settings.json`（默认 `~/.pi/agent/settings.json`）。
+配置在 pi-moon 自己的目录：`<agent dir>/settings.json`（默认 `~/.pi-moon/settings.json`；`PI_MOON_AGENT_DIR` / `PI_CODING_AGENT_DIR` / `--agent-dir` 可覆盖）。
 
 ```json
 {
-  "defaultTools": ["read", "bash", "edit", "write", "+powershell"]
+  "defaultTools": ["bash", "powershell", "-powershell"]
 }
 ```
 
 解析规则（`core/tools` 的 `resolve_tool_selection`）：
 
-1. 没配 / 空数组 → `["read", "bash", "edit", "write"]`；
+1. 没配 / 空数组 → 平台默认（Windows：`["bash", "powershell"]`；其它：`["bash"]`）；
 2. 出现**不带前缀**的名字 → 整份清单被**替换**（不是追加）；
-3. 只有 `+name` / `-name` → 先取默认清单，再按顺序增删。
+3. 只有 `+name` / `-name` → 先取平台默认清单，再按顺序增删。
 
 未知名字**不报错也不剔除**：与 pi 一样，结果是「那个工具不存在，于是没开成」
 —— 它进不了发给模型的声明，也执行不了。
@@ -121,7 +122,7 @@ moon run cmd/pi-moon -- --no-tools -p "..."
 启动时的 stderr 会打出本次实际开着的工具：
 
 ```text
-[workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=read,bash,edit,write,powershell  ...
+[workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=bash,powershell  ...
 ```
 
 `prompt.tools` 轨迹节点也记着同一份清单（`count=5`）。
@@ -207,8 +208,9 @@ REPL 命令：
 - `cwd` 来自 `state.cwd`；相对路径都按它解析（`~`、`@path`、`..` 会展开 / 折叠）。
 - 参数是 `call.arguments`（JSON 文本）；坏 JSON / 缺参数 → 错误结果。
 - **启用检查在执行侧也做一遍**：provider 把 `state.prompt.tools` 的名字传进
-  `execute(enabled=...)`，所以关着的工具（比如默认关的 `powershell`）即使被模型
-  硬调，也只会拿到「未知工具」—— 与 pi 的 `getTool()` 同口径。
+  `execute(enabled=...)`，所以没暴露的工具（比如非 Windows 平台的
+  `powershell`）即使被模型硬调，也只会拿到「未知工具」—— 与 pi 的
+  `getTool()` 同口径。
 - 输出上限与 pi 一致：头截断（read / grep / find / ls）或尾截断（bash /
   powershell）2000 行 / 50KB；`bash` 超限时把完整输出写到临时文件并在结果里给出路径。
 - 图片（jpg / png / gif / webp / bmp）读成两段内容：一段文本说明，一段

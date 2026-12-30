@@ -42,6 +42,7 @@ options(
     "tcp_native.mbt": [ "native" ],
     "tcp_js.mbt": [ "js" ],
     "tcp_wbtest.mbt": [ "native" ],
+    "fs_wbtest.mbt": [ "native" ],
     "proc_wbtest.mbt": [ "native" ],
   },
 )

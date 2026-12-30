@@ -254,7 +254,23 @@ pub fn transition(
       }
     }
     // ── 用户输入 ──
-    @action.UserMessage(input) => transition_user_message(state, input, now)
+    @action.UserMessage(input) =>
+      // W3：回合在跑时到达的用户话不再被相位守卫静默丢弃 —— 与 QueueInput
+      // 的在跑分支同形按 steer 排队，由 tool.batch.done / turn.end 续投。
+      // 真机形状：空闲 0ms 双发 /api/send，两条都在泵归约第一条之前入队，
+      // 第二条归约时相位已是 Thinking —— 修前原样返回，messages / 轨迹 /
+      // 文件都没有它，SSE 却照发 user、HTTP 照回 ok。压缩中的拒收留在
+      // transition_user_message 里不动（压缩会整份换掉 messages）。
+      if state.phase != @common.Idle && !state.compacting {
+        let item : @state.QueuedInput = {
+          text: input.text,
+          content: input.content,
+          at: now,
+        }
+        { ..state, steer_queue: state.steer_queue.add([item]), }
+      } else {
+        transition_user_message(state, input, now)
+      }
     @action.QueueInput(input) =>
       // 空闲时收到队列消息 = 用户在等一个回合，直接变成正常输入：
       // 那不是「打断」，是「接着说」。相位 idle 时既不会有 tool.batch.done
@@ -378,7 +394,33 @@ pub fn transition(
       if state.steer_queue.is_empty() && state.follow_up_queue.is_empty() {
         state
       } else {
-        { ..state, steer_queue: [], follow_up_queue: [], }
+        // 清队 = 这些输入永远不再投递，但**不许凭空消失**（R8-m3）：每条排队
+        // 输入落一个轨迹节点，全文进 detail。O1 之后 TurnEnd 中断不再把排队
+        // steer 投成被捾的回合，Web UI 换会话若不记这一笔，用户排进来的话会
+        // 从所有文件里蒸发（R7 同形状下它们是旧文件里的「steer: …」节点）。
+        // 不进 messages：它从没发给模型，resume 时不能凭空出现在上下文里。
+        // 父节点取 tip（此刻回合已收尾）；状态 Aborted：排队过、没跑过。
+        let mut tree = state.trace
+        for (label, queue) in [
+          ("steer", state.steer_queue),
+          ("followUp", state.follow_up_queue),
+        ] {
+          for item in queue {
+            let (next, _) = @trace.append_node(
+              tree,
+              tree.tip_id,
+              @trace.User,
+              @trace.Aborted,
+              label + "（清队未投递）： " + @common.summarize(item.text),
+              now,
+              detail=item.text,
+              meta=[("queued", label), ("undelivered", "true")],
+              ended_at=now,
+            )
+            tree = next
+          }
+        }
+        { ..state, trace: tree, steer_queue: [], follow_up_queue: [], }
       }
     // ── 回合 / 步 ──
     @action.TurnStart => {
@@ -466,6 +508,14 @@ pub fn transition(
         None => { ..closed, step_index: 0, turn_steps: state.turn_steps, }
         Some(queued) => {
           let flushed = flush_model_change(closed, now)
+          // 新回合可能开着上一回合的半截调用（僵尸收口：迟到的重复 llm.done
+          // 被相位守卫拒收，接线仍发 turn.end；工具批次也可能被打断）。与
+          // transition_user_message 同口径补「工具没返回结果」，否则下一轮
+          // 请求就是非法消息序列（W3 之后空闲双发的第二条也走这条投递）。
+          let repaired = match repair_tail_tool_calls(closed.messages, now) {
+            Some(messages) => messages
+            None => closed.messages
+          }
           let content = if queued.content.is_empty() {
             [@message.Text(queued.text)]
           } else {
@@ -516,7 +566,7 @@ pub fn transition(
             retrying: counters.retrying,
             step_index: counters.step_index,
             turn_steps: counters.turn_steps,
-            messages: closed.messages.add([message]),
+            messages: repaired.add([message]),
             follow_up_queue: if kind == @common.FollowUp {
               drop_first(closed.follow_up_queue)
             } else {
@@ -787,6 +837,12 @@ pub fn transition(
         stop_reason,
         stop_cause,
         stop_cause_detail: stop_detail,
+        // 中止要记进 state（obs-1）：provider 轮询 should_abort 后以
+        // stop_reason=aborted 交回半截消息时，AbortRequest 可能还排在
+        // 队列里（泵卡在在跑的 effect 上）没归约 —— 不在这里置真的话，
+        // turn.end 会照常把排队的 steer/followUp 投成新回合，与「中断
+        // 时不投」相悖（首字前中止走 llm.failed(Aborted) 则没有这个洞）。
+        aborted: state.aborted || aborted,
       }
     }
     @action.LlmFailed(data) => {
@@ -1192,7 +1248,7 @@ pub fn transition(
       }
     }
     // ── 落盘游标 ──
-    @action.TracePersisted(up_to_seq) =>
+    @action.SessionPersisted(up_to_seq) =>
       {
         ..state,
         persisted_seq: if up_to_seq > state.persisted_seq {
@@ -1220,6 +1276,7 @@ pub fn transition(
         llm_timeout_ms: state.llm_timeout_ms,
         session_id: data.trace.session_id,
         cwd: state.cwd,
+        session_path: state.session_path,
         trace: Some(@trace.recompute_tip(data.trace)),
       })
       let restored = {
@@ -1269,6 +1326,10 @@ pub fn transition(
         Some(id) => id
         None => state.trace.session_id
       }
+      let session_path = match data.session_path {
+        Some(path) => path
+        None => state.session_path
+      }
       let tool_names : Array[String] = []
       for tool in state.prompt.tools {
         tool_names.push(tool.name)
@@ -1284,6 +1345,7 @@ pub fn transition(
         llm_timeout_ms: state.llm_timeout_ms,
         session_id,
         cwd: state.cwd,
+        session_path,
         trace: None,
       }
       let fresh = @state.create_initial_state(options)

@@ -10,7 +10,7 @@ YAML / ignore 解析，这里按需求收窄成几条能测的规则）。
 
 | 位置 | 顺序 |
 | --- | --- |
-| `<agent dir>`（`~/.pi/agent`） | 全局，最前 |
+| `<agent dir>`（`~/.pi-moon`） | 全局，最前 |
 | cwd 沿祖先链每层（**从最远的祖先到 cwd**） | 项目级，越近越靠后 |
 
 每层目录按 pi 的候选顺序只取第一个存在的：`AGENTS.override.md` →
@@ -47,7 +47,7 @@ Project-specific instructions and guidelines:
 
 | 位置 | scope |
 | --- | --- |
-| `<agent dir>/skills`（`~/.pi/agent/skills`） | `user` |
+| `<agent dir>/skills`（`~/.pi-moon/skills`）+ `~/.pi/agent/skills`（pi 兼容） | `user` |
 | `<家>/.agents/skills`（Claude Code 风格的技能都在这） | `user` |
 | `<cwd>/.pi/skills` | `project` |
 | cwd 祖先链每层的 `.agents/skills`（跳过家目录那层） | `project` |
@@ -113,13 +113,15 @@ read 就写 `bash`（模型得有一条能读文件的路）；两个都没有�
 - 模板的展开（`$1` / `$@` / `${1:-default}` 替换）在输入侧，装载层只负责
   发现与展示。
 
-## 启动横幅（TUI）
+## 启动横幅
 
-对话页顶部常驻四段（`cmd/pi-moon/main.mbt` 的 `build_banner`），形状与 pi
-的启动画面同形：标签行 + 缩进换行的清单，段间空行：
+`cmd/pi-moon/main.mbt` 的 `build_banner`（TUI 时代的对话页顶部四段，形状与 pi
+的启动画面同形：标签行 + 缩进换行的清单，段间空行）。现在 Web UI 与 `-p` 模式下
+横幅不画，各段改为按需打到 stderr（`[config]` / `[skills]` / `[prompts]` / `[ext]`），
+`[Skill conflicts]` 这类诊断段会随技能诊断一起输出：
 
 ```text
- [Context] AGENTS.md, ~/.pi/agent/AGENTS.md
+ [Context] AGENTS.md, ~/.pi-moon/AGENTS.md
 
  [Skills] demo, other
 

@@ -35,7 +35,7 @@ pi-moon --remote-tools 127.0.0.1:8787 -p "读 README.md 的前 3 行"
 ```
 
 启动时 stderr 会报 `[rtools] 已连接 127.0.0.1:8787（工具：read, bash, …）`，
-TUI 横幅多出 `[Remote tools]` 段（地址 + 当次生效的远程工具清单）。工具在
+启动横幅多出 `[Remote tools]` 段（地址 + 当次生效的远程工具清单）。工具在
 **宿主的 cwd** 里真执行：`read probe.txt` 读的是宿主工作区的那个文件。
 
 ## 跨机演示（LAN / SSH 隧道）

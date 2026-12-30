@@ -358,8 +358,9 @@ fn web_test_model_spec() -> @action.ModelSpec {
 /// 测试用工厂：新 Agent 用慢 effect 表，装载段固定。observer 不在这里设。
 fn web_test_factory(delay_ms : Int) -> WebAgentFactory {
   {
-    create: async fn(session_id, restore, abort) -> @runtime.Agent {
+    create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
       let _ = abort
+      let _ = session_path
       let agent = @runtime.Agent::new(
         @state.create_initial_state(
           @state.InitialStateOptions::defaults(session_id, "web-test-cwd"),
@@ -398,6 +399,7 @@ fn web_test_shared(
       persisted_seq: 0,
     },
     factory: web_test_factory(5),
+    compaction_enabled: false,
   }
 }
 
@@ -412,17 +414,17 @@ async fn web_test_zero(
   let (paths, writer, session_id) = match root {
     Some(root) => {
       let paths = @session.new_session_paths(root, "web-test-cwd", @sys.now())
-      let writer = @session.SessionWriter::new(paths.session, paths.trace, paths.id)
+      let writer = @session.SessionWriter::new(paths.file, paths.id)
       (Some(paths), Some(writer), paths.id)
     }
     None => {
       let id = @session.new_session_id(@sys.now())
-      (None, Some(@session.SessionWriter::new("", "", id)), id)
+      (None, Some(@session.SessionWriter::new("", id)), id)
     }
   }
   // 与条目持同一个 abort Ref（评审 F1 的布线口径）。
   let abort = @ref.Ref(false)
-  let agent = (shared.factory.create)(session_id, None, abort)
+  let agent = (shared.factory.create)(session_id, None, abort, "")
   let entry : KernelSession = {
     page_id: @ref.Ref(""),
     paths,
@@ -457,7 +459,7 @@ fn web_entry_id(entry : KernelSession) -> String {
 ///|
 fn web_entry_path(entry : KernelSession) -> String {
   match entry.paths {
-    Some(paths) => paths.session
+    Some(paths) => paths.file
     None => ""
   }
 }
@@ -806,9 +808,9 @@ async test "webpage/绑定：--no-session 照样绑定" {
 async test "webpage/F1：0 号条目的 abort Ref 与工厂收到的是同一个" {
   @async.with_task_group(group => {
     let marker : WebAgentFactory = {
-      create: async fn(session_id, restore, abort) -> @runtime.Agent {
+      create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
         abort.val = true
-        (web_test_factory(5).create)(session_id, restore, abort)
+        (web_test_factory(5).create)(session_id, restore, abort, session_path)
       },
     }
     let shared = { ..web_test_shared(None, group), factory: marker, }

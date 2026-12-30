@@ -25,5 +25,6 @@ warnings = "-79-67"
 options(
   targets: {
     "session_wbtest.mbt": [ "native" ],
+    "transcript_wbtest.mbt": [ "native" ],
   },
 )

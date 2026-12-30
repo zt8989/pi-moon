@@ -1,48 +1,72 @@
 // 内置工具表：名字、描述、参数 schema、启用状态。
 //
-// 与 pi（`@earendil-works/pi-coding-agent`）的 `BUILTIN_TOOL_NAMES` 同一套拼写，
-// 描述与参数 schema 逐字照搬官方工具定义（常量已展开成字面量）。这样模型看到的
-// 工具说明、以及网关收到的 schema，与 pi 那边一致。
+// 与 pi（`@earendil-works/pi-coding-agent`）同一套拼写，描述与参数 schema 逐字
+// 照搬官方工具定义（常量已展开成字面量）。这样模型看到的工具说明、以及网关收
+// 到的 schema，与 pi 那边一致。
 //
-// **默认开关不在这个文件里拍板**：默认集合来自 pi 的 `DEFAULT_TOOL_NAMES`
-// （`read` / `bash` / `edit` / `write`），再用 `settings.json` 的 `defaultTools`
-// 按 `resolveDefaultTools()` 的规则改写（见 `resolve_tool_selection`）。
+// 两个名单，别混：
+// - `builtin_tool_names`：**有内置实现**的名字（8 个，与 pi 的
+//   `BUILTIN_TOOL_NAMES` / 远程工具宿主注册表一致；`is_builtin_tool` /
+//   `builtin_tool_definition` 查这张表）；
+// - `exposed_tool_names`：**暴露给模型**的工具面（只有 shell；默认开关在
+//   `pi_default_tool_names` / `windows_default_tool_names`，再由
+//   `resolve_tool_selection()` 按 `settings.json` 的 `defaultTools` 改写）。
 
 ///|
-/// 官方工具名（与 pi 的 `ToolName` 同一套拼写）。顺序与 pi 的
-/// `BUILTIN_TOOL_NAMES` 一致：先四个基本工具，再 powershell / grep / find / ls。
+/// 有内置实现的名字（完整名单，与 pi 的 `BUILTIN_TOOL_NAMES` 和远程工具宿主
+/// 注册表同一套：四基本工具 + powershell / grep / find / ls）。
+/// `is_builtin_tool` / `builtin_tool_definition` / 远程名单比对查这张表。
 pub let builtin_tool_names : Array[String] = [
   "read", "write", "edit", "bash", "powershell", "grep", "find", "ls",
 ]
 
 ///|
-/// pi 的默认开启集合：`DEFAULT_TOOL_NAMES = ["read", "bash", "edit", "write"]`。
-///
-/// 注意顺序：pi 的默认值是 `["read","bash","edit","write"]`，与
-/// `BUILTIN_TOOL_NAMES` 的前四个（read / write / edit / bash）不同。声明顺序按
-/// 用户可见的那一份，避免「默认清单」与「全部清单」混为一谈。
-pub let pi_default_tool_names : Array[String] = [
-  "read", "bash", "edit", "write",
-]
+/// 暴露给模型的工具面：只有 shell。读文件、改文件、改会话都走 bash（会话
+/// 自身的查看 / 修改靠注入的 `PI_MOON_SESSION` 路径 + `pi-moon session get`
+/// / `pi-moon session patch` 子命令，见 `core/session/transcript.mbt`）。
+/// 执行侧保留其它名字的实现（远程工具注册表可能用到），但模型看不到。
+pub let exposed_tool_names : Array[String] = ["bash", "powershell"]
 
 ///|
-/// 与 pi 的 `resolveDefaultTools()` 逐条一致：
+/// 默认开启集合（非 Windows）：只有 bash。`resolve_tool_selection()` 的增删
+/// 补丁语义照旧。
+pub let pi_default_tool_names : Array[String] = ["bash"]
+
+///|
+/// 默认开启集合（Windows）：bash + powershell。很多 Windows 机器没有 bash，
+/// 只有 PowerShell；两个 shell 都开，模型按环境挑能跑的。
+pub let windows_default_tool_names : Array[String] = ["bash", "powershell"]
+
+///|
+/// 与 pi 的 `resolveDefaultTools()` 逐条一致，外加平台默认与暴露面过滤：
 ///
-/// 1. `entries` 为空（或没配）→ 用 `DEFAULT_TOOL_NAMES`；
-/// 2. 出现**不带前缀**的名字 → 整份清单被**替换**（不是追加），`+` / `-` 再打补丁；
-/// 3. 只有 `+name` / `-name` → 先取默认清单，再按顺序应用增删。
+/// 1. `entries` 为空（或没配）→ 用平台默认（Windows：bash + powershell；
+///    其它平台：bash）；
+/// 2. 出现**不带前缀**的名字 → 整份替换，但只保留 `exposed_tool_names` 里的
+///    成员 —— pi 老用户的 `settings.json` 常写着 `read/write/edit/bash`，
+///    不过滤会把 bash-only 工具面静默打回四个工具；过滤后非空才生效，
+///    全被滤掉则回平台默认（CLI 侧对被忽略的名字打 stderr 提示）；
+/// 3. 只有 `+name` / `-name` → 先取平台默认清单，再按顺序增删（加减的名字
+///    同样必须在暴露面内，否则忽略）。
 ///
-/// 未知名字**不报错也不剔除**：用户写错一个名字时的表现与 pi 一样（那个工具不存在，
-/// 于是没开成）。执行侧按名字查表，查不到自然跳过。
-pub fn resolve_tool_selection(entries : Array[String]?) -> Array[String] {
-  let defaults = pi_default_tool_names.copy()
+/// CLI 的 `-t/--tools` 直接传 `split_tool_list`，不经本函数 —— 显式点名仍是
+/// 逃生口。其余未知名字不报错也不剔除（pi 同款行为）。
+pub fn resolve_tool_selection(
+  entries : Array[String]?,
+  is_windows : Bool,
+) -> Array[String] {
+  let defaults = if is_windows {
+    windows_default_tool_names.copy()
+  } else {
+    pi_default_tool_names.copy()
+  }
   let entries = match entries {
     Some(entries) => entries
     None => return defaults
   }
   let plain : Array[String] = []
   for entry in entries {
-    if !is_modifier(entry) {
+    if !is_modifier(entry) && exposed_tool_names.contains(entry) && !plain.contains(entry) {
       plain.push(entry)
     }
   }
@@ -53,6 +77,10 @@ pub fn resolve_tool_selection(entries : Array[String]?) -> Array[String] {
       continue
     }
     let name = entry[1:].to_owned()
+    // 加减的名字同样必须在暴露面内，否则忽略（+grep 这类在 pi-moon 里没有定义）。
+    if !exposed_tool_names.contains(name) {
+      continue
+    }
     let index = tools.search(name)
     match index {
       Some(index) => if entry.has_prefix("-") { let _ = tools.remove(index) }
@@ -201,10 +229,14 @@ pub fn prompt_guidelines(name : String) -> Array[String] {
     "bash" =>
       [
         "You can inspect PI_* environment variables for current model and session details.",
+        "If PI_MOON_SESSION is set, it points to this conversation's session file (JSONL, the single source of truth). Inspect your own session with: \"$PI_MOON_BIN\" session get --session \"$PI_MOON_SESSION\" (intermediate JSON; each entry carries ref:{line,op,index} pointing at that file).",
+        "Edit your own session append-only with: \"$PI_MOON_BIN\" session patch --session \"$PI_MOON_SESSION\" --json '<patch>' where patch is {\"target\":{\"line\":N,\"index\":K},\"action\":\"replace|delete|insert_after\",\"message\":{...}} or {\"ops\":[...]}; combine call+result removal into one ops array. Targets must come from a fresh session get.",
+        "patch validates integrity before writing and prints a JSON verdict. On failure (exit 1) do not blindly retry: if the JSON says written:true the file already changed — run session get first.",
       ]
     "powershell" =>
       [
         "You can inspect PI_* environment variables for current model and session details.",
+        "If PI_MOON_SESSION is set, inspect and edit your own session file (JSONL) with: $env:PI_MOON_BIN session get --session $env:PI_MOON_SESSION and $env:PI_MOON_BIN session patch (see the bash guideline for the patch JSON shape; same rules apply).",
       ]
     _ => []
   }
