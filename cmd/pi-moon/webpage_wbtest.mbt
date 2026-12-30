@@ -156,3 +156,136 @@ async test "webpage/桥：二进制附件往返" {
     None => assert_true(false)
   }
 }
+
+///|
+/// 测试清单：两个 provider 各一个模型，字段取自真实 models.json 的形状。
+fn web_test_config() -> @provider.PiConfig {
+  {
+    providers: [
+      {
+        name: "magpie",
+        base_url: "http://127.0.0.1:3425/v1",
+        api: "openai-completions",
+        api_key: None,
+        models: [web_test_model("auto/glm-5.3-flash", 1000000)],
+      },
+      {
+        name: "deepseek",
+        base_url: "https://api.deepseek.com/v1",
+        api: "openai-completions",
+        api_key: None,
+        models: [web_test_model("group/deepseek-v4-flash", 256000)],
+      },
+    ],
+    default_provider: None,
+    default_model: None,
+    default_thinking_level: "off",
+    default_tools: None,
+    compaction: { enabled: true, reserve_tokens: 16384, keep_recent_tokens: 20000 },
+    auth: Map([]),
+    env: Map([]),
+    agent_dir: "/tmp/pi",
+    diagnostics: [],
+  }
+}
+
+///|
+fn web_test_model(id : String, window : Int32) -> @provider.PiModelInfo {
+  {
+    id,
+    name: id,
+    api: "openai-completions",
+    base_url: None,
+    reasoning: true,
+    context_window: window,
+    max_tokens: None,
+    thinking_level_map: Map([]),
+    cost_input: 0.0,
+    cost_output: 0.0,
+    compat: {
+      thinking_format: "",
+      max_tokens_field: "max_tokens",
+      supports_reasoning_effort: false,
+      supports_usage_in_streaming: false,
+      requires_reasoning_content: false,
+      supports_developer_role: false,
+      requires_tool_result_name: false,
+    },
+  }
+}
+
+///|
+/// 头值不在内核清单：占位 id、页面另一档字面量、空串、空白、大小写变体都忽略。
+async test "webpage/桥：模型头不在清单 → 忽略" {
+  let config = web_test_config()
+  let cur_provider = "magpie"
+  let cur_model = "auto/glm-5.3-flash"
+  let cur_thinking = "high"
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "deepseek-flash"), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "deepseek-v4-pro"), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, ""), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "  "), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "Auto/Glm-5.3-Flash"), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "glm-5.3-flash"), None)
+}
+
+///|
+/// 头值等于当前模型：不下发冗余 ModelChanged（否则会多补一个 model.changed 轨迹节点）。
+async test "webpage/桥：模型头等于当前 → 不切" {
+  let config = web_test_config()
+  assert_eq(bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "auto/glm-5.3-flash"), None)
+}
+
+///|
+/// 头值在清单：同 provider 切换，能力字段取目标条目；首尾空白不影响命中。
+async test "webpage/桥：模型头在清单 → 切换（同 provider）" {
+  let config = web_test_config()
+  // 当前模型故意设成清单外的（模拟自定义网关的 synthetic 模型）。
+  match bridge_model_spec(config, "magpie", "some-custom-model", "low", " auto/glm-5.3-flash ") {
+    Some(spec) => {
+      assert_eq(spec.provider, "magpie")
+      assert_eq(spec.model_id, "auto/glm-5.3-flash")
+      assert_eq(spec.thinking_level, "low")
+      assert_eq(spec.context_window, 1000000)
+      assert_true(spec.reasoning)
+    }
+    None => assert_true(false)
+  }
+}
+
+///|
+/// 头值在清单但属于另一个 provider：provider 跟着切，上下文窗口是目标模型的。
+async test "webpage/桥：模型头在清单 → 切换（跨 provider）" {
+  let config = web_test_config()
+  match bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "group/deepseek-v4-flash") {
+    Some(spec) => {
+      assert_eq(spec.provider, "deepseek")
+      assert_eq(spec.model_id, "group/deepseek-v4-flash")
+      assert_eq(spec.context_window, 256000)
+    }
+    None => assert_true(false)
+  }
+}
+
+///|
+/// 同名 id 多个 provider 都有：优先当前 provider。
+async test "webpage/桥：模型头同名 id → 优先当前 provider" {
+  let config = web_test_config()
+  config.providers[1].models.push(web_test_model("auto/glm-5.3-flash", 4096))
+  match bridge_model_spec(config, "deepseek", "group/deepseek-v4-flash", "off", "auto/glm-5.3-flash") {
+    Some(spec) => {
+      assert_eq(spec.provider, "deepseek")
+      assert_eq(spec.context_window, 4096)
+    }
+    None => assert_true(false)
+  }
+}
+
+///|
+/// 清单条目配置不全（没有 baseUrl）：resolve 抛错被吞成 None，不把异常漏到 handler。
+async test "webpage/桥：模型头命中但 provider 缺 baseUrl → 忽略" {
+  let config = web_test_config()
+  let p = config.providers[0]
+  config.providers[0] = { ..p, base_url: "" }
+  assert_eq(bridge_model_spec(config, "deepseek", "group/deepseek-v4-flash", "off", "auto/glm-5.3-flash"), None)
+}

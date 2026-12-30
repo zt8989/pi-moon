@@ -4,7 +4,7 @@
 // observe 的 action 流实时翻成 Anthropic SSE 事件写回连接 → TurnEnd 收尾。
 //
 // 事件映射（内核 action → Anthropic 流）：
-//   TurnStart            → message_start（model=内核当前模型）+ content_block_start(thinking)
+//   TurnStart            → message_start（model=本轮生效模型：头切换成功则为切换后的）+ content_block_start(thinking)
 //   LlmThinking(delta)   → content_block_delta(thinking_delta)
 //   LlmStarted           → （正文块开始）content_block_start(text) + thinking 块关闭
 //   LlmDelta(text)       → content_block_delta(text_delta)
@@ -198,6 +198,7 @@ async fn bridge_messages(
   conn : @http.ServerConnection,
   agent : @runtime.Agent,
   shared : WebShared,
+  config : @provider.PiConfig,
   skills : Array[@context.Skill],
   headers : Map[@http.CaseInsensitiveString, String],
   body : Bytes,
@@ -296,18 +297,23 @@ async fn bridge_messages(
   let model_header = header_get(headers, "x-pi-moon-model")
   let thinking_header = header_get(headers, "x-pi-moon-thinking")
   let search_header = header_get(headers, "x-pi-moon-search")
+  // 页面 UI 恒发占位 id（deepseek-flash）：头值在内核清单里才切，否则保持当前模型。
+  // message_start 要回本轮生效的模型：enqueue 不会立刻归约，不能等去读 agent.state。
+  let mut effective_model = agent.state.model_id
   if model_header is Some(model) {
-    if model != agent.state.model_id && !model.is_empty() {
-      // 页面的模型 id 与内核 models.json 对齐时才切；对不上保持现状。
-      let spec : @action.ModelSpec = {
-        provider: agent.state.provider_name,
-        model_id: model,
-        thinking_level: agent.state.thinking_level,
-        reasoning: agent.state.model.reasoning,
-        capabilities: agent.state.model.capabilities,
-        context_window: agent.state.model.context_window,
+    match
+      bridge_model_spec(
+        config,
+        agent.state.provider_name,
+        agent.state.model_id,
+        agent.state.thinking_level,
+        model,
+      ) {
+      Some(spec) => {
+        effective_model = spec.model_id
+        agent.enqueue(@action.ModelChanged(spec))
       }
-      agent.enqueue(@action.ModelChanged(spec))
+      None => ()
     }
   }
   if thinking_header is Some(flag) {
@@ -374,7 +380,7 @@ async fn bridge_messages(
     "{\"type\":\"message_start\",\"message\":{\"id\":\"" +
     agent.state.session_id +
     "\",\"model\":" +
-    bridge_q(agent.state.model_id) +
+    bridge_q(effective_model) +
     ",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}",
   )
   // 消费 action 流：observer（服务端）把 action 推进 shared.bridge_events，

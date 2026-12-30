@@ -15,6 +15,8 @@
 //   - agent 的 action 流（observe 回调）实时翻译成 Anthropic SSE 事件写回连接。
 //   - x-pi-moon-model / x-pi-moon-thinking / x-pi-moon-search 请求头切换内核模型、
 //     思考级别与工具开关（页面 UI 恒发 deepseek-flash，真实选择走头）。
+//     模型头只在内核清单（GET /models 同源）里命中才切，否则忽略（issue #49）；
+//     search 头暂忽略。
 //
 // 线程模型：run_forever 为每个连接跑独立 task；/messages 的处理会一直占着这条
 // 连接写 SSE，agent 的环在另一个 task 里由 pending 驱动（见 webpage_server.mbt），
@@ -165,6 +167,58 @@ async fn bridge_models(
   })
   conn.write_string(buf.to_string())
   conn.end_response()
+}
+
+///|
+/// `x-pi-moon-model` 头的值 → 可下发的 `ModelSpec`；`None` 表示忽略该头、保持当前模型。
+///
+/// 清单与 GET /models 同源（`config.providers[].models[].id`，全名精确比较）。
+/// 内核本身允许清单外的模型（自定义网关的 synthetic 回落），这道门只能在桥上把：
+/// 页面恒发的占位 id 一旦放进去，内核会原样发给 provider 换来 404，且到重启才复位
+/// （issue #49）。切换后的能力字段取**目标模型**的清单条目（与启动时同一形状）。
+/// 同名 id 多个 provider 都有时：优先当前 provider，否则取清单里的第一个。
+async fn bridge_model_spec(
+  config : @provider.PiConfig,
+  current_provider : String,
+  current_model : String,
+  current_thinking : String,
+  requested : String,
+) -> @action.ModelSpec? {
+  let wanted = requested.trim(chars=" \t").to_owned()
+  if wanted.is_empty() || wanted == current_model {
+    return None
+  }
+  let mut owner : @provider.PiProviderInfo? = None
+  for provider in config.providers {
+    for model in provider.models {
+      if model.id == wanted {
+        if owner is None || provider.name == current_provider {
+          owner = Some(provider)
+        }
+      }
+    }
+  }
+  match owner {
+    None => {
+      eprintln(
+        "[pi-moon] 忽略 x-pi-moon-model=\{wanted}：不在内核模型清单里，保持 \{current_model}",
+      )
+      None
+    }
+    Some(provider) => {
+      let resolved = config.resolve(
+        provider=provider.name,
+        model=wanted,
+        thinking=current_thinking,
+      ) catch {
+        err => {
+          eprintln("[pi-moon] 忽略 x-pi-moon-model=\{wanted}：\{err.to_string()}")
+          return None
+        }
+      }
+      Some(resolved_model_spec(resolved))
+    }
+  }
 }
 
 ///|
