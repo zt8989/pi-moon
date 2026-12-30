@@ -268,4 +268,72 @@ async test "R6-M1 W4：换会话窗口零散到达的 user 全部落盘" {
   let _ = release
 }
 
+///|
+/// W2（R6-M2）：流式中 steer —— web_queue_input 同步归约进 steer_queue，
+/// turn.end 在**本回合内**续投（第二回合），不是回合后的普通新回合。
+async test "R6-M2 W2：流式中 steer 回合内投递" {
+  let abort_ref = @ref.Ref(false)
+  let release = @ref.Ref(false)
+  let saw_abort = @ref.Ref(false)
+  let blocks = @ref.Ref(1)
+  let table = r6_web_blocking_table(abort_ref, release, saw_abort, blocks)
+  let (agent, shared, _paths) = r6_web_setup("_build/webui-test/r6m2-w2", table, abort_ref)
+  let stop = @ref.Ref(false)
+  @async.with_task_group(group => {
+    r6_web_spawn_loops(group, agent, shared, stop)
+    agent.enqueue(@action.UserMessage({ text: "第一问", content: [] }))
+    @async.sleep(30)
+    assert_true(agent.busy())
+    // /api/send 的 steer（回合在跑分支）：同步归约。
+    web_queue_input(agent, "steer 插进来的话", Some(@common.Steer))
+    assert_eq(agent.state.steer_queue.length(), 1)
+    // UI 的「已排队（steer）」事件此刻就发出（修前 enqueue 要等回合结束才归约）。
+    let mut queue_event = false
+    for event in shared.events.val {
+      if event.contains("\"t\":\"queue\"") && event.contains("steer") {
+        queue_event = true
+      }
+    }
+    assert_true(queue_event)
+    // 放行 → turn.end → steer 回合内续投 → 第二回合跑完。
+    release.val = true
+    let mut ticks = 0
+    while agent.state.turn_index < 2 && ticks < 1000 {
+      @async.sleep(5)
+      ticks = ticks + 1
+    }
+    assert_eq(agent.state.turn_index, 2)
+    // steer 的话以 user 消息进了内存。
+    let mut found = false
+    for m in agent.state.messages {
+      if @message.contents_text(m.content()) == "steer 插进来的话" {
+        found = true
+      }
+    }
+    assert_true(found)
+    assert_true(agent.state.phase == @common.Idle)
+    stop.val = true
+    @async.sleep(5)
+    let _ = saw_abort
+  })
+  @fs.rmdir("_build/webui-test/r6m2-w2", recursive=true) catch { _ => () }
+  let _ = abort_ref
+  let _ = release
+}
 
+///|
+/// W2 对照：空闲时 steer 请求走泵队列（enqueue），不进 steer_queue ——
+/// 空闲时它本来就是「接着说」的正常输入。
+async test "R6-M2 空闲时 steer 请求走泵队列" {
+  let abort_ref = @ref.Ref(false)
+  let release = @ref.Ref(false)
+  let saw_abort = @ref.Ref(false)
+  let blocks = @ref.Ref(0)
+  let table = r6_web_blocking_table(abort_ref, release, saw_abort, blocks)
+  let (agent, shared, _paths) = r6_web_setup("_build/webui-test/r6m2-idle", table, abort_ref)
+  web_queue_input(agent, "空闲时的话", Some(@common.Steer))
+  assert_true(agent.pending())
+  assert_eq(agent.state.steer_queue.length(), 0)
+  let _ = shared
+  @fs.rmdir("_build/webui-test/r6m2-idle", recursive=true) catch { _ => () }
+}

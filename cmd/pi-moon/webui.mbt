@@ -200,6 +200,44 @@ async fn web_body(body : &@io.Reader) -> String {
   }
 }
 
+///|
+/// `/api/send` 的入队决策（cba9e08 回归修复，R6-M2）。
+///
+/// - **空闲**：只入队不跑环，泵 ≤120ms 后归约（send() 会在 handler 上下文里
+///   把整个新回合 await 到结束，HTTP 请求被卡到回合完）。
+/// - **回合在跑**（phase ≠ Idle）：`reduce_inline` **同步归约** —— steer 进
+///   `steer_queue` / followUp 进 `follow_up_queue`，由 `ToolBatchDone` /
+///   `TurnEnd` 在**回合内**续投。cba9e08 改 enqueue 后，队列里的 QueueInput
+///   要等泵从在跑的 effect 链回到外层循环才归约，那时回合已结束、相位已
+///   Idle，steer 退化成回合后的普通新回合：UI 的「已排队（steer）」永不出现，
+///   `steer:` 标签 / `queued` meta 丢失。reduce_inline 不碰队列、不跑环，
+///   正是 SessionPersisted 那批原语的适用场景。
+fn web_queue_input(
+  agent : @runtime.Agent,
+  text : String,
+  queue_kind : @common.QueueKind?,
+) -> Unit {
+  match queue_kind {
+    Some(kind) =>
+      if agent.state.phase == @common.Idle {
+        agent.enqueue(@action.QueueInput({ text, content: [], kind, }))
+      } else {
+        agent.reduce_inline(@action.QueueInput({ text, content: [], kind, })) catch {
+          _ => ()
+        }
+      }
+    None =>
+      if agent.state.phase == @common.Idle {
+        agent.enqueue(@action.UserMessage({ text, content: [], }))
+      } else {
+        agent.reduce_inline(
+          @action.QueueInput({ text, content: [], kind: @common.Steer, }),
+        ) catch {
+          _ => ()
+        }
+      }
+  }
+}
 
 ///|
 /// 环驱动器的一圈：有活跑环，跑完判一次自动压缩。
@@ -337,24 +375,7 @@ async fn web_handle(
       "steer" => Some(@common.Steer)
       _ => None
     }
-    match queue_kind {
-      Some(kind) =>
-        // 只入队不跑环：send() 会在 handler 上下文里把整个在跑的 LLM 回合
-        // await 到结束，这个 HTTP 请求就卡到回合完。泵 ≤120ms 后会归约它。
-        agent.enqueue(@action.QueueInput({ text: expanded, content: [], kind, }))
-      None =>
-        if agent.state.phase == @common.Idle {
-          agent.enqueue(@action.UserMessage({ text: expanded, content: [], }))
-        } else {
-          agent.enqueue(
-            @action.QueueInput({
-              text: expanded,
-              content: [],
-              kind: @common.Steer,
-            }),
-          )
-        }
-    }
+    web_queue_input(agent, expanded, queue_kind)
     web_json_ok(conn)
     return
   }
