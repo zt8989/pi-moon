@@ -671,3 +671,143 @@ async test "m-3/m-8：严格解码 —— 未知 content type / 空 content / �
   assert_eq(file.entries[0].projected_by.length(), 0)
   remove_file(path)
 }
+
+///|
+async test "m-7：严格解码 —— tool_call 的 id / name / arguments 任一为空或非字符串都拒，文案指向真因" {
+  let path = session_test_path("patch-strict-toolcall")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"U1\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}],\"timestamp\":2}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  // 直接打严格解码：四种坏形状都必须 None。
+  let cases = [
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"\",\"name\":\"bash\",\"arguments\":\"{}\"}],\"timestamp\":2}",
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c9\",\"name\":\"\",\"arguments\":\"{}\"}],\"timestamp\":2}",
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c9\",\"name\":\"bash\",\"arguments\":\"\"}],\"timestamp\":2}",
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c9\",\"name\":\"bash\",\"arguments\":{\"a\":1}}],\"timestamp\":2}",
+    // 同 id 两块、第二块坏：按位置检查，不能只看第一块。
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c\",\"name\":\"bash\",\"arguments\":\"{}\"},{\"type\":\"tool_call\",\"id\":\"c\",\"name\":\"bash\",\"arguments\":\"\"}],\"timestamp\":2}",
+    // name 缺字段。
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c9\",\"arguments\":\"{}\"}],\"timestamp\":2}",
+  ]
+  for bad in cases {
+    let json = @json.parse(bad) catch { _ => abort("json") }
+    if decode_message_strict(json) is Some(_) {
+      abort("应当拒绝：" + bad)
+    }
+  }
+  // 好形状照常通过（含 arguments 为空对象字符串 "{}"，这是合法的）。
+  let good = @json.parse(
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}],\"timestamp\":2}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(decode_message_strict(good) is Some(_))
+  // 走 apply_patch：被拒且文案指向 tool_call 字段，不再是笼统的「缺失或无法严格解码」。
+  let patch = @json.parse(
+    "{\"target\":{\"line\":2},\"action\":\"insert_after\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"\",\"name\":\"\",\"arguments\":\"\"}],\"timestamp\":9}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, patch)
+  assert_false(outcome.ok)
+  let points_to_cause = outcome.errors.any(fn(e) {
+    e.contains("tool_call") && e.contains("id") && e.contains("name")
+  })
+  if !points_to_cause {
+    abort("文案不指向真因：" + outcome.errors.join(" ; "))
+  }
+  remove_file(path)
+}
+
+///|
+async test "m-8：同一合成锚多次 insert_after 按文件顺序排（A, C, D），不反序" {
+  // R4 m-8：合成锚「永不跳过」让对同一合成锚 A 先后插 C(P6)、D(P7) 得到
+  // A, D, C，与注释「同锚多次插入按文件顺序排」矛盾。
+  let path = session_test_path("patch-same-synthetic-anchor")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"L2\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"L3\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  let insert_after = fn(line : Int, op : String, text : String, ts : Int64) -> Json {
+    @json.parse(
+      "{\"target\":{\"line\":" +
+      line.to_string() +
+      ",\"op\":\"" +
+      op +
+      "\"},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+      text +
+      "\"}],\"timestamp\":" +
+      ts.to_string() +
+      ",\"compaction_summary\":false,\"tokens_before\":0}}",
+    ) catch {
+      _ => abort("json")
+    }
+  }
+  let order_of = async fn() {
+    let file = match read_transcript(path) {
+      Some(file) => file
+      None => abort("transcript missing")
+    }
+    let order : Array[String] = []
+    for entry in file.entries {
+      order.push(@message.contents_text(entry.message.content()))
+    }
+    order.join(",")
+  }
+  // 先在真实锚 L2 后插 A（合成，ref = {line: P4, op: project}）。
+  assert_true(apply_patch(path, insert_after(2, "message", "A", 4)).ok)
+  let a_line = match read_transcript(path) {
+    Some(file) => file.entries[1].ref.line
+    None => abort("missing")
+  }
+  // 对同一合成锚 A 先后插 C、D：期望 A, C, D。
+  assert_true(apply_patch(path, insert_after(a_line, "project", "C", 5)).ok)
+  assert_eq(order_of(), "L2,A,C,L3")
+  assert_true(apply_patch(path, insert_after(a_line, "project", "D", 6)).ok)
+  assert_eq(order_of(), "L2,A,C,D,L3")
+  // 再以 C 为锚插 E：紧挨 C → L2, A, C, E, D, L3（R3 m-2 的链式语义不变）。
+  let c_line = match read_transcript(path) {
+    Some(file) => file.entries[2].ref.line
+    None => abort("missing")
+  }
+  assert_true(apply_patch(path, insert_after(c_line, "project", "E", 7)).ok)
+  assert_eq(order_of(), "L2,A,C,E,D,L3")
+  // 三层链：以 E 为锚插 F。
+  let e_line = match read_transcript(path) {
+    Some(file) => file.entries[3].ref.line
+    None => abort("missing")
+  }
+  assert_true(apply_patch(path, insert_after(e_line, "project", "F", 8)).ok)
+  assert_eq(order_of(), "L2,A,C,E,F,D,L3")
+  // 兄弟场景（R3 m-2 原用例形状）：真实锚 L2 下先有 A 再有兄弟 B，然后对 A 插 C
+  // → C 紧挨 A，在 B 之前。
+  let path2 = session_test_path("patch-synthetic-sibling")
+  remove_file(path2)
+  @fs.write_file(path2, text) catch { err => abort(err.to_string()) }
+  assert_true(apply_patch(path2, insert_after(2, "message", "A", 4)).ok)
+  assert_true(apply_patch(path2, insert_after(2, "message", "B", 5)).ok)
+  let a2 = match read_transcript(path2) {
+    Some(file) => file.entries[1].ref.line
+    None => abort("missing")
+  }
+  assert_true(apply_patch(path2, insert_after(a2, "project", "C", 6)).ok)
+  let file2 = match read_transcript(path2) {
+    Some(file) => file
+    None => abort("missing")
+  }
+  let order2 : Array[String] = []
+  for entry in file2.entries {
+    order2.push(@message.contents_text(entry.message.content()))
+  }
+  assert_eq(order2.join(","), "L2,A,C,B,L3")
+  assert_eq(validate_entries(file2.entries).length(), 0)
+  remove_file(path)
+  remove_file(path2)
+}

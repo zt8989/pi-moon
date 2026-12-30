@@ -758,6 +758,8 @@ fn ref_matches(entry : TranscriptEntry, project : ProjectRecord) -> Bool {
 /// - `replace`：目标条目的消息换成投影给的（`projected_by` 记下投影行号）；
 /// - `delete`：目标条目标记删除（不再进 messages，引用保留）；
 /// - `insert_after`：在目标条目后面插一条合成条目（ref 指向投影行自己）。
+///   同一锚多次 insert_after 按文件顺序排（A, C, D）；锚是合成条目时紧挨它、
+///   在它的兄弟之前（L2, A, C, B）—— 靠记每条合成条目的父锚区分两种。
 ///
 /// 定位规则：按 `{line, op, index}` 三元组匹配。目标行不存在 / 一行多条
 /// 却没给 index（无法消歧）/ 目标已被删除时，投影被跳过 —— 与坏行同口径：
@@ -771,6 +773,14 @@ fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
       projected_by: [],
       deleted: false,
     })
+  }
+  // 合成条目（insert_after 的产物）的父锚：`"line:op"`。区分「锚的子条目」与
+  // 「锚的兄弟」—— 同一锚多次 insert_after 要按文件顺序排在各自的子条目之后
+  // （A, C, D），而链式 insert_after 某合成条目要紧挨它、在它的兄弟之前
+  // （L2, A, C, B）。光看 ref.op == "project" 分不开这两种（R3 m-2 / R4 m-8）。
+  let parent_of : Map[String, MessageRef] = Map([])
+  let anchor_key = fn(ref : MessageRef) -> String {
+    ref.line.to_string() + ":" + ref.op
   }
   for project in acc.projects {
     // 目标条目在 entries 里的位置：按完整 ref 匹配。
@@ -808,25 +818,28 @@ fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
       "insert_after" =>
         match project.message {
           Some(message) => {
-            // 插入点：锚是真实消息时，跳过本投影之前已插进来的合成条目
-            //（同锚多次插入按文件顺序排）；锚本身是合成条目时**不跳过** ——
-            // 「insert_after 某合成条目」的语义就是紧挨它之后（链式插入）。
+            // 插入点：跳过锚点之后、本投影之前已插进来的、**父锚也是这个锚**的
+            // 合成条目 —— 同一锚多次 insert_after 按文件顺序排（A, C, D）。锚后面
+            // 父锚不同的合成条目是锚的兄弟（同一个真实锚下的其它插入），不跳：
+            // 「insert_after 某合成条目」就是紧挨它、在兄弟之前（L2, A, C, B）。
+            let anchor = anchor_key(entries[at].ref)
             let mut point = at + 1
-            if entries[at].ref.op != "project" {
-              while point < entries.length() &&
-                entries[point].ref.op == "project" &&
-                entries[point].ref.line <= project.line {
-                point = point + 1
-              }
+            while point < entries.length() &&
+              entries[point].ref.op == "project" &&
+              entries[point].ref.line <= project.line &&
+              parent_of.get(anchor_key(entries[point].ref)) ==
+              Some(entries[at].ref) {
+              point = point + 1
             }
+            let ref : MessageRef = {
+              line: project.line,
+              op: "project",
+              index: -1,
+            }
+            parent_of.set(anchor_key(ref), entries[at].ref)
             entries.insert(
               point,
-              {
-                ref: { line: project.line, op: "project", index: -1 },
-                message,
-                projected_by: [],
-                deleted: false,
-              },
+              { ref, message, projected_by: [], deleted: false },
             )
           }
           None => ()

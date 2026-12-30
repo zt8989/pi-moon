@@ -704,16 +704,11 @@ pub fn decode_message_strict(json : Json) -> @message.Message? {
           if content.is_empty() {
             return None
           }
-          // tool_call 块严格检查（宽松版在 decode_content 里把非字符串
-          // arguments 静默置空串）。
-          for block in content {
-            match block {
-              @message.ToolCallBlock(call) =>
-                if !json_arguments_is_string(obj, call.id) {
-                  return None
-                }
-              _ => ()
-            }
+          // tool_call 块严格检查：id / name / arguments 都必须是非空字符串（宽松版
+          // 在 decode_content 里把缺失或非字符串的字段静默置空串）。按位置查原始
+          // JSON，不按 id 匹配（m-7：同 id 两块只查第一块会漏）。
+          if !json_tool_calls_valid(obj) {
+            return None
           }
           Some(
             @message.AssistantMsg({
@@ -763,21 +758,35 @@ pub fn decode_message_strict(json : Json) -> @message.Message? {
 }
 
 ///|
-/// content 数组里 id 为 `call_id` 的 tool_call 块，其 arguments 是否为字符串。
-fn json_arguments_is_string(obj : Map[String, Json], call_id : String) -> Bool {
+/// content 数组里每个 tool_call 块，其 id / name / arguments 是否都是非空字符串
+/// （按**位置**逐块查，不按 id 匹配 —— id 本身可能是空的或重复的）。
+fn json_tool_calls_valid(obj : Map[String, Json]) -> Bool {
   match field_array(obj, "content") {
     Some(items) =>
       for item in items {
         match item {
           Object(block) =>
-            if field_string_or(block, "type", "") == "tool_call" &&
-              field_string_or(block, "id", "") == call_id {
-              return field_string(block, "arguments") is Some(_)
+            if field_string_or(block, "type", "") == "tool_call" {
+              let id_ok = match field_string(block, "id") {
+                Some(id) => !id.is_empty()
+                None => false
+              }
+              let name_ok = match field_string(block, "name") {
+                Some(name) => !name.is_empty()
+                None => false
+              }
+              let arguments_ok = match field_string(block, "arguments") {
+                Some(arguments) => !arguments.is_empty()
+                None => false
+              }
+              if !(id_ok && name_ok && arguments_ok) {
+                return false
+              }
             }
           _ => ()
         }
       }
     None => ()
   }
-  false
+  true
 }

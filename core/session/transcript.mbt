@@ -332,14 +332,16 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
     }
     let message = match action {
       "replace" | "insert_after" =>
-        // 严格解码（m-3/m-8）：未知 content type、空 content、非字符串
-        // arguments、空 tool_call_id 都拒 —— 宽松解码会静默丢块写出空消息。
+        // 严格解码（m-3/m-7/m-8）：未知 content type、空 content、tool_call 的
+        // id / name / arguments 任一为空或非字符串、空 tool_call_id 都拒 ——
+        // 宽松解码会静默丢块 / 置空字段写出坏消息。文案把全部原因列出来，真因
+        // 一定在其中（不再让「id 为空」被「toolResult 悬空」这种下游症状掩盖）。
         match decode_message_strict(obj_field(obj, "message")) {
           Some(message) => Some(message)
           None => {
             errors.push(
               where_op +
-              "message 缺失或无法严格解码（未知 content type / 空 content / 坏 tool_call）",
+              "message 缺失或无法严格解码（未知 content type / 空 content / tool_call 的 id、name、arguments 必须是非空字符串 / toolResult 的 tool_call_id 不能为空）",
             )
             continue
           }
