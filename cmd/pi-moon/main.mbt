@@ -10,6 +10,10 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "用法:\n" +
   "  pi-moon                      全屏 TUI（默认落盘，可 -c 恢复）\n" +
   "  pi-moon -p \"你的问题\"        跑一条就退出\n" +
+  "  pi-moon session get --session <file|id>\n" +
+  "                             会话 JSONL → 带 ref 的 transcript（中间态）\n" +
+  "  pi-moon session patch --session <file|id> --json '<patch>'\n" +
+  "                             追加投影（append-only）改会话，先校验完整性\n" +
   "  pi-moon --list-models          看 pi 配置里有什么 provider / model\n" +
   "  echo \"问题\" | pi-moon          从 stdin 读 prompt（不启 TUI）\n" +
   "\n" +
@@ -449,6 +453,7 @@ fn initial_state(
   system_prompt : String,
   tool_names : Array[String],
   session_id : String,
+  trace_path : String,
 ) -> @state.AgentState {
   let cwd = match @env.current_dir() {
     Some(cwd) => cwd
@@ -465,6 +470,7 @@ fn initial_state(
     llm_timeout_ms: idle_timeout_ms.to_int64(),
     session_id,
     cwd,
+    trace_path,
     trace: None,
   })
 }
@@ -502,11 +508,11 @@ async fn seed(
 ///|
 /// 会话目录：与 pi 的配置目录放在一起（`<agent dir>/sessions`）。
 fn session_directory(config : @provider.PiConfig) -> String {
-  config.agent_dir + "/sessions"
+  config.agent_dir + "/traces"
 }
 
 ///|
-/// 本次用哪份会话（与 pi 同构的两份文件）：
+/// 本次用哪份会话（traces 目录下的唯一事实来源文件）：
 ///
 /// - `--no-session` → None（不读不写）
 /// - `--session <路径或id>` → 恢复（路径直接用；id 先在 cwd 目录扫，再扫其它目录）
@@ -525,7 +531,7 @@ async fn resolve_session_paths(
       // 先当路径：给的是文件路径就直接用（老习惯不变）。
       if (@sys.exists(target) catch { _ => false }) {
         let id = @session.session_id_from_path(target)
-        return Some({ session: target, trace: target + ".trace", id, })
+        return Some({ trace: target, id, })
       }
       // 再当 id：找不到给明确错误（pi 同样拒绝静默换会话）。
       Some(@session.resolve_session_paths(config.agent_dir, cwd, target))
@@ -539,7 +545,7 @@ async fn resolve_session_paths(
         match @session.latest_session(directory) {
           Some(path) => {
             let id = @session.session_id_from_path(path)
-            Some({ session: path, trace: path + ".trace", id, })
+            Some({ trace: path, id, })
           }
           None => Some(@session.new_session_paths(config.agent_dir, cwd, @sys.now()))
         }
@@ -1052,7 +1058,7 @@ async fn run(args : CliArgs) -> Unit {
   let fallback_model = resolved_model_spec(resolved)
   let loaded = match paths {
     Some(paths) =>
-      @session.load_session(paths.session, session_id) catch {
+      @session.load_session(paths.trace, session_id) catch {
         err => {
           eprintln("[session] " + err.to_string())
           None
@@ -1194,6 +1200,10 @@ async fn run(args : CliArgs) -> Unit {
       prompt_data.system_prompt,
       active_tool_names,
       session_id,
+      match paths {
+        Some(paths) => paths.trace
+        None => ""
+      },
     ),
     table,
     fn() { @sys.now() },
@@ -1231,9 +1241,9 @@ async fn run(args : CliArgs) -> Unit {
       Some(
         match loaded {
           Some(loaded) =>
-            @session.SessionWriter::restored(paths.session, paths.trace, loaded)
+            @session.SessionWriter::restored(paths.trace, loaded)
           None =>
-            @session.SessionWriter::new(paths.session, paths.trace, session_id)
+            @session.SessionWriter::new(paths.trace, session_id)
         },
       )
     None => None
@@ -1258,7 +1268,7 @@ async fn run(args : CliArgs) -> Unit {
       }
       eprintln(
         "[session] 恢复 " +
-        paths.unwrap_or({ session: "(内存)", trace: "", id: session_id, }).session +
+        paths.unwrap_or({ trace: "(内存)", id: session_id, }).trace +
         "（" +
         loaded.messages.length().to_string() +
         " 条消息 / " +
@@ -1416,6 +1426,135 @@ async fn runtime_failure(error : String) -> Unit {
   @sys.exit_with(1)
 }
 
+// ─── session get / session patch ─────────────────────────────────────────────
+//
+// 对自身会话的查看与修改。事实来源是 traces/ 下的 JSONL；get 把它回放成
+// 带 ref 的 transcript 中间态，patch 以 ref 定位原始记录、追加投影
+// （append-only），追加前先做完整性校验，不过就不写。
+
+///|
+/// 从 `--session <路径|id>` 解析出事实来源文件。id 走 traces 目录解析。
+async fn session_file_of(
+  agent_dir : String,
+  target : String,
+) -> String raise @session.SessionError {
+  if (@sys.exists(target) catch { _ => false }) {
+    return target
+  }
+  let cwd = match @env.current_dir() {
+    Some(cwd) => cwd
+    None => "."
+  }
+  let paths = @session.resolve_session_paths(agent_dir, cwd, target)
+  paths.trace
+}
+
+///|
+/// 子命令公用的选项解析：`--session/-s <路径|id>`（必填），
+/// `--agent-dir <dir>`（id 解析用，默认 PI_CODING_AGENT_DIR 或 ~/.pi/agent）。
+async fn session_flag(
+  argv : Array[String],
+  name : String,
+) -> String raise CliError {
+  let mut index = 2
+  while index < argv.length() {
+    let arg = argv[index]
+    let (flag, inline) = match arg.find("=") {
+      Some(at) => (arg[:at].to_owned(), Some(arg[at + 1:].to_owned()))
+      None => (arg, None)
+    }
+    if flag == name {
+      match inline {
+        Some(value) => return value
+        None => {
+          if index + 1 >= argv.length() {
+            raise MissingValue(flag~)
+          }
+          return argv[index + 1]
+        }
+      }
+    }
+    index = index + 1
+  }
+  raise MissingValue(flag=name)
+}
+
+///|
+async fn session_agent_dir(argv : Array[String]) -> String {
+  let explicit = session_flag(argv, "--agent-dir") catch { _ => "" }
+  if !explicit.is_empty() {
+    return explicit
+  }
+  let env = @env.get_env_vars()
+  match env.get("PI_CODING_AGENT_DIR") {
+    Some(dir) => dir
+    None =>
+      match env.get("HOME") {
+        Some(home) => home + "/.pi/agent"
+        None => "~/.pi/agent"
+      }
+  }
+}
+
+///|
+/// `pi-moon session get --session <file|id>`
+///
+/// 把事实来源 JSONL 回放成 transcript（中间态，每条带 ref）打到 stdout。
+async fn session_get(argv : Array[String]) -> Unit raise {
+  let target = session_flag(argv, "--session") catch {
+    _ => {
+      usage_failure("session get 需要 --session <file|id>")
+      return
+    }
+  }
+  let path = session_file_of(session_agent_dir(argv), target)
+  let file = match @session.read_transcript(path) {
+    Some(file) => file
+    None => {
+      runtime_failure("会话文件不存在或不可读: " + path)
+      return
+    }
+  }
+  println(@session.transcript_json(file).stringify())
+}
+
+///|
+/// `pi-moon session patch --session <file|id> --json '<patch>'`
+///
+/// patch 形状：{"target":{"line":N},"action":"replace|delete|insert_after",
+/// "message":{…},"by":"agent","reason":"…"}。追加投影前先校验完整性，
+/// 校验不过文件不动，错误清单打到 stderr、退出码非零。
+async fn session_patch(argv : Array[String]) -> Unit raise {
+  let target = session_flag(argv, "--session") catch {
+    _ => {
+      usage_failure("session patch 需要 --session <file|id>")
+      return
+    }
+  }
+  let patch_text = session_flag(argv, "--json") catch {
+    _ => {
+      usage_failure("session patch 需要 --json '<patch>'")
+      return
+    }
+  }
+  let patch = @json.parse(patch_text) catch {
+    _ => {
+      runtime_failure("--json 不是合法 JSON")
+      return
+    }
+  }
+  let path = session_file_of(session_agent_dir(argv), target)
+  let outcome = @session.apply_patch(path, patch)
+  if outcome.ok {
+    println(@session.patch_outcome_json(outcome).stringify())
+  } else {
+    for error in outcome.errors {
+      eprintln("error: " + error)
+    }
+    @sys.exit_with(1)
+  }
+}
+
 ///|
 /// 不依赖方法解析，按变体取文案（suberror 的 `to_string` 在 `Error` 上会被
 /// 当成 Debug 打印成限定名）。
@@ -1430,6 +1569,28 @@ fn cli_error_text(err : CliError) -> String {
 ///|
 async fn main {
   let argv = @sys.cli_args()
+  // 子命令：`pi-moon session get` / `pi-moon session patch`。
+  // 模型在 bash 里用注入的 $PI_MOON_SESSION 对自己运行这两条。
+  if argv.length() >= 2 && argv[0] == "session" {
+    match argv[1] {
+      "get" => {
+        session_get(argv) catch {
+          err => runtime_failure(err.to_string())
+        }
+        return
+      }
+      "patch" => {
+        session_patch(argv) catch {
+          err => runtime_failure(err.to_string())
+        }
+        return
+      }
+      _ => {
+        usage_failure("unknown subcommand: session " + argv[1])
+        return
+      }
+    }
+  }
   let args = parse_args(argv) catch {
     err => {
       usage_failure(cli_error_text(err))

@@ -16,6 +16,7 @@ fn loop_test_state() -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id: "s-test",
     cwd: "/tmp",
+    trace_path: "",
     trace: None,
   })
 }

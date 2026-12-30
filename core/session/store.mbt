@@ -36,13 +36,11 @@ pub(all) struct LoadedSession {
 /// 追加写句柄。游标都在这里，不放 state：它们是「盘上写到哪了」的事实，
 /// 不是 reducer 的状态。
 ///
-/// 文件布局与 pi 同构：**sessions 文件只放会话**（header + 模型变更 + 消息 +
-/// 压缩），**traces 文件放轨迹**（装载段 + add/close）。同一个会话两份文件同名
-/// 不同目录（见 `SessionPaths`）。
+/// 布局：**只有一份文件** —— `traces/--<cwd>--/<时间戳>_<id>.jsonl`，
+/// 它是会话的唯一事实来源（header + 装载段 + 轨迹 add/close + 消息 + 压缩 +
+/// 投影）。旧的 sessions/ + traces/ 两份文件布局已删（pi 会话兼容一并去除）。
 pub(all) struct SessionWriter {
-  /// 会话文件（sessions/--<cwd>--/<时间戳>_<id>.jsonl）。
-  path : String
-  /// 轨迹文件（traces/--<cwd>--/<时间戳>_<id>.jsonl）。
+  /// 轨迹文件（事实来源，唯一一份）。
   trace_path : String
   /// 会话 id（header 里写的就是它）。
   session_id : String
@@ -56,21 +54,19 @@ pub(all) struct SessionWriter {
   /// 轨迹侧游标（add 过的最大 seq）与未闭合节点。
   node_cursor : Int32
   open_nodes : @ihm.HashMap[String, Bool]
-  /// prompt.init / tools.changed 是否已经写过（轨迹侧）。
+  /// prompt.init / tools.changed 是否已经写过。
   trace_prompt_written : Bool
   trace_tools_key : String
-  /// 轨迹侧的模型游标（model.init 记在轨迹里，与 pi 的 trace 文件一致）。
+  /// 模型游标。
   trace_model_key : String
 }
 
 ///|
 pub fn SessionWriter::new(
-  path : String,
   trace_path : String,
   session_id : String,
 ) -> SessionWriter {
   {
-    path,
     trace_path,
     session_id,
     header_written: false,
@@ -88,7 +84,6 @@ pub fn SessionWriter::new(
 ///|
 /// 接上一个已有会话继续写：游标从文件里读到的位置开始，避免重写历史。
 pub fn SessionWriter::restored(
-  path : String,
   trace_path : String,
   loaded : LoadedSession,
 ) -> SessionWriter {
@@ -103,7 +98,6 @@ pub fn SessionWriter::restored(
     }
   }
   {
-    path,
     trace_path,
     session_id: loaded.session_id,
     // 恢复旧文件：header 已经在盘上，不重写。
@@ -215,19 +209,25 @@ fn session_header(session_id : String, cwd : String, ms : Int64) -> String {
 }
 
 ///|
-/// 把「还没落盘的部分」追加进两份文件，返回新的 `TracePersisted` 游标。
+/// 把「还没落盘的部分」追加进轨迹文件（唯一事实来源），返回新的
+/// `TracePersisted` 游标。
 ///
 /// 写入前会按需建父目录。重复调用是安全的：没有新内容就一行也不写。
+/// **append-only**：历史行永不重写；会话内容的覆盖靠 `project` 投影记录。
 pub async fn SessionWriter::flush(
   self : SessionWriter,
   state : @state.AgentState,
 ) -> (SessionWriter, Int32) {
-  // ── 会话侧：header / model.init / message / compact ──
   let lines : Array[String] = []
   let mut header_written = self.header_written
   let mut model_key = self.model_key
+  let mut trace_model_key = self.trace_model_key
   let mut message_cursor = self.message_cursor
   let mut compaction_epoch = self.compaction_epoch
+  let mut node_cursor = self.node_cursor
+  let mut open_nodes = self.open_nodes
+  let mut trace_prompt_written = self.trace_prompt_written
+  let mut trace_tools_key = self.trace_tools_key
   if !header_written {
     lines.push(session_header(self.session_id, state.cwd, now_unix_ms()))
     header_written = true
@@ -251,32 +251,16 @@ pub async fn SessionWriter::flush(
     lines.push(message_record(state.messages[message_cursor]))
     message_cursor = message_cursor + 1
   }
-  let next : SessionWriter = {
-    ..self,
-    header_written,
-    message_cursor,
-    model_key,
-    compaction_epoch,
-  }
-  if !lines.is_empty() {
-    append_file(self.path, lines)
-  }
-  // ── 轨迹侧：prompt.init / tools.changed / model.init / add / close ──
-  let trace_lines : Array[String] = []
-  let mut node_cursor = self.node_cursor
-  let mut open_nodes = self.open_nodes
-  let mut trace_prompt_written = self.trace_prompt_written
-  let mut trace_tools_key = self.trace_tools_key
-  let mut trace_model_key = self.trace_model_key
+  // 装载段：prompt.init / tools.changed / model.init。
   if state.prompt.seeded {
     if !trace_prompt_written {
-      trace_lines.push(encode_prompt_init(state.prompt).stringify())
+      lines.push(encode_prompt_init(state.prompt).stringify())
       trace_prompt_written = true
       trace_tools_key = tools_key_of(state.prompt.tools)
     } else {
       let key = tools_key_of(state.prompt.tools)
       if key != trace_tools_key {
-        trace_lines.push(encode_tools_changed(state.prompt.tools).stringify())
+        lines.push(encode_tools_changed(state.prompt.tools).stringify())
         trace_tools_key = key
       }
     }
@@ -284,7 +268,7 @@ pub async fn SessionWriter::flush(
   if state.model.seeded {
     let key = model_key_of_state(state.model)
     if key != trace_model_key {
-      trace_lines.push(encode_model_init(state.model).stringify())
+      lines.push(encode_model_init(state.model).stringify())
       trace_model_key = key
     }
   }
@@ -294,30 +278,34 @@ pub async fn SessionWriter::flush(
       Some(node) => {
         let seq = @trace.node_seq(node.id)
         if seq > node_cursor {
-          trace_lines.push(add_record(node, seq))
+          lines.push(add_record(node, seq))
           if node.status == @trace.Pending || node.ended_at is None {
             open_nodes = open_nodes.insert(id, true)
           }
           node_cursor = seq
         } else if open_nodes.contains(id) &&
           (node.status != @trace.Pending || node.ended_at is Some(_)) {
-          trace_lines.push(close_record(node))
+          lines.push(close_record(node))
           open_nodes = open_nodes.remove(id)
         }
       }
       None => ()
     }
   }
-  let next = {
-    ..next,
+  let next : SessionWriter = {
+    ..self,
+    header_written,
+    message_cursor,
+    model_key,
+    compaction_epoch,
     node_cursor,
     open_nodes,
     trace_prompt_written,
     trace_tools_key,
     trace_model_key,
   }
-  if !trace_lines.is_empty() {
-    append_file(self.trace_path, trace_lines)
+  if !lines.is_empty() {
+    append_file(self.trace_path, lines)
   }
   (next, node_cursor)
 }
@@ -329,7 +317,9 @@ fn now_unix_ms() -> Int64 {
 }
 
 ///|
-/// 追加写一个文件（按需建父目录）。
+/// 追加写一个文件（按需建父目录）。若文件已有内容但不以换行结尾
+/// （比如外部写入的最后一行没带换行），先补一个换行再追加，
+/// 避免把新记录粘到旧行上。
 async fn append_file(
   path : String,
   lines : Array[String],
@@ -340,7 +330,16 @@ async fn append_file(
       err => raise SessionError::Write(path~, message=err.to_string())
     }
   }
-  let text = lines.join("\n") + "\n"
+  let mut prefix = ""
+  if (@sys.exists(path) catch { _ => false }) {
+    let existing = @sys.read_text_lossy(path) catch {
+      _ => ""
+    }
+    if !existing.is_empty() && !existing.has_suffix("\n") {
+      prefix = "\n"
+    }
+  }
+  let text = prefix + lines.join("\n") + "\n"
   @sys.write_text(path, text, append=true) catch {
     err => raise SessionError::Write(path~, message=err.to_string())
   }
@@ -372,23 +371,87 @@ pub fn SessionError::to_string(self : SessionError) -> String {
 }
 
 // ─── 回放 ────────────────────────────────────────────────────────────────────
+///|
+/// 一条对话消息在事实来源文件里的引用（`ref`）。
+///
+/// transcript 是**中间态**：每条消息都指回 JSONL 的具体一行，投影（patch）
+/// 靠它定位原始记录 —— 原始行永不改写，覆盖只是往文件追加投影。
+pub(all) struct MessageRef {
+  /// 记录所在的 1-based 行号。
+  line : Int
+  /// 记录种类："message"（普通消息行）/" compact"（压缩记录携带的整份历史）/
+  /// "project"（投影插入的合成消息）。
+  op : String
+  /// 来自 compact 记录时，消息在数组里的下标；其它 -1。
+  index : Int
+} derive(Eq, Debug)
 
 ///|
-/// 读一个会话文件。文件不存在 / 空文件返回 None（当新会话）。
-///
-/// 坏行跳过：崩溃时最后一行可能是截断的 JSON。
-fn replay_line(
-  line : String,
-  messages : Array[@message.Message],
-  trace : Ref[@trace.TraceTree],
-  prompt : Ref[@action.PromptInitData?],
-  tools : Ref[Array[@action.PromptToolDefinition]?],
-  model : Ref[@action.ModelSpec?],
-  persisted_seq : Ref[Int32],
-  saw_record : Ref[Bool],
-  header_id : Ref[String?],
-  header_cwd : Ref[String?],
-) -> Unit {
+/// transcript 的一个条目：消息 + ref + 投影痕迹。
+pub(all) struct TranscriptEntry {
+  ref : MessageRef
+  /// 当前生效的消息内容（被投影覆盖过的话是投影给的）。
+  mut message : @message.Message
+  /// 覆盖过本条内容的投影记录行号（原始内容仍在文件里，未删）。
+  projected_by : Array[Int]
+  /// 被投影删除的条目：不再进入交给 LLM 的 messages，但引用保留。
+  mut deleted : Bool
+} derive(Debug)
+
+///|
+/// 投影记录（回放时收集，读完统一按文件顺序应用）。
+pub(all) struct ProjectRecord {
+  /// 本条投影记录所在的行号。
+  line : Int
+  /// 目标记录的行号。
+  target_line : Int
+  /// replace | delete | insert_after。
+  action : String
+  /// replace / insert_after 携带的新消息。
+  message : @message.Message?
+  ts : Int64
+  by : String
+  reason : String
+} derive(Debug)
+
+///|
+/// 回放累积器。字段都可变（回放是逐行的命令式过程）。
+struct ReplayAcc {
+  mut trace : @trace.TraceTree
+  mut prompt : @action.PromptInitData?
+  mut tools : Array[@action.PromptToolDefinition]?
+  mut model : @action.ModelSpec?
+  mut persisted_seq : Int32
+  mut saw_record : Bool
+  mut header_id : String?
+  mut header_cwd : String?
+  /// 投影前的原始消息序列与它们的 ref（两条数组按下标对齐）。
+  messages : Array[@message.Message]
+  refs : Array[MessageRef]
+  projects : Array[ProjectRecord]
+}
+
+///|
+fn replay_acc_new(session_id : String) -> ReplayAcc {
+  {
+    trace: @trace.create_trace_tree(session_id),
+    prompt: None,
+    tools: None,
+    model: None,
+    persisted_seq: 0,
+    saw_record: false,
+    header_id: None,
+    header_cwd: None,
+    messages: [],
+    refs: [],
+    projects: [],
+  }
+}
+
+///|
+/// 回放一行。`line_no` 是这一行在文件里的 1-based 行号（ref 用）。
+/// 坏行（截断的半行、不认识的 op）直接跳过。
+fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
   let line = line.trim()
   if line.is_empty() {
     return
@@ -398,16 +461,16 @@ fn replay_line(
     Object(obj) => obj
     _ => return
   }
-  saw_record.val = true
-  // pi 形状的 header 行：记录 id / cwd，但不作为任何 op 处理。
+  acc.saw_record = true
+  // header 行（"type":"session"）：记录 id / cwd，不作为任何 op 处理。
   if field_string_or(obj, "type", "") == "session" {
     let id = field_string_or(obj, "id", "")
     if !id.is_empty() {
-      header_id.val = Some(id)
+      acc.header_id = Some(id)
     }
     let cwd = field_string_or(obj, "cwd", "")
     if !cwd.is_empty() {
-      header_cwd.val = Some(cwd)
+      acc.header_cwd = Some(cwd)
     }
   }
   match field_string_or(obj, "op", "") {
@@ -415,9 +478,9 @@ fn replay_line(
       let seq = field_int(obj, "seq").unwrap_or(0)
       match decode_node(obj_field(obj, "node")) {
         Some(node) => {
-          trace.val = @trace.restore_node(trace.val, node, seq)
-          if seq > persisted_seq.val {
-            persisted_seq.val = seq
+          acc.trace = @trace.restore_node(acc.trace, node, seq)
+          if seq > acc.persisted_seq {
+            acc.persisted_seq = seq
           }
         }
         None => ()
@@ -432,114 +495,188 @@ fn replay_line(
       }
       let ended_at = field_int64(obj, "ended_at")
       if !id.is_empty() {
-        trace.val = @trace.patch_node(trace.val, id, status?, ended_at?)
+        acc.trace = @trace.patch_node(acc.trace, id, status?, ended_at?)
       }
     }
     "message" =>
       match decode_message(obj_field(obj, "message")) {
-        Some(message) => messages.push(message)
+        Some(message) => {
+          acc.messages.push(message)
+          acc.refs.push({ line: line_no, op: "message", index: -1 })
+        }
         None => ()
       }
-    "prompt.init" => prompt.val = decode_prompt_init(json)
-    "tools.changed" => tools.val = decode_tools_changed(json)
-    "model.init" => model.val = decode_model_init(json)
+    "prompt.init" => acc.prompt = decode_prompt_init(json)
+    "tools.changed" => acc.tools = decode_tools_changed(json)
+    "model.init" => acc.model = decode_model_init(json)
     // 压缩记录：整份替换历史（之前的 message 记录作废）。
     "compact" =>
       match decode_compaction(json) {
         Some(replaced) => {
-          messages.clear()
+          acc.messages.clear()
+          acc.refs.clear()
+          let mut index = 0
           for message in replaced {
-            messages.push(message)
+            acc.messages.push(message)
+            acc.refs.push({ line: line_no, op: "compact", index })
+            index = index + 1
           }
         }
         None => ()
       }
+    // 投影记录：append-only 的覆盖语义。只收集，读完统一应用。
+    "project" => {
+      let target = field_object(obj, "target")
+      let target_line = match target {
+        Some(target) => field_int(target, "line").unwrap_or(-1)
+        None => -1
+      }
+      let action = field_string_or(obj, "action", "")
+      if target_line <= 0 {
+        return
+      }
+      let message = match action {
+        "replace" | "insert_after" =>
+          match decode_message(obj_field(obj, "message")) {
+            Some(message) => Some(message)
+            None => return
+          }
+        _ => None
+      }
+      acc.projects.push({
+        line: line_no,
+        target_line,
+        action,
+        message,
+        ts: field_int64(obj, "ts").unwrap_or(0L),
+        by: field_string_or(obj, "by", ""),
+        reason: field_string_or(obj, "reason", ""),
+      })
+    }
     _ => ()
   }
 }
 
 ///|
+/// 回放完一份文件：统一应用投影（按文件顺序），得到 transcript 条目。
+///
+/// 投影语义：
+/// - `replace`：目标条目的消息换成投影给的（`projected_by` 记下投影行号）；
+/// - `delete`：目标条目标记删除（不再进 messages，引用保留）；
+/// - `insert_after`：在目标条目后面插一条合成条目（ref 指向投影行自己）。
+///
+/// 目标行不存在 / 目标已被删除时投影被跳过 —— 与坏行同口径：不炸，只忽略。
+fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
+  let entries : Array[TranscriptEntry] = []
+  for index in 0..<acc.messages.length() {
+    entries.push({
+      ref: acc.refs[index],
+      message: acc.messages[index],
+      projected_by: [],
+      deleted: false,
+    })
+  }
+  for project in acc.projects {
+    // 目标条目在 entries 里的位置：按 ref.line 找（compact 恢复的一批共享同一行）。
+    let mut at = -1
+    for index in 0..<entries.length() {
+      if entries[index].ref.line == project.target_line {
+        at = index
+        break
+      }
+    }
+    if at < 0 {
+      continue
+    }
+    match project.action {
+      "replace" =>
+        match project.message {
+          Some(message) => {
+            let entry = entries[at]
+            if !entry.deleted {
+              entry.message = message
+              entry.projected_by.push(project.line)
+            }
+          }
+          None => ()
+        }
+      "delete" => entries[at].deleted = true
+      "insert_after" =>
+        match project.message {
+          Some(message) =>
+            entries.insert(
+              at + 1,
+              {
+                ref: { line: project.line, op: "project", index: -1 },
+                message,
+                projected_by: [],
+                deleted: false,
+              },
+            )
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  entries
+}
+
+///|
+/// transcript 条目 → 交给 LLM 的 messages（删掉被投影删除的条目）。
+pub fn entries_messages(entries : Array[TranscriptEntry]) -> Array[@message.Message] {
+  let out : Array[@message.Message] = []
+  for entry in entries {
+    if !entry.deleted {
+      out.push(entry.message)
+    }
+  }
+  out
+}
+
+///|
+/// 读完一份事实来源文件（含投影应用）。
+///
+/// 校验是宽松的：坏行跳过、无效投影跳过 —— 回放永远能给出「目前为止最好的
+/// 会话」。完整性校验（patch 之后能不能安全交给 LLM）在 `transcript.mbt` 里
+/// 单独做，那里才需要严格。
+fn replay_file(text : String, session_id : String) -> ReplayAcc {
+  let acc = replay_acc_new(session_id)
+  let mut line_no = 0
+  for line in text.split("\n") {
+    line_no = line_no + 1
+    replay_line(line.to_owned(), line_no, acc)
+  }
+  acc
+}
+
+///|
+/// 读一个会话文件（traces 目录下的 JSONL，唯一事实来源）。
+/// 文件不存在 / 空文件返回 None（当新会话）。
 pub async fn load_session(path : String, session_id : String) -> LoadedSession? {
   let exists = @sys.exists(path) catch { _ => false }
   if !exists {
     return None
   }
-  // 轨迹在同名兄弟文件里（sessions/--cwd--/X.jsonl <-> traces/--cwd--/X.jsonl）。
-  // 旧格式（轨迹混在会话文件里）没有这个文件，读不到就当没有 —— 回放逻辑对
-  // 两种布局都成立：先读轨迹（add/close/装载段），再读会话（header/消息）。
-  let trace_path = path + ".trace"
   let text = @sys.read_text_lossy(path) catch { _ => return None }
-  let messages : Array[@message.Message] = []
-  let trace = @trace.create_trace_tree(session_id)
-  let prompt : @action.PromptInitData? = None
-  let tools : Array[@action.PromptToolDefinition]? = None
-  let model : @action.ModelSpec? = None
-  let persisted_seq : Int32 = 0
-  let saw_record = false
-  // header 行（pi 形状的 "type":"session"）里的 id / cwd。
-  let header_id : String? = None
-  let header_cwd : String? = None
-  let trace_ref : Ref[@trace.TraceTree] = Ref(trace)
-  let prompt_ref : Ref[@action.PromptInitData?] = Ref(prompt)
-  let tools_ref : Ref[Array[@action.PromptToolDefinition]?] = Ref(tools)
-  let model_ref : Ref[@action.ModelSpec?] = Ref(model)
-  let seq_ref : Ref[Int32] = Ref(persisted_seq)
-  let saw_ref : Ref[Bool] = Ref(saw_record)
-  let hid_ref : Ref[String?] = Ref(header_id)
-  let hcw_ref : Ref[String?] = Ref(header_cwd)
-  let trace_exists = @sys.exists(trace_path) catch { _ => false }
-  if trace_exists {
-    let trace_text = @sys.read_text_lossy(trace_path) catch { _ => return None }
-    for line in trace_text.split("\n") {
-      replay_line(
-        line.to_owned(),
-        messages,
-        trace_ref,
-        prompt_ref,
-        tools_ref,
-        model_ref,
-        seq_ref,
-        saw_ref,
-        hid_ref,
-        hcw_ref,
-      )
-    }
-  }
-  for line in text.split("\n") {
-    replay_line(
-      line.to_owned(),
-      messages,
-      trace_ref,
-      prompt_ref,
-      tools_ref,
-      model_ref,
-      seq_ref,
-      saw_ref,
-      hid_ref,
-      hcw_ref,
-    )
-  }
-  if !saw_ref.val {
+  let acc = replay_file(text, session_id)
+  if !acc.saw_record {
     return None
   }
+  let entries = apply_projects(acc)
   Some({
-    messages,
-    trace: @trace.recompute_tip(trace_ref.val),
-    prompt: prompt_ref.val,
-    tools: tools_ref.val,
-    model: model_ref.val,
-    persisted_seq: seq_ref.val,
-    // pi 形状的 header（"type":"session"）与本项目旧的装载段都在文件头部：
-    // 有 header 就用它的 id / cwd，没有（旧文件）回退调用方传进来的 id。
-    session_id: match hid_ref.val {
+    messages: entries_messages(entries),
+    trace: @trace.recompute_tip(acc.trace),
+    prompt: acc.prompt,
+    tools: acc.tools,
+    model: acc.model,
+    persisted_seq: acc.persisted_seq,
+    session_id: match acc.header_id {
       Some(id) => id
       None => session_id
     },
-    cwd: hcw_ref.val.unwrap_or(""),
+    cwd: acc.header_cwd.unwrap_or(""),
   })
 }
-
-///|
 /// 目录里最新的一个会话文件（`--continue` 用）。
 ///
 /// 文件名以毫秒时间戳开头，所以字典序 = 时间序。
@@ -735,24 +872,23 @@ pub fn new_session_id(now_ms : Int64) -> String {
 }
 
 ///|
-/// sessions / traces 的目录布局（与 pi 同构）：
+/// 会话文件的目录布局：**只有 traces 一份** ——
 ///
 /// ```text
 /// <agent dir>/
-///   sessions/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl   会话：header + 消息
-///   traces/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl     轨迹：装载段 + add/close + compact
+///   traces/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl     唯一事实来源
 /// ```
+///
+/// 旧的 sessions/ + traces/ 两份同构布局（pi 兼容）已删。
 pub(all) struct SessionPaths {
-  /// 会话文件。
-  session : String
-  /// 轨迹文件。
+  /// 会话文件（事实来源）。
   trace : String
-  /// 会话 id（两边文件名共用）。
+  /// 会话 id（文件名用它）。
   id : String
 } derive(Debug)
 
 ///|
-/// 新会话的两份文件路径。
+/// 新会话文件路径。
 pub fn new_session_paths(
   agent_dir : String,
   cwd : String,
@@ -761,15 +897,11 @@ pub fn new_session_paths(
   let id = new_session_id(now_ms)
   let encoded = encode_cwd(cwd)
   let name = session_file_name(id, now_ms)
-  {
-    session: agent_dir + "/sessions/" + encoded + "/" + name,
-    trace: agent_dir + "/traces/" + encoded + "/" + name,
-    id,
-  }
+  { trace: agent_dir + "/traces/" + encoded + "/" + name, id, }
 }
 
 ///|
-/// 已知 id（或路径）时找两份文件：先按 id 扫 cwd 对应目录，再退到其它 cwd 目录
+/// 已知 id（或路径）时找文件：先按 id 扫 cwd 对应目录，再退到其它 cwd 目录
 /// 扫一遍（会话可能是在别的目录里建的）。都找不到时用 cwd 目录拼新形状。
 pub async fn resolve_session_paths(
   agent_dir : String,
@@ -777,21 +909,20 @@ pub async fn resolve_session_paths(
   id : String,
 ) -> SessionPaths raise SessionError {
   let encoded = encode_cwd(cwd)
-  let sessions_root = agent_dir + "/sessions"
   let traces_root = agent_dir + "/traces"
-  let session_file = match
-    (find_file_by_id(sessions_root + "/" + encoded, id) catch { _ => None }) {
+  let trace_file = match
+    (find_file_by_id(traces_root + "/" + encoded, id) catch { _ => None }) {
     Some(path) => Some(path)
     None => {
       // cwd 目录里没有：扫其它 --<cwd>-- 目录（找不到要出声，见 load 侧）。
-      let entries = @sys.readdir(sessions_root) catch {
+      let entries = @sys.readdir(traces_root) catch {
         _ => []
       }
       let mut hit : String? = None
       for directory in entries {
         if directory.has_prefix("--") && directory.has_suffix("--") {
           match
-            (find_file_by_id(sessions_root + "/" + directory, id) catch {
+            (find_file_by_id(traces_root + "/" + directory, id) catch {
               _ => None
             }) {
             Some(path) => {
@@ -805,18 +936,10 @@ pub async fn resolve_session_paths(
       hit
     }
   }
-  match session_file {
-    Some(path) => {
-      let name = match path.rev_find("/") {
-        Some(index) => path[index + 1:].to_owned()
-        None => path
-      }
-      { session: path, trace: traces_root + "/" + encoded + "/" + name, id, }
-    }
+  match trace_file {
+    Some(path) => { trace: path, id, }
     None =>
-      // 两处都没有：给个明确的错（调用方决定是报错还是当新会话）。
-      // 但 `--session <路径>` 的用法不在这里拦 —— 调用方传的是路径时 id 会是
-      // 文件名里的 id，找不到就报错是对的。
+      // 没有就报错（调用方决定是报错还是当新会话）。
       raise SessionError::NotFound(id~)
   }
 }

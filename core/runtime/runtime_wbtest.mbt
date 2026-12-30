@@ -16,6 +16,7 @@ fn runtime_test_state() -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id: "s-rt",
     cwd: "/tmp",
+    trace_path: "",
     trace: None,
   })
 }
@@ -424,6 +425,7 @@ async test "轮数上限：撞上限收工，树上留 stop 节点" {
     llm_timeout_ms: 120000L,
     session_id: "s-cap",
     cwd: "/tmp",
+    trace_path: "",
     trace: None,
   })
   let agent = Agent::new(state, table, runtime_test_clock())

@@ -37,13 +37,13 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 - **真实 provider**：读 pi 的 `models.json` / `auth.json` / `settings.json`，
   走 OpenAI 兼容的流式接口，token 增量逐字到达（见 [docs/provider.md](docs/provider.md)）；
 - **真实工具**：read / write / edit / bash / powershell / grep / find / ls 八个内置工具，
-  默认开启 read / bash / edit / write（与 pi 的 `DEFAULT_TOOL_NAMES` 一致），
+  默认只开 bash 一个工具（读文件 / 改文件 / 改会话都走 bash；会话的查看与修改用注入的 `PI_MOON_SESSION` 路径 + `pi-moon session get` / `session patch`），
   `settings.json` 的 `defaultTools` 支持 `+name` / `-name`（见 [docs/tools.md](docs/tools.md)）；
 - **流式工具输出**：shell 命令边跑边读，`ToolProgress` 每 100ms 回到环上；
   `--show-tool-progress` 能在 stderr 直接看到中间输出；
 - **会话落盘 / 恢复**：与 pi 同构的双文件布局 ——
-  `sessions/--<cwd>--/<ISO 时间戳>_<UUIDv7>.jsonl`（header + 消息）与
-  `traces/--<cwd>--/<同名>.jsonl`（装载段 + add/close 轨迹）；退出提示
+  `traces/--<cwd>--/<ISO 时间戳>_<UUIDv7>.jsonl`（唯一事实来源：header + 消息 +
+  装载段 + add/close 轨迹 + 投影）；退出提示
   `To resume this session: pi-moon --session <id>`，`-s` / `-c` / `--session <id>` 恢复
   （见 [docs/session.md](docs/session.md)）；
 - **会话中途换工具**：`tools.changed` 只改当前集，下一次请求追加一条声明消息

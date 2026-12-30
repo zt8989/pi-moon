@@ -4,33 +4,33 @@
 // 跑完就删。
 
 ///|
-test "默认开启集合与 pi 的 DEFAULT_TOOL_NAMES 一致" {
-  assert_eq(resolve_tool_selection(None).join(","), "read,bash,edit,write")
-  // 空数组也走默认（pi 的 resolveDefaultTools 同一条分支）。
-  assert_eq(resolve_tool_selection(Some([])).join(","), "read,bash,edit,write")
+test "默认开启集合：只有 bash" {
+  assert_eq(resolve_tool_selection(None).join(","), "bash")
+  // 空数组也走默认。
+  assert_eq(resolve_tool_selection(Some([])).join(","), "bash")
 }
 
 ///|
 test "defaultTools：带前缀的增删、不带前缀的替换" {
-  // 只有 +/− → 在默认集合上打补丁。
+  // 只有 +/− → 在默认集合上打补丁。bash 是唯一内置名字，-bash 之后只剩外部名字。
   assert_eq(
-    resolve_tool_selection(Some(["-read", "+grep"])).join(","),
-    "bash,edit,write,grep",
+    resolve_tool_selection(Some(["+grep"])).join(","),
+    "bash,grep",
   )
-  // 出现 plain → 整份替换，+/− 再打补丁。
+  // 出现 plain → 整份替换，+/− 再打补丁（未知名字保留在清单里，只是没有定义）。
   assert_eq(
     resolve_tool_selection(Some(["read", "ls", "+grep", "-ls"])).join(","),
     "read,grep",
   )
   // 重复的 + 不产生重复项。
   assert_eq(
-    resolve_tool_selection(Some(["read", "+grep", "+grep"])).join(","),
-    "read,grep",
+    resolve_tool_selection(Some(["bash", "+grep", "+grep"])).join(","),
+    "bash,grep",
   )
-  // 未知名字不报错也不剔除（pi 的行为：那个工具不存在，于是没开成）。
+  // 未知名字不报错也不剔除。
   let names = resolve_tool_selection(Some(["read", "not-a-tool"]))
   assert_eq(names.join(","), "read,not-a-tool")
-  assert_eq(definitions_for(names).length(), 1)
+  assert_eq(definitions_for(names).length(), 0)
 }
 
 ///|
@@ -42,8 +42,8 @@ test "exclude_tools 从选择里去掉名字" {
 }
 
 ///|
-test "八个内置工具都有定义，schema 是合法 JSON" {
-  assert_eq(builtin_tool_names.length(), 8)
+test "内置工具只有 bash，schema 是合法 JSON" {
+  assert_eq(builtin_tool_names.length(), 1)
   for name in builtin_tool_names {
     let definition = match builtin_tool_definition(name) {
       Some(definition) => definition

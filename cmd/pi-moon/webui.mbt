@@ -219,7 +219,14 @@ async fn web_handle(
   }
   if method == "GET" && path == "/api/sessions" {
     let list = match paths {
-      Some(paths) => web_session_list(paths.session)
+      // 侧栏列 traces 目录里当前 cwd 的会话清单。
+      Some(paths) => {
+        let dir = match paths.trace.rev_find("/") {
+          Some(index) => paths.trace[:index].to_owned()
+          None => "."
+        }
+        web_session_list(dir)
+      }
       None => "[]"
     }
     conn.send_response(200, "OK", extra_headers={
@@ -326,7 +333,7 @@ async fn web_handle(
         let new_id = @session.new_session_id(@sys.now())
         agent.enqueue(@action.ConversationReset({ session_id: Some(new_id), }))
         writer.val = Some(
-          @session.SessionWriter::new(paths.session, paths.trace, new_id),
+          @session.SessionWriter::new(paths.trace, new_id),
         )
         web_json_msg(conn, "{\"ok\":true,\"id\":" + web_q(new_id) + "}")
       }

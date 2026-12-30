@@ -1220,6 +1220,7 @@ pub fn transition(
         llm_timeout_ms: state.llm_timeout_ms,
         session_id: data.trace.session_id,
         cwd: state.cwd,
+        trace_path: state.trace_path,
         trace: Some(@trace.recompute_tip(data.trace)),
       })
       let restored = {
@@ -1284,6 +1285,7 @@ pub fn transition(
         llm_timeout_ms: state.llm_timeout_ms,
         session_id,
         cwd: state.cwd,
+        trace_path: state.trace_path,
         trace: None,
       }
       let fresh = @state.create_initial_state(options)

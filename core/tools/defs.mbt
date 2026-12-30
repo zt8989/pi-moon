@@ -9,21 +9,16 @@
 // 按 `resolveDefaultTools()` 的规则改写（见 `resolve_tool_selection`）。
 
 ///|
-/// 官方工具名（与 pi 的 `ToolName` 同一套拼写）。顺序与 pi 的
-/// `BUILTIN_TOOL_NAMES` 一致：先四个基本工具，再 powershell / grep / find / ls。
-pub let builtin_tool_names : Array[String] = [
-  "read", "write", "edit", "bash", "powershell", "grep", "find", "ls",
-]
+/// 官方工具名。pi-moon 的工具面**只开 bash 一个**：读文件、改文件、改会话
+/// 都走 bash（会话自身的查看 / 修改靠注入的 `PI_MOON_SESSION` 路径 +
+/// `pi-moon get` / `pi-moon patch` 子命令，见 `core/session/transcript.mbt`）。
+/// 执行侧仍保留其它名字的实现（远程工具注册表可能用到），但不再暴露给模型。
+pub let builtin_tool_names : Array[String] = ["bash"]
 
 ///|
-/// pi 的默认开启集合：`DEFAULT_TOOL_NAMES = ["read", "bash", "edit", "write"]`。
-///
-/// 注意顺序：pi 的默认值是 `["read","bash","edit","write"]`，与
-/// `BUILTIN_TOOL_NAMES` 的前四个（read / write / edit / bash）不同。声明顺序按
-/// 用户可见的那一份，避免「默认清单」与「全部清单」混为一谈。
-pub let pi_default_tool_names : Array[String] = [
-  "read", "bash", "edit", "write",
-]
+/// 默认开启集合：只有 bash。`resolve_tool_selection()` 的增删补丁语义照旧，
+/// 但没有别的内置名字可加了 —— 写 `-bash` 之外的选择都会被静默忽略。
+pub let pi_default_tool_names : Array[String] = ["bash"]
 
 ///|
 /// 与 pi 的 `resolveDefaultTools()` 逐条一致：

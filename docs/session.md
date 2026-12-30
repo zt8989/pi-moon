@@ -4,25 +4,24 @@
 **messages / 轨迹树 / prompt / model** 原样装回去。没有它，`pi-moon` 每次
 `-p` 都是一次性的；有了它，才有了「上次聊到哪了」。
 
-## 盘上布局（与 pi / ela 同构）
+## 盘上布局：只有一份文件，trace 即事实来源
 
-同一个会话**两份文件**同名不同目录：
+pi 的会话兼容布局（sessions/ + traces/ 两份同构文件）已删：同一个会话
+**只有一份文件**，在 traces/ 目录下，它是唯一的事实来源 ——
 
 ```text
 <agent dir>/                                    （~/.pi/agent，与 pi 同址）
-  sessions/
-    --<cwd 编码>--/                             C:\Users\me\proj → --C--Users-me-proj--
-      2026-10-25T05-42-16-901Z_<UUIDv7>.jsonl   会话：header + 模型变更 + 消息 + 压缩
   traces/
-    --<cwd 编码>--/
-      2026-10-25T05-42-16-901Z_<UUIDv7>.jsonl   轨迹：装载段 + add/close
+    --<cwd 编码>--/                             C:\Users\me\proj → --C--Users-me-proj--
+      2026-10-25T05-42-16-901Z_<UUIDv7>.jsonl   header + 装载段 + 轨迹 + 消息 + 压缩 + 投影
 ```
 
 - **cwd 编码**：`/`、\、`:`、空格全换成 `-`，与 pi 的 `encodeCwd` 同一规则；
-- **文件名**：`<ISO 时间戳（`:`→`-`）>_<id>.jsonl`；id 是 UUIDv7（时间有序，与 pi 同形状，粘给 pi 的 `--session` 也能用）；
-- 轨迹不混进 sessions/：轨迹落盘频繁，混在一起「读一个会话」得先跳过一堆无关记录（ela 的同一个理由）。
+- **文件名**：`<ISO 时间戳（`:`→`-`）>_<id>.jsonl`；id 是 UUIDv7（时间有序）；
+- **append-only**：历史行永不重写。会话内容的覆盖靠投影（见下文
+  `session get` / `session patch`）。
 
-### sessions 文件里有什么
+### 文件里有什么
 
 | op / type | 内容 | 什么时候写 |
 | --- | --- | --- |
@@ -30,22 +29,55 @@
 | `model.init` | provider / model / thinking / 能力 / context window | 首次，以及模型或档位变化时 |
 | `message` | 一条对话消息（user / assistant / toolResult / system） | 消息第一次出现时 |
 | `compact` | 压缩后的**整份** messages（重置历史） | `state.compaction_epoch` 变化时 |
-
-### traces 文件里有什么
-
-| op | 内容 | 什么时候写 |
-| --- | --- | --- |
 | `prompt.init` | system prompt + **装载时**那批工具（head） | 会话第一次落盘时 |
 | `tools.changed` | **当前**工具集（中途换过才有） | 工具集第一次落盘时，以及此后每次变化时 |
-| `model.init` | 同 sessions 侧 | 同 sessions 侧 |
 | `add` | 轨迹节点的**完整**字段（带 `seq`） | 节点第一次出现时 |
 | `close` | 节点的闭合补丁（id / status / ended_at） | 之前 add 过、后来闭合时 |
+| `project` | 投影：覆盖 / 删除 / 插入某条消息 | 仅 `session patch` 追加 |
 
 轨迹用 `add` + `close` 而不是每次写整棵树：长会话里只有新节点和「刚闭合」的
 节点会产生新行。回放时先逐条 `add`，再应用 `close`，最后重算 tip
 （`@trace.recompute_tip`：按插入顺序最后一个闭合且会推进 tip 的节点）。
 
 坏行直接跳过——崩溃时最后一行可能是截断的 JSON，不影响前面的记录。
+
+## session get / session patch：模型改自己的会话
+
+pi-moon 只开 bash 一个工具，并在 bash 环境里注入本会话事实来源文件的路径
+（`PI_MOON_SESSION` / `PI_MOON_SESSION_ID`）。模型在 bash 里用两条子命令
+对自己做查看与修改：
+
+```bash
+pi-moon session get --session "$PI_MOON_SESSION"          # JSONL → transcript（中间态）
+pi-moon session patch --session "$PI_MOON_SESSION" --json '<patch>'
+```
+
+### get：带 ref 的中间态
+
+`get` 的输出**不是**最终交给 LLM 的请求体，而是中间态 transcript：每条消息
+带 `ref`（`{line, op, index}`）指回事实来源文件的具体一行，另有
+`projected_by`（哪些投影行覆盖过它）与 `deleted`（被投影删掉）。ref 是投影
+操作的定位手段 —— 没有它，覆盖就无从谈起。
+
+### patch：append-only 投影 + 先验证后落盘
+
+patch 形状：
+
+```json
+{"target":{"line":12}, "action":"replace|delete|insert_after",
+ "message":{…}, "by":"agent", "reason":"…"}
+```
+
+流程：回放 → 按 ref 定位 → **内存里模拟追加** → 完整性校验 → 全过才真正
+追加一行 `project` 记录 → 落盘后重读再验一遍。校验规则：
+
+1. 投影之后至少剩一条消息；
+2. 每条消息能「编码 → 解码」无损往返；
+3. `toolResult` 的 `tool_call_id` 必须能在它之前的 assistant 消息里找到；
+4. assistant 的每个 tool call 必须在之后有同 id 的 `toolResult` 接住。
+
+任何一条不过：文件一个字节都不动，错误清单走 stderr、退出码非零。
+历史行永不改写 —— 覆盖在回放时由投影生效，原始记录始终保留在文件里。
 
 ## 什么时候写
 
@@ -63,8 +95,8 @@ CLI 在**一个回合跑完**后 flush 一次（以及启动装载后、退出�
    │
    ▼
 SessionWriter::flush(state)
-   ├─ sessions 侧：header（没写过才写）→ model.init → compact → message
-   └─ traces 侧：prompt.init / tools.changed → model.init → add / close
+   └─ 唯一文件：header → model.init → compact → message
+              → prompt.init / tools.changed → model.init → add / close
    │
    ▼
 (新 writer, 游标) → dispatch TracePersisted(游标)
@@ -100,7 +132,7 @@ moon run cmd/pi-moon -- -s logs/today.jsonl -p "继续"
 # 按 id 恢复（退出提示给的那条命令；先在 cwd 目录扫，找不到再扫其它目录）
 pi-moon --session 01a17290-d39e-7e4f-a66a-1f3668ba612c
 
-# 恢复 sessions 目录里最新的那份
+# 恢复 traces 目录里最新的那份
 moon run cmd/pi-moon -- -c -p "刚才说到哪了？"
 
 # 多轮 TUI（/exit 退出，/continue 续跑当前回合，/resume 开会话面板）
@@ -119,7 +151,7 @@ Enter 后用 `SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体�
 stderr 会打出这一次用的是哪个文件、恢复了多少：
 
 ```text
-[session] 恢复 ~/.pi/agent/sessions/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
+[session] 恢复 ~/.pi/agent/traces/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
 [workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=read,bash,...  session=...  按 Ctrl-C 中断
 ```
 

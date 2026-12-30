@@ -446,6 +446,7 @@ async fn run_routing(
       llm_timeout_ms: 120000L,
       session_id: "s-route",
       cwd: "_build/rtools-e2e",
+      trace_path: "",
       trace: None,
     }),
     routing_table(names),
@@ -537,6 +538,7 @@ async test "整环：send(用户消息) → 工具经 RPC 执行 → tool.batch.
       llm_timeout_ms: 120000L,
       session_id: "s-loop",
       cwd: ".",
+      trace_path: "",
       trace: None,
     }),
     {
@@ -710,6 +712,7 @@ async test "tools.changed：换集后执行侧立刻生效，远程吃同一套�
       llm_timeout_ms: 120000L,
       session_id: "s-switch",
       cwd: ".",
+      trace_path: "",
       trace: None,
     }),
     {
@@ -903,6 +906,7 @@ async test "整环故障：宿主报 fatal，当前调用折错误、环到 idle
       llm_timeout_ms: 120000L,
       session_id: "s-fatal",
       cwd: ".",
+      trace_path: "",
       trace: None,
     }),
     failure_table(
@@ -976,6 +980,7 @@ async test "整环故障：宿主断线后，远程失败而本地与扩展工�
       llm_timeout_ms: 120000L,
       session_id: "s-drop",
       cwd: "_build/rtools-e2e",
+      trace_path: "",
       trace: None,
     }),
     failure_table(
@@ -1118,10 +1123,10 @@ fn sorted_names(names : Array[String]) -> Array[String] {
 }
 
 ///|
-test "真宿主的注册表名字与内置八件套一致（离线比对口径）" {
+test "真宿主的注册表名字与内置表一致（离线比对口径）" {
   // 内置表的顺序与内容来自 core/tools；真宿主组在缺 bun 时跳过，
   // 名单对齐这一层不依赖 bun —— 在这里钉住。
-  assert_eq(sorted_names(builtin_names_copy()).join(","), "bash,edit,find,grep,ls,powershell,read,write")
+  assert_eq(sorted_names(builtin_names_copy()).join(","), "bash")
 }
 
 ///|

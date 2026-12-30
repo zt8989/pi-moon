@@ -504,6 +504,12 @@ pub async fn run_tools_with_hooks(
     if !state.model.thinking_level.is_empty() {
       env["PI_REASONING_LEVEL"] = state.model.thinking_level
     }
+    // 自身会话的事实来源文件（轨迹 JSONL）。模型在 bash 里用它对自己做
+    // `pi-moon session get` / `pi-moon session patch`（append-only 投影）。
+    if !state.trace_path.is_empty() {
+      env["PI_MOON_SESSION"] = state.trace_path
+      env["PI_MOON_SESSION_ID"] = state.session_id
+    }
     // 扩展的事件钩子：开始那头必须在工具真的跑之前（钩子可能想记下将要发生的事）。
     match external {
       Some(runner) =>

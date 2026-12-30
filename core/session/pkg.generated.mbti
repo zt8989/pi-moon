@@ -12,6 +12,8 @@ import {
 }
 
 // Values
+pub async fn apply_patch(String, @json.Json) -> PatchOutcome
+
 pub fn decode_compaction(@json.Json) -> Array[@message.Message]?
 
 pub fn decode_message(@json.Json) -> @message.Message?
@@ -38,6 +40,8 @@ pub fn encode_prompt_init(@state.PromptState) -> @json.Json
 
 pub fn encode_tools_changed(Array[@action.PromptToolDefinition]) -> @json.Json
 
+pub fn entries_messages(Array[TranscriptEntry]) -> Array[@message.Message]
+
 pub fn file_timestamp(Int64) -> String
 
 pub async fn find_file_by_id(String, String) -> String?
@@ -52,11 +56,19 @@ pub fn new_session_path(String, Int64) -> String
 
 pub fn new_session_paths(String, String, Int64) -> SessionPaths
 
+pub fn patch_outcome_json(PatchOutcome) -> @json.Json
+
+pub async fn read_transcript(String) -> TranscriptFile?
+
 pub async fn resolve_session_paths(String, String, String) -> SessionPaths raise SessionError
 
 pub fn session_file_name(String, Int64) -> String
 
 pub fn session_id_from_path(String) -> String
+
+pub fn transcript_json(TranscriptFile) -> @json.Json
+
+pub fn validate_entries(Array[TranscriptEntry]) -> Array[String]
 
 // Errors
 pub suberror SessionError {
@@ -77,15 +89,41 @@ pub(all) struct LoadedSession {
   cwd : String
 }
 
+#derive(Eq, @debug.Debug)
+pub(all) struct MessageRef {
+  line : Int32
+  op : String
+  index : Int32
+}
+
+pub(all) struct PatchOutcome {
+  ok : Bool
+  errors : Array[String]
+  line : Int32?
+  entry_count : Int32?
+  message_count : Int32?
+}
+
+#derive(@debug.Debug)
+pub(all) struct ProjectRecord {
+  line : Int32
+  target_line : Int32
+  action : String
+  message : @message.Message?
+  ts : Int64
+  by : String
+  reason : String
+}
+
+type ReplayAcc
+
 #derive(@debug.Debug)
 pub(all) struct SessionPaths {
-  session : String
   trace : String
   id : String
 }
 
 pub(all) struct SessionWriter {
-  path : String
   trace_path : String
   session_id : String
   header_written : Bool
@@ -99,8 +137,24 @@ pub(all) struct SessionWriter {
   trace_model_key : String
 }
 pub async fn SessionWriter::flush(Self, @state.AgentState) -> (Self, Int32)
-pub fn SessionWriter::new(String, String, String) -> Self
-pub fn SessionWriter::restored(String, String, LoadedSession) -> Self
+pub fn SessionWriter::new(String, String) -> Self
+pub fn SessionWriter::restored(String, LoadedSession) -> Self
+
+#derive(@debug.Debug)
+pub(all) struct TranscriptEntry {
+  ref : MessageRef
+  mut message : @message.Message
+  projected_by : Array[Int32]
+  mut deleted : Bool
+}
+
+pub(all) struct TranscriptFile {
+  path : String
+  session_id : String
+  model : @action.ModelSpec?
+  entries : Array[TranscriptEntry]
+  line_count : Int32
+}
 
 // Type aliases
 

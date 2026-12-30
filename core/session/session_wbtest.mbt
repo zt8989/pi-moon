@@ -28,6 +28,7 @@ fn session_state() -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id: "s-session",
     cwd: ".",
+    trace_path: "",
     trace: None,
   })
 }
@@ -195,7 +196,7 @@ async test "flush → load：messages / trace / 装载段都能重建，且重�
   remove_file(path)
   let state = session_state_after_turn()
   println("T1-B writer")
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -261,7 +262,7 @@ async test "pending 节点：先 add 后 close，回放出来是闭合的" {
   )
   let state = { ..state, trace: tree, }
   println("T1-B writer")
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -304,7 +305,7 @@ async test "恢复继续写：游标接上，不重写历史" {
   let path = session_test_path("restore")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (_writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -314,7 +315,7 @@ async test "恢复继续写：游标接上，不重写历史" {
     Some(loaded) => loaded
     None => abort("load failed")
   }
-  let restored = SessionWriter::restored(path, path + ".trace", loaded)
+  let restored = SessionWriter::restored(path, loaded)
   let (_restored, _cursor) = restored.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -329,7 +330,7 @@ async test "坏行（崩溃截断）跳过，不影响前面的记录" {
   let path = session_test_path("badline")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (_writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -392,7 +393,7 @@ async test "tools.changed 落盘：恢复出当前工具集，head 仍是装载�
   }
   let current = [session_tool(), grep_tool]
   // 先落一次盘：prompt.init 记的是**装载时**那批（read）。
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -414,7 +415,7 @@ async test "tools.changed 落盘：恢复出当前工具集，head 仍是装载�
   // 恢复出来的 writer 已经知道当前工具集，不会把 tools.changed 再写一遍。
   let before = (@fs.read_file(path) catch { _ => abort("file missing") }).binary()
   let before_lines = @utf8.decode_lossy(before).split("\n").count()
-  let restored = SessionWriter::restored(path, path + ".trace", loaded)
+  let restored = SessionWriter::restored(path, loaded)
   let (_restored, _cursor) = restored.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -429,7 +430,7 @@ async test "压缩落盘：写一条 compact 记录，回放出来就是压缩�
   let path = session_test_path("compact")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, _cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -461,7 +462,6 @@ async test "压缩落盘：写一条 compact 记录，回放出来就是压缩�
   }
   let (next_writer, _cursor) = SessionWriter::restored(
     path,
-    path + ".trace",
     loaded,
   ).flush(next_state) catch {
     err => abort(err.to_string())
@@ -477,11 +477,11 @@ async test "压缩落盘：写一条 compact 记录，回放出来就是压缩�
 }
 
 ///|
-async test "UI 事件不落盘：随便翻页滚动，flush 前后两个文件一个字都不多" {
+async test "UI 事件不落盘：随便翻页滚动，flush 前后文件一个字都不多" {
   let path = session_test_path("ui-events")
   remove_file(path)
   let state = session_state_after_turn()
-  let writer = SessionWriter::new(path, path + ".trace", "s-session")
+  let writer = SessionWriter::new(path, "s-session")
   let (writer, cursor) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
@@ -490,7 +490,6 @@ async test "UI 事件不落盘：随便翻页滚动，flush 前后两个文件�
     @utf8.decode_lossy(text).split("\n").count()
   }
   let session_lines = line_count(path)
-  let trace_lines = line_count(path + ".trace")
   // 一串界面操作：翻页、滚动、开面板、移选中、关面板。
   let events : Array[@action.AgentAction] = [
     @action.Ui(@action.PageToggled),
@@ -519,6 +518,5 @@ async test "UI 事件不落盘：随便翻页滚动，flush 前后两个文件�
   }
   assert_eq(cursor_after, cursor)
   assert_eq(line_count(path), session_lines)
-  assert_eq(line_count(path + ".trace"), trace_lines)
   remove_file(path)
 }

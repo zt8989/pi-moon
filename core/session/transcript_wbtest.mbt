@@ -1,0 +1,174 @@
+// transcript / session get / session patch —— 离线测试，会真写临时文件（native）。
+//
+// 铁律的验证：
+// 1. patch 是 append-only：历史行一个字不动，文件只是变长；
+// 2. patch 先模拟后落盘：校验不过文件不变；
+// 3. 投影在回放时覆盖原记录，ref 能定位原始行。
+
+///|
+async test "session patch：replace 追加投影，历史行不动，get 出投影痕迹" {
+  let path = session_test_path("patch-replace")
+  remove_file(path)
+  // 先落一份一问一答的会话。
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-session")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let before = (@fs.read_file(path) catch { _ => abort("missing") }).binary()
+  let before_text = @utf8.decode_lossy(before)
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_true(file.entries.length() >= 2)
+  // 覆盖第一条 user 消息。
+  let user_line = file.entries[0].ref.line
+  let patch = @json.parse(
+    "{\"target\":{\"line\":" +
+    user_line.to_string() +
+    "},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"改过的问题\"}],\"timestamp\":3,\"compaction_summary\":false,\"tokens_before\":0},\"by\":\"agent\",\"reason\":\"测试\"}",
+  ) catch {
+    _ => abort("patch json broken")
+  }
+  let outcome = apply_patch(path, patch)
+  assert_true(outcome.ok)
+  // append-only：投影行号 = 原行数 + 1，且历史行逐字不变。
+  let after = (@fs.read_file(path) catch { _ => abort("missing") }).binary()
+  let after_text = @utf8.decode_lossy(after)
+  assert_true(after_text.has_prefix(before_text))
+  assert_eq(outcome.line.unwrap_or(-1), before_text.split("\n").count())
+  // 回放：投影覆盖了原消息。
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  match file2.entries[0].message {
+    @message.UserMsg(part) => assert_eq(@message.contents_text(part.content), "改过的问题")
+    _ => abort("not user")
+  }
+  assert_eq(file2.entries[0].projected_by.length(), 1)
+  assert_eq(file2.entries[0].ref.line, user_line)
+  // 校验通过（projection 后的消息序列合法）。
+  assert_eq(validate_entries(file2.entries).length(), 0)
+  remove_file(path)
+}
+
+///|
+async test "session patch：校验不过文件不动（toolResult 悬空 / 全删）" {
+  let path = session_test_path("patch-invalid")
+  remove_file(path)
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-session")
+  let (_, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let before = @utf8.decode_lossy((@fs.read_file(path) catch { _ => abort("missing") }).binary())
+  // 不存在的行号。
+  let bad_line = @json.parse("{\"target\":{\"line\":9999},\"action\":\"delete\"}")
+  let outcome1 = apply_patch(path, bad_line catch { _ => abort("json") })
+  assert_false(outcome1.ok)
+  // 非法 action。
+  let bad_action = @json.parse("{\"target\":{\"line\":4},\"action\":\"truncate\"}")
+  let outcome2 = apply_patch(path, bad_action catch { _ => abort("json") })
+  assert_false(outcome2.ok)
+  // 文件一个字没变。
+  let after = @utf8.decode_lossy((@fs.read_file(path) catch { _ => abort("missing") }).binary())
+  assert_eq(after, before)
+  remove_file(path)
+}
+
+///|
+async test "投影 delete + insert_after：回放顺序正确" {
+  let path = session_test_path("patch-insert")
+  remove_file(path)
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-session")
+  let (_, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let first_line = file.entries[0].ref.line
+  // 在第一条后面插一条，再把第一条删掉。
+  let insert = @json.parse(
+    "{\"target\":{\"line\":" +
+    first_line.to_string() +
+    "},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"插入的\"}],\"timestamp\":99,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome1 = apply_patch(path, insert)
+  assert_true(outcome1.ok)
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let inserted_line = file2.entries[1].ref.line
+  let del = @json.parse(
+    "{\"target\":{\"line\":" +
+    first_line.to_string() +
+    "},\"action\":\"delete\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome2 = apply_patch(path, del)
+  assert_true(outcome2.ok)
+  let file3 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_true(file3.entries[0].deleted)
+  assert_false(file3.entries[1].deleted)
+  assert_eq(file3.entries[1].ref.line, inserted_line)
+  let messages = entries_messages(file3.entries)
+  match messages[0] {
+    @message.UserMsg(part) => assert_eq(@message.contents_text(part.content), "插入的")
+    _ => abort("not user")
+  }
+  assert_eq(validate_entries(file3.entries).length(), 0)
+  remove_file(path)
+}
+
+///|
+async test "toolResult 悬空：patch 后校验必须失败" {
+  let path = session_test_path("patch-dangling")
+  remove_file(path)
+  // 手拼：user → assistant(带 tool call) → toolResult。
+  let call_json = "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}],\"stop_reason\":\"toolUse\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}\n{\"op\":\"message\",\"message\":{\"role\":\"toolResult\",\"tool_call_id\":\"c1\",\"tool_name\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"is_error\":false,\"timestamp\":3}}\n{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}"
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" + call_json
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  // 删掉 toolResult → assistant 的 tool call 悬空 → 校验失败，文件不动。
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let tool_result_line = file.entries[1].ref.line
+  let del = @json.parse(
+    "{\"target\":{\"line\":" +
+    tool_result_line.to_string() +
+    "},\"action\":\"delete\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, del)
+  assert_false(outcome.ok)
+  assert_true(outcome.errors.length() > 0)
+  // 直接校验也认得出悬空：把 toolResult 从回放里抦掉（内存模拟）后再验。
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let dangling : Array[TranscriptEntry] = []
+  for entry in file2.entries {
+    if entry.ref.line != tool_result_line {
+      dangling.push(entry)
+    }
+  }
+  assert_true(validate_entries(dangling).length() > 0)
+  remove_file(path)
+}

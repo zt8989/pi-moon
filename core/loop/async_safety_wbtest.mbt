@@ -29,6 +29,7 @@ fn safety_state() -> @state.AgentState {
     llm_timeout_ms: 120000L,
     session_id: "s-safety",
     cwd: "/tmp",
+    trace_path: "",
     trace: None,
   })
 }
