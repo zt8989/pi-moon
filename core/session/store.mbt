@@ -1,15 +1,12 @@
 // 会话文件：JSONL 追加写 + 回放。
 //
-// 布局与 pi 同构：同一个会话两份文件同名不同目录，
-//
-// ```text
-// <agent dir>/
-//   sessions/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl   会话：header + 模型变更 + 消息 + 压缩
-//   traces/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl     轨迹：装载段 + add/close
-// ```
+// 布局：只有一份文件 —— traces/--<cwd 编码>--/<ISO 时间戳>_<id>.jsonl，
+// 它是会话的唯一事实来源（header + 装载段 + add/close + 消息 + 压缩 + 投影）。
+// pi 的 sessions/ + traces/ 双文件兼容布局已删（见 docs/session.md）。
 //
 // 写入是**增量**的：轨迹节点只在第一次出现时写一条完整的 `add`，之后闭合只
 // 补一条 `close`；消息按条数游标追加。所以同一段对话重复 flush 不会重复写。
+// 历史行永不重写：内容的覆盖靠 `project` 投影记录（见 transcript.mbt）。
 //
 // 调用方（CLI）在「一个回合跑完」后 flush 一次；这是刻意的时间粒度：写盘不是
 // 环上的 action，不参与 reducer，也不打断流式输出。
@@ -241,8 +238,13 @@ pub async fn SessionWriter::flush(
   }
   // 压缩整段换掉了 messages：增量游标不再成立，写一条 `compact` 记录带上整份历史。
   // 回放时它会重置 messages，之后的 `message` 记录再从新历史的尾巴往下长。
+  //
+  // 投影保护：文件里若有生效投影（session patch），compact 内容用投影后的
+  // 序列 —— 否则压缩会把投影静默抹掉（回放遇到 compact 会清空 refs）。
   if state.compaction_epoch != compaction_epoch {
-    lines.push(encode_compaction(state.messages).stringify())
+    lines.push(
+      encode_compaction(projection_merged(self.trace_path, state.messages)).stringify(),
+    )
     compaction_epoch = state.compaction_epoch
     message_cursor = state.messages.length()
   }
@@ -317,9 +319,43 @@ fn now_unix_ms() -> Int64 {
 }
 
 ///|
-/// 追加写一个文件（按需建父目录）。若文件已有内容但不以换行结尾
-/// （比如外部写入的最后一行没带换行），先补一个换行再追加，
-/// 避免把新记录粘到旧行上。
+/// compact 内容的投影合并：读事实来源文件回放出投影后序列；条数与
+/// state.messages 对齐（说明同源且已被 flush）才采用，否则退回原序列。
+/// 投影后的内容被烘进 compact 记录，旧 project 行随之失效但不丢效果。
+async fn projection_merged(
+  trace_path : String,
+  messages : Array[@message.Message],
+) -> Array[@message.Message] {
+  let exists = @sys.exists(trace_path) catch { _ => false }
+  if !exists {
+    return messages
+  }
+  let text = @sys.read_text_lossy(trace_path) catch {
+    _ => return messages
+  }
+  let acc = replay_file(text, "")
+  let projected = entries_messages(apply_projects(acc))
+  if projected.length() == messages.length() {
+    projected
+  } else {
+    messages
+  }
+}
+
+///|
+/// 追加前的归一化前缀：文件已有内容但不以换行结尾时补一个 "\n"，
+/// 避免把新记录粘到旧行上（崩溃留下的半行同理）。模拟与真实落盘共用，
+/// 保证「先验证后落盘」里两边拼出的字节完全一致。
+fn append_prefix(existing : String) -> String {
+  if !existing.is_empty() && !existing.has_suffix("\n") {
+    "\n"
+  } else {
+    ""
+  }
+}
+
+///|
+/// 追加写一个文件（按需建父目录）。
 async fn append_file(
   path : String,
   lines : Array[String],
@@ -335,9 +371,7 @@ async fn append_file(
     let existing = @sys.read_text_lossy(path) catch {
       _ => ""
     }
-    if !existing.is_empty() && !existing.has_suffix("\n") {
-      prefix = "\n"
-    }
+    prefix = append_prefix(existing)
   }
   let text = prefix + lines.join("\n") + "\n"
   @sys.write_text(path, text, append=true) catch {
@@ -405,6 +439,10 @@ pub(all) struct ProjectRecord {
   line : Int
   /// 目标记录的行号。
   target_line : Int
+  /// 目标的 op（"message" / "compact" / "project"）；空串 = 不限。
+  target_op : String
+  /// 目标在 compact 批内的下标；-1 = 不限。
+  target_index : Int
   /// replace | delete | insert_after。
   action : String
   /// replace / insert_after 携带的新消息。
@@ -531,6 +569,14 @@ fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
         Some(target) => field_int(target, "line").unwrap_or(-1)
         None => -1
       }
+      let target_op = match target {
+        Some(target) => field_string_or(target, "op", "")
+        None => ""
+      }
+      let target_index = match target {
+        Some(target) => field_int(target, "index").unwrap_or(-1)
+        None => -1
+      }
       let action = field_string_or(obj, "action", "")
       if target_line <= 0 {
         return
@@ -546,6 +592,8 @@ fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
       acc.projects.push({
         line: line_no,
         target_line,
+        target_op,
+        target_index,
         action,
         message,
         ts: field_int64(obj, "ts").unwrap_or(0L),
@@ -558,6 +606,22 @@ fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
 }
 
 ///|
+/// 目标条目匹配：line 必须相等；op / index 给了就必须相等。
+/// compact 批的一行携整份历史，多条目共享同一行 —— 不给 index 无法消歧。
+fn ref_matches(entry : TranscriptEntry, project : ProjectRecord) -> Bool {
+  if entry.ref.line != project.target_line {
+    return false
+  }
+  if !project.target_op.is_empty() && entry.ref.op != project.target_op {
+    return false
+  }
+  if project.target_index >= 0 && entry.ref.index != project.target_index {
+    return false
+  }
+  true
+}
+
+///|
 /// 回放完一份文件：统一应用投影（按文件顺序），得到 transcript 条目。
 ///
 /// 投影语义：
@@ -565,7 +629,9 @@ fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
 /// - `delete`：目标条目标记删除（不再进 messages，引用保留）；
 /// - `insert_after`：在目标条目后面插一条合成条目（ref 指向投影行自己）。
 ///
-/// 目标行不存在 / 目标已被删除时投影被跳过 —— 与坏行同口径：不炸，只忽略。
+/// 定位规则：按 `{line, op, index}` 三元组匹配。目标行不存在 / 一行多条
+/// 却没给 index（无法消歧）/ 目标已被删除时，投影被跳过 —— 与坏行同口径：
+/// 不炸，只忽略。重复 delete 同样记录到 `projected_by`，审计链不断。
 fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
   let entries : Array[TranscriptEntry] = []
   for index in 0..<acc.messages.length() {
@@ -577,17 +643,21 @@ fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
     })
   }
   for project in acc.projects {
-    // 目标条目在 entries 里的位置：按 ref.line 找（compact 恢复的一批共享同一行）。
-    let mut at = -1
+    // 目标条目在 entries 里的位置：按完整 ref 匹配。
+    let matches : Array[Int] = []
     for index in 0..<entries.length() {
-      if entries[index].ref.line == project.target_line {
-        at = index
-        break
+      if ref_matches(entries[index], project) {
+        matches.push(index)
       }
     }
-    if at < 0 {
+    // 一行多条且没给 index：无法消歧，跳过。
+    if matches.is_empty() {
       continue
     }
+    if project.target_index < 0 && matches.length() > 1 {
+      continue
+    }
+    let at = matches[0]
     match project.action {
       "replace" =>
         match project.message {
@@ -600,12 +670,24 @@ fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
           }
           None => ()
         }
-      "delete" => entries[at].deleted = true
+      "delete" => {
+        let entry = entries[at]
+        entry.deleted = true
+        entry.projected_by.push(project.line)
+      }
       "insert_after" =>
         match project.message {
-          Some(message) =>
+          Some(message) => {
+            // 插入点：锚目之后；若已有更早投影插进来的合成条目，排在它们后面，
+            // 保证同锚多次 insert_after 的顺序 = 投影行的文件顺序。
+            let mut point = at + 1
+            while point < entries.length() &&
+              entries[point].ref.op == "project" &&
+              entries[point].ref.line <= project.line {
+              point = point + 1
+            }
             entries.insert(
-              at + 1,
+              point,
               {
                 ref: { line: project.line, op: "project", index: -1 },
                 message,
@@ -613,6 +695,7 @@ fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
                 deleted: false,
               },
             )
+          }
           None => ()
         }
       _ => ()
@@ -705,7 +788,7 @@ pub async fn latest_session(directory : String) -> String? {
 
 ///|
 /// 工作目录 → 目录名（与 pi 的 `encodeCwd` 同一规则）：
-/// `C:\Users\me\proj` → `--C-Users-me-proj--`。sessions/ 与 traces/ 共用。
+/// `C:\Users\me\proj` → `--C-Users-me-proj--`。traces/ 目录名用。
 pub fn encode_cwd(cwd : String) -> String {
   let mut text = cwd.replace_all(old="\\", new="/")
   if text.has_prefix("/") {

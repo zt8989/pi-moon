@@ -9,7 +9,8 @@
 //
 // 1. **append-only**：任何修改都不重写历史行，只往文件尾部追加投影；
 // 2. **先验证后落盘**：patch 在内存里模拟「追加后的整份回放 + 完整性校验」，
-//    校验不过就一个字节都不写。
+//    校验不过就一个字节都不写。校验只对 patch **引入的增量**负责：文件里
+//    本来就有的悬空 call（多工具批次中途 flush、崩溃残留）不拦新 patch。
 
 ///|
 /// 回放一份事实来源文件成 transcript（含投影应用）。
@@ -60,7 +61,7 @@ pub(all) struct TranscriptFile {
   model : @action.ModelSpec?
   /// 投影应用后的条目（含被投影删除的 —— 引用保留，标 `deleted`）。
   entries : Array[TranscriptEntry]
-  /// 文件总行数（追加投影时会用到）。
+  /// 文件实际行数（追加投影的第一行就是 line_count + 1）。
   line_count : Int
 }
 
@@ -109,14 +110,15 @@ pub fn transcript_json(file : TranscriptFile) -> Json {
 ///|
 /// 校验 transcript 能不能安全交给 LLM。
 ///
-/// 规则（严格口径，patch 的落盘门槛）：
+/// 规则（严格口径）：
 ///
 /// 1. 至少剩一条未删除的消息；
 /// 2. 每条消息都能「编码 → 解码」无损往返（JSON 结构完整）；
 /// 3. `toolResult` 的 `tool_call_id` 必须能在它**之前**的 assistant 消息里找到；
 /// 4. assistant 的每个 tool call 必须在**之后**有同 id 的 `toolResult` 接住。
 ///
-/// 返回错误清单；空数组 = 通过。
+/// 返回错误清单；空数组 = 通过。注意：错误是**全量**的 —— 文件里本来就有的
+/// 悬空 call 也会报出来；patch 是否该拒，由 `apply_patch` 用基线做差判断。
 pub fn validate_entries(entries : Array[TranscriptEntry]) -> Array[String] {
   let errors : Array[String] = []
   let mut live = 0
@@ -177,147 +179,306 @@ pub fn validate_entries(entries : Array[TranscriptEntry]) -> Array[String] {
   errors
 }
 
+///|
+/// 多重集做差：after 里的错误，减去 before 里已经存在的（按出现次数计）。
+/// 剩下的才是 patch 引入的增量 —— 存量问题不拦新 patch，但 patch 让存量
+/// 恶化（多出一条错误）照样拒。
+fn new_errors_only(
+  after : Array[String],
+  before : Array[String],
+) -> Array[String] {
+  let remaining = before.copy()
+  let out : Array[String] = []
+  for error in after {
+    let mut at = -1
+    for index in 0..<remaining.length() {
+      if remaining[index] == error {
+        at = index
+        break
+      }
+    }
+    if at >= 0 {
+      let _ = remaining.remove(at)
+    } else {
+      out.push(error)
+    }
+  }
+  out
+}
+
 // ─── patch ───────────────────────────────────────────────────────────────────────
 
 ///|
 /// patch 的结果。
 pub(all) struct PatchOutcome {
-  /// 是否已落盘。false 时 `errors` 说明原因（文件没动）。
+  /// 是否成功（校验全过、盘上内容与模拟一致）。
   ok : Bool
+  /// 是否已经写了文件。ok=false 且 written=true 说明落盘后重读校验失败
+  /// （罕见：磁盘 / 并发）—— **不要盲目重试**，先 session get 看现状。
+  written : Bool
   errors : Array[String]
-  /// 成功时：新投影记录所在的行号、投影后的条目数 / 消息数。
+  /// 成功（或落盘后失败）时：第一条新投影记录所在的行号。
   line : Int?
   entry_count : Int?
   message_count : Int?
 }
 
 ///|
-fn patch_outcome_failed(errors : Array[String]) -> PatchOutcome {
-  { ok: false, errors, line: None, entry_count: None, message_count: None }
+fn patch_outcome_failed(
+  errors : Array[String],
+  written? : Bool = false,
+  line? : Int? = None,
+) -> PatchOutcome {
+  {
+    ok: false,
+    written,
+    errors,
+    line,
+    entry_count: None,
+    message_count: None,
+  }
 }
 
 ///|
-/// 解析 patch 请求。接受形状：
+/// 一条 patch 操作。target 按 `{line, op, index}` 三元组定位：line 必填，
+/// op / index 可选但给了就必须匹配（compact 一行多条时 index 是唯一消歧手段）。
+pub(all) struct PatchOp {
+  target_line : Int
+  target_op : String
+  target_index : Int
+  action : String
+  message : @message.Message?
+  by : String
+  reason : String
+}
+
+///|
+/// 解析 patch 请求。接受两种形状（字段同单条）：
 ///
 /// ```json
-/// {"target":{"line":12},
-///  "action":"replace" | "delete" | "insert_after",
-///  "message":{...},            // replace / insert_after 必填
-///  "by":"agent", "reason":"…"}
+/// {"target":{"line":12,"op":"message","index":0},
+///  "action":"replace"|"delete"|"insert_after",
+///  "message":{...}, "by":"agent", "reason":"…"}
+/// {"ops":[{...}, {...}], "by":"agent", "reason":"…"}
 /// ```
-fn parse_patch(json : Json) -> (Int, String, @message.Message?, String, String, Array[String]) {
+///
+/// `ops` 数组整体模拟、整体校验、一次追加 —— 用于原子地删掉一对
+/// tool call / toolResult 之类的组合操作。
+fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
   let errors : Array[String] = []
   let obj = match json {
     Object(obj) => obj
     _ => {
       errors.push("patch 必须是 JSON 对象")
-      return (-1, "", None, "", "", errors)
+      return ([], errors)
     }
   }
-  let target_line = match field_object(obj, "target") {
-    Some(target) => field_int(target, "line").unwrap_or(-1)
-    None => -1
+  let fallback_by = field_string_or(obj, "by", "agent")
+  let fallback_reason = field_string_or(obj, "reason", "")
+  let items : Array[Json] = match field_array(obj, "ops") {
+    Some(items) => items
+    None => [json]
   }
-  if target_line <= 0 {
-    errors.push("target.line 缺失或非法（必须是事实来源文件里的 1-based 行号）")
-  }
-  let action = field_string_or(obj, "action", "")
-  if action != "replace" && action != "delete" && action != "insert_after" {
-    errors.push("action 必须是 replace | delete | insert_after")
-  }
-  let message = match action {
-    "replace" | "insert_after" =>
-      match decode_message(obj_field(obj, "message")) {
-        Some(message) => Some(message)
-        None => {
-          errors.push("message 缺失或无法解码成一条对话消息")
-          None
-        }
+  let ops : Array[PatchOp] = []
+  for item in items {
+    let item_obj = match item {
+      Object(item_obj) => Some(item_obj)
+      _ => {
+        errors.push("ops 里每项必须是 JSON 对象")
+        continue
       }
-    _ => None
+    }
+    let obj = match item_obj {
+      Some(obj) => obj
+      None => continue
+    }
+    let target = field_object(obj, "target")
+    let target_line = match target {
+      Some(target) => field_int(target, "line").unwrap_or(-1)
+      None => -1
+    }
+    let target_op = match target {
+      Some(target) => field_string_or(target, "op", "")
+      None => ""
+    }
+    let target_index = match target {
+      Some(target) => field_int(target, "index").unwrap_or(-1)
+      None => -1
+    }
+    if target_line <= 0 {
+      errors.push("target.line 缺失或非法（必须是事实来源文件里的 1-based 行号）")
+      continue
+    }
+    let action = field_string_or(obj, "action", "")
+    if action != "replace" && action != "delete" && action != "insert_after" {
+      errors.push(
+        "action 必须是 replace | delete | insert_after（got: " + action + "）",
+      )
+      continue
+    }
+    let message = match action {
+      "replace" | "insert_after" =>
+        match decode_message(obj_field(obj, "message")) {
+          Some(message) => Some(message)
+          None => {
+            errors.push("message 缺失或无法解码成一条对话消息")
+            continue
+          }
+        }
+      _ => None
+    }
+    ops.push({
+      target_line,
+      target_op,
+      target_index,
+      action,
+      message,
+      by: field_string_or(obj, "by", fallback_by),
+      reason: field_string_or(obj, "reason", fallback_reason),
+    })
   }
-  let by = field_string_or(obj, "by", "agent")
-  let reason = field_string_or(obj, "reason", "")
-  (target_line, action, message, by, reason, errors)
+  (ops, errors)
 }
 
 ///|
-/// 对事实来源文件应用一次 patch：append-only 追加一条投影记录。
+/// 把一条 op 变成投影记录行（append-only，历史行不动）。
+fn project_record_line(op : PatchOp) -> Json {
+  let target_fields : Array[(String, Json)] = [("line", jint(op.target_line))]
+  if !op.target_op.is_empty() {
+    target_fields.push(("op", jstr(op.target_op)))
+  }
+  if op.target_index >= 0 {
+    target_fields.push(("index", jint(op.target_index)))
+  }
+  let fields : Array[(String, Json)] = [
+    ("op", jstr("project")),
+    ("target", jobj(target_fields)),
+    ("action", jstr(op.action)),
+    ("ts", jint64(@sys.now())),
+    ("by", jstr(op.by)),
+    ("reason", jstr(op.reason)),
+  ]
+  let fields = match op.message {
+    Some(message) => {
+      let fields = fields.copy()
+      fields.push(("message", encode_message(message)))
+      fields
+    }
+    None => fields
+  }
+  jobj(fields)
+}
+
+///|
+/// 对事实来源文件应用一次 patch：append-only 追加投影记录。
 ///
-/// 流程：回放 → 定位 ref → 内存里模拟追加 → `validate_entries` 严格校验 →
-/// 全部通过才真正追加 → 落盘后重读再校验一遍。任何一步失败文件都不动。
+/// 流程：回放 → 逐条按 ref 定位 → 内存里模拟「归一化前缀 + 全部投影行」
+/// 追加后的整份回放 → 校验做差（只对 patch 引入的增量负责）→ 全过才真正
+/// 追加 → 落盘后重读再校验。任何校验失败文件都不动；落盘后失败则
+/// `written=true` 明确告知（不要盲目重试）。
 pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
   let file = match read_transcript(path) {
     Some(file) => file
     None => return patch_outcome_failed(["会话文件不存在或不可读: " + path])
   }
-  let (target_line, action, message, by, reason, errors) = parse_patch(patch)
-  if !errors.is_empty() {
-    return patch_outcome_failed(errors)
+  let (ops, parse_errors) = parse_patch_ops(patch)
+  if !parse_errors.is_empty() {
+    return patch_outcome_failed(parse_errors)
   }
-  // 定位目标条目（按 ref.line；同一行的 compact 批里取第一条）。
-  let mut at = -1
-  for index in 0..<file.entries.length() {
-    if file.entries[index].ref.line == target_line {
-      at = index
-      break
+  if ops.is_empty() {
+    return patch_outcome_failed(["patch 里没有可执行的操作"])
+  }
+  // 逐条定位（都相对文件当前内容；多条 op 可指向同一条目，按顺序应用）。
+  for op in ops {
+    let matches : Array[Int] = []
+    for index in 0..<file.entries.length() {
+      let entry = file.entries[index]
+      if entry.ref.line != op.target_line {
+        continue
+      }
+      if !op.target_op.is_empty() && entry.ref.op != op.target_op {
+        continue
+      }
+      if op.target_index >= 0 && entry.ref.index != op.target_index {
+        continue
+      }
+      matches.push(index)
+    }
+    if matches.is_empty() {
+      return patch_outcome_failed([
+        "target.line=" +
+        op.target_line.to_string() +
+        " 在 transcript 里不存在（先 session get 看最新的 ref）",
+      ])
+    }
+    if op.target_index < 0 && matches.length() > 1 {
+      return patch_outcome_failed([
+        "target.line=" +
+        op.target_line.to_string() +
+        " 是 compact 批（" +
+        matches.length().to_string() +
+        " 条），必须给 target.index 消歧",
+      ])
+    }
+    let target = file.entries[matches[0]]
+    if op.action != "insert_after" && target.deleted {
+      return patch_outcome_failed([
+        "target.line=" + op.target_line.to_string() + " 已被投影删除，不能再覆盖",
+      ])
     }
   }
-  if at < 0 {
-    return patch_outcome_failed([
-      "target.line=" +
-      target_line.to_string() +
-      " 在 transcript 里不存在（先 session get 看最新的 ref）",
-    ])
+  // 拼投影记录行（ops 顺序 = 文件顺序）。
+  let records : Array[String] = []
+  for op in ops {
+    records.push(project_record_line(op).stringify())
   }
-  let target = file.entries[at]
-  if action != "insert_after" && target.deleted {
-    return patch_outcome_failed([
-      "target.line=" + target_line.to_string() + " 已被投影删除，不能再覆盖",
-    ])
-  }
-  // 拼投影记录行。
-  let fields : Array[(String, Json)] = [
-    ("op", jstr("project")),
-    ("target", jobj([("line", jint(target_line))])),
-    ("action", jstr(action)),
-    ("ts", jint64(@sys.now())),
-    ("by", jstr(by)),
-    ("reason", jstr(reason)),
-  ]
-  match message {
-    Some(message) => fields.push(("message", encode_message(message)))
-    None => ()
-  }
-  let record = jobj(fields).stringify()
-  // 内存里模拟：追加后的整份回放 + 严格校验。
+  // 内存里模拟：与 append_file 完全相同的归一化前缀，两边字节一致。
   let existing = @sys.read_text_lossy(path) catch {
     _ => return patch_outcome_failed(["会话文件读取失败: " + path])
   }
-  let simulated = existing + record + "\n"
+  let prefix = append_prefix(existing)
+  let simulated = existing + prefix + records.join("\n") + "\n"
   let acc = replay_file(simulated, file.session_id)
-  let entries = apply_projects(acc)
-  let validation = validate_entries(entries)
-  if !validation.is_empty() {
-    return patch_outcome_failed(validation)
+  let entries_after = apply_projects(acc)
+  // 基线做差：只对 patch 引入的增量负责。
+  let errors_before = validate_entries(file.entries)
+  let errors_after = validate_entries(entries_after)
+  let new_errors = new_errors_only(errors_after, errors_before)
+  if !new_errors.is_empty() {
+    return patch_outcome_failed(new_errors)
   }
   // 校验通过，真正追加（append-only：历史行不动）。
-  append_file(path, [record]) catch {
+  append_file(path, records) catch {
     err => return patch_outcome_failed([err.to_string()])
   }
-  // 落盘后重读再校验：盘上的内容必须和模拟一致。
+  let first_line = count_lines(existing) + 1
+  // 落盘后重读再校验：盘上的内容必须与模拟一致。失败时 written=true，
+  // 调用方不能假设文件没动。
   let reread = match read_transcript(path) {
     Some(reread) => reread
-    None => return patch_outcome_failed(["追加后重读失败: " + path])
+    None =>
+      return patch_outcome_failed(
+        ["追加后重读失败: " + path],
+        written=true,
+        line=Some(first_line),
+      )
   }
-  let reread_errors = validate_entries(reread.entries)
+  let reread_errors = new_errors_only(
+    validate_entries(reread.entries),
+    errors_before,
+  )
   if !reread_errors.is_empty() {
-    return patch_outcome_failed(reread_errors)
+    return patch_outcome_failed(
+      reread_errors,
+      written=true,
+      line=Some(first_line),
+    )
   }
   {
     ok: true,
+    written: true,
     errors: [],
-    line: Some(file.line_count + 1),
+    line: Some(first_line),
     entry_count: Some(reread.entries.length()),
     message_count: Some(entries_messages(reread.entries).length()),
   }
@@ -338,6 +499,7 @@ pub fn patch_outcome_json(outcome : PatchOutcome) -> Json {
   }
   jobj([
     ("ok", jbool(outcome.ok)),
+    ("written", jbool(outcome.written)),
     ("line", num(outcome.line)),
     ("entries", num(outcome.entry_count)),
     ("messages", num(outcome.message_count)),

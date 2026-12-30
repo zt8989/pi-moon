@@ -61,23 +61,44 @@ pi-moon session patch --session "$PI_MOON_SESSION" --json '<patch>'
 
 ### patch：append-only 投影 + 先验证后落盘
 
-patch 形状：
+patch 形状（单条，或用 `ops` 数组一次做多条 —— 组合操作如成对删掉
+tool call / toolResult 必须用数组，否则删谁都报悬空）：
 
 ```json
-{"target":{"line":12}, "action":"replace|delete|insert_after",
+{"target":{"line":12, "op":"message", "index":0},
+ "action":"replace|delete|insert_after",
  "message":{…}, "by":"agent", "reason":"…"}
+{"ops":[{…}, {…}], "by":"agent", "reason":"…"}
 ```
 
-流程：回放 → 按 ref 定位 → **内存里模拟追加** → 完整性校验 → 全过才真正
-追加一行 `project` 记录 → 落盘后重读再验一遍。校验规则：
+target 按 `{line, op, index}` 三元组定位：line 必填；op / index 可选但给了
+就必须匹配。compact 记录的一行携整份历史，多条目共享同一行 —— 此时
+`index` 是唯一消歧手段，不给会明确报错而不是猜第一条。
+
+流程：回放 → 逐条按 ref 定位 → **内存里模拟追加**（与真实落盘用同一套
+补换行归一化，两边字节一致）→ 完整性校验**做差**（只对 patch 引入的增量
+负责，文件里本就有的悬空 call 不拦新 patch）→ 全过才真正追加投影行 →
+落盘后重读再验。校验规则：
 
 1. 投影之后至少剩一条消息；
 2. 每条消息能「编码 → 解码」无损往返；
 3. `toolResult` 的 `tool_call_id` 必须能在它之前的 assistant 消息里找到；
 4. assistant 的每个 tool call 必须在之后有同 id 的 `toolResult` 接住。
 
-任何一条不过：文件一个字节都不动，错误清单走 stderr、退出码非零。
-历史行永不改写 —— 覆盖在回放时由投影生效，原始记录始终保留在文件里。
+校验不过：文件一个字节都不动，错误清单走 stderr、退出码非零。落盘后重读
+校验万一失败（磁盘 / 并发），返回 `ok:false` 且 **`written:true`** —— 此时
+不要盲目重试，先 `session get` 看现状。历史行永不改写 —— 覆盖在回放时由
+投影生效，原始记录始终保留在文件里。
+
+### patch 的生效时机与压缩边界
+
+- patch 落盘即持久，但**运行中的本回合内存消息不变**：本回合的 LLM 仍看
+  旧序列，投影在下次 resume / 重放后生效；
+- 之后的压缩不会静默抹掉投影：flush 写 `compact` 记录时，若文件里的投影后
+  序列与内存 messages 对齐，就用投影后的内容（投影被烘进 compact，旧
+  project 行随之失效但不丢效果）；
+- 边界：压缩摘要的文本在压缩时已算好 —— 若投影改的是被摘要吞掉的旧消息，
+  摘要里仍是旧内容；这种修改应在压缩后重新做。
 
 ## 什么时候写
 

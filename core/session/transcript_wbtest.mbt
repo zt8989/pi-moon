@@ -172,3 +172,244 @@ async test "toolResult 悬空：patch 后校验必须失败" {
   assert_true(validate_entries(dangling).length() > 0)
   remove_file(path)
 }
+
+// ─── 评审修复（M1–M6）对应测试 ──────────────────────────────────────────────────
+
+///|
+/// compact 一行携整份历史：ref 必须带 index 消歧，patch 才能命中正确条目。
+async test "M1：compact 批内不带 index 被拒，带 index 命中对应条目" {
+  let path = session_test_path("patch-compact-index")
+  remove_file(path)
+  // 手拼：header + compact（两条历史）。
+  let compact = "{\"op\":\"compact\",\"messages\":[" +
+    "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"压缩前第一条\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}," +
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"压缩前第二条\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}" +
+    "]}"
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" + compact
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(file.entries.length(), 2)
+  // 两条共享同一行（compact 行）。
+  assert_eq(file.entries[0].ref.line, file.entries[1].ref.line)
+  assert_eq(file.entries[1].ref.index, 1)
+  let line = file.entries[1].ref.line
+  // 不带 index：明确报错，不猜第一条。
+  let no_index = @json.parse(
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"错\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, no_index)
+  assert_false(outcome.ok)
+  assert_true(outcome.errors[0].contains("index"))
+  // 带 index:1：命中的是第二条（assistant）。
+  let with_index = @json.parse(
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    ",\"index\":1},\"action\":\"replace\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"改过的第二条\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let ok_outcome = apply_patch(path, with_index)
+  assert_true(ok_outcome.ok)
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(
+    @message.contents_text(file2.entries[1].message.content()),
+    "改过的第二条",
+  )
+  // 第一条没被误伤。
+  assert_eq(
+    @message.contents_text(file2.entries[0].message.content()),
+    "压缩前第一条",
+  )
+  assert_eq(validate_entries(file2.entries).length(), 0)
+  remove_file(path)
+}
+
+///|
+async test "M2：ops 数组原子删除一对 call/result；单删其一仍被拒" {
+  let path = session_test_path("patch-ops")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}],\"stop_reason\":\"toolUse\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"toolResult\",\"tool_call_id\":\"c1\",\"tool_name\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"is_error\":false,\"timestamp\":3}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"后续的话\"}],\"timestamp\":4,\"compaction_summary\":false,\"tokens_before\":0}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let assistant_line = file.entries[0].ref.line
+  let result_line = file.entries[1].ref.line
+  // 单删 toolResult：悬空 call 是本 patch 引入的增量 → 拒。
+  let single = @json.parse(
+    "{\"target\":{\"line\":" +
+    result_line.to_string() +
+    "},\"action\":\"delete\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_false(apply_patch(path, single).ok)
+  // ops 数组：两条 delete 一次模拟、一次追加 → call 和 result 一起消失。
+  let multi = @json.parse(
+    "{\"ops\":[" +
+    "{\"target\":{\"line\":" +
+    result_line.to_string() +
+    "},\"action\":\"delete\"}," +
+    "{\"target\":{\"line\":" +
+    assistant_line.to_string() +
+    "},\"action\":\"delete\"}" +
+    "],\"by\":\"agent\",\"reason\":\"删掉失败的调用\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, multi)
+  assert_true(outcome.ok)
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  // call 与 result 一起消失，第三条 user 还在。
+  assert_true(file2.entries[0].deleted)
+  assert_true(file2.entries[1].deleted)
+  assert_false(file2.entries[2].deleted)
+  assert_eq(validate_entries(file2.entries).length(), 0)
+  remove_file(path)
+}
+
+///|
+async test "M3：截断尾行（末尾无换行）时模拟与落盘一致，投影真正生效" {
+  let path = session_test_path("patch-truncated")
+  remove_file(path)
+  // 末尾是崩溃留下的半行（无换行结尾）。
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"完好的消息\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"use"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  let patch = @json.parse(
+    "{\"target\":{\"line\":2},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"投影后的消息\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, patch)
+  assert_true(outcome.ok)
+  // 追加的投影行落在第 4 行（第 3 行是崩溃留下的坏半行，被补换行隔开、回放时跳过）。
+  assert_eq(outcome.line.unwrap_or(-1), 4)
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(
+    @message.contents_text(file.entries[0].message.content()),
+    "投影后的消息",
+  )
+  assert_eq(validate_entries(file.entries).length(), 0)
+  remove_file(path)
+}
+
+///|
+async test "M5：存量悬空 call 不拦无关 patch；恶化存量才拒" {
+  let path = session_test_path("patch-baseline")
+  remove_file(path)
+  // 存量：assistant 带 call c1 但没有 result（崩溃 / 中途 flush 的残留）。
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}],\"stop_reason\":\"toolUse\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"后续的话\"}],\"timestamp\":4,\"compaction_summary\":false,\"tokens_before\":0}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  // patch 改的是无关的 user 消息：基线里已有的悬空不算本 patch 的账 → 放行。
+  let unrelated = @json.parse(
+    "{\"target\":{\"line\":3},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"改过的后续\"}],\"timestamp\":4,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, unrelated).ok)
+  // patch 删掉的正是那条 user（无关存量还在，不算增量）→ 也放行。
+  let del_user = @json.parse("{\"target\":{\"line\":3},\"action\":\"delete\"}")
+  let outcome = apply_patch(path, del_user catch { _ => abort("json") })
+  assert_true(outcome.ok)
+  // 但给悬空 call 补一个「错 id」的 result 会新增一条悬空 → 拒。
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let assistant_line = file.entries[0].ref.line
+  let bad_result = @json.parse(
+    "{\"target\":{\"line\":" +
+    assistant_line.to_string() +
+    "},\"action\":\"insert_after\",\"message\":{\"role\":\"toolResult\",\"tool_call_id\":\"c9\",\"tool_name\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"is_error\":false,\"timestamp\":9}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_false(apply_patch(path, bad_result).ok)
+  remove_file(path)
+}
+
+///|
+async test "M6：压缩 flush 时投影被烘进 compact，不因回放清 refs 而丢失" {
+  let path = session_test_path("patch-compact-merge")
+  remove_file(path)
+  // 一问一答落盘。
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-session")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  // patch：覆盖 user 消息。
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let user_line = file.entries[0].ref.line
+  let patch = @json.parse(
+    "{\"target\":{\"line\":" +
+    user_line.to_string() +
+    "},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"投影后的问题\"}],\"timestamp\":3,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, patch).ok)
+  // 构造压缩代数变化的 state：messages 与文件投影后序列对齐（同源同长）。
+  let loaded = match load_session(path, "s-session") {
+    Some(loaded) => loaded
+    None => abort("load failed")
+  }
+  let compacted_state = {
+    ..state,
+    trace_path: path,
+    compaction_epoch: 1,
+    messages: loaded.messages,
+  }
+  let (writer2, _) = writer.flush(compacted_state) catch {
+    err => abort(err.to_string())
+  }
+  let _ = writer2
+  // 回放：compact 记录里带的是投影后的内容。
+  let reloaded = match load_session(path, "s-session") {
+    Some(loaded) => loaded
+    None => abort("reload failed")
+  }
+  let mut found = false
+  for message in reloaded.messages {
+    if @message.contents_text(message.content()) == "投影后的问题" {
+      found = true
+    }
+  }
+  assert_true(found)
+  remove_file(path)
+}

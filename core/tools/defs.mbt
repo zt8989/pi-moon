@@ -1,8 +1,8 @@
 // 内置工具表：名字、描述、参数 schema、启用状态。
 //
-// 与 pi（`@earendil-works/pi-coding-agent`）的 `BUILTIN_TOOL_NAMES` 同一套拼写，
-// 描述与参数 schema 逐字照搬官方工具定义（常量已展开成字面量）。这样模型看到的
-// 工具说明、以及网关收到的 schema，与 pi 那边一致。
+// 与 pi（`@earendil-works/pi-coding-agent`）同一套拼写，描述与参数 schema 逐字
+// 照搬官方工具定义（常量已展开成字面量）。这样模型看到的工具说明、以及网关收
+// 到的 schema，与 pi 那边一致。
 //
 // **默认开关不在这个文件里拍板**：默认集合来自 pi 的 `DEFAULT_TOOL_NAMES`
 // （`read` / `bash` / `edit` / `write`），再用 `settings.json` 的 `defaultTools`
@@ -11,7 +11,8 @@
 ///|
 /// 官方工具名。pi-moon 的工具面**只开 bash 一个**：读文件、改文件、改会话
 /// 都走 bash（会话自身的查看 / 修改靠注入的 `PI_MOON_SESSION` 路径 +
-/// `pi-moon get` / `pi-moon patch` 子命令，见 `core/session/transcript.mbt`）。
+/// `pi-moon session get` / `pi-moon session patch` 子命令，
+/// 见 `core/session/transcript.mbt`）。
 /// 执行侧仍保留其它名字的实现（远程工具注册表可能用到），但不再暴露给模型。
 pub let builtin_tool_names : Array[String] = ["bash"]
 
