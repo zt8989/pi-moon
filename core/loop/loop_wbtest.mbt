@@ -636,6 +636,56 @@ test "steer 在回合结束时也要投递（模型没调工具、直接说完�
 }
 
 ///|
+/// obs-1（R7 观察 O1）：provider 以 stop_reason=aborted 交回半截消息、而
+/// AbortRequest 还没归约（泵卡在在跑的 effect 上，/api/abort 只能把它排进
+/// 队列）时，turn.end 不得把排队的 steer 投成新回合 —— 与「中断时不投」
+/// 相悖。修后 llm.done(aborted) 把中止记进 state，turn.end 走「中断不投」
+/// 分支，队列原封不动。
+test "llm.done(aborted) 记入中止标志：turn.end 不投排队 steer（obs-1）" {
+  let state = loop_test_state()
+  let (state, _) = reduce(state, user("写点什么"), 100L)
+  let (state, _) = reduce(state, @action.TurnStart, 101L)
+  let (state, _) = reduce(state, @action.StepStart, 102L)
+  let (state, _) = reduce(state, @action.AgentRun(None), 103L)
+  // 生成中敲一句 steer（还没投递），没有归约任何 AbortRequest。
+  let (state, _) = reduce(
+    state,
+    @action.QueueInput({
+      text: "中断前插的话",
+      content: [],
+      kind: @common.Steer,
+    }),
+    104L,
+  )
+  assert_eq(state.steer_queue.length(), 1)
+  assert_false(state.aborted)
+  // provider 轮询到中断，把半截消息以 stop_reason=aborted 交回来。
+  let (state, cmds) = reduce(
+    state,
+    @action.LlmDone({
+      message: {
+        content: [@message.Text("半截")],
+        stop_reason: "aborted",
+        error_message: None,
+        usage: None,
+        timestamp: 105L,
+      },
+      node_id: None,
+    }),
+    106L,
+  )
+  assert_eq(cmd_names(cmds), ["action:turn.end"])
+  // 中止标志已在 llm.done 里置真（修前这里还是 false）。
+  assert_true(state.aborted)
+  // turn.end 走「中断时不投」分支：steer 留在队列里，不开新回合。
+  let (state, _) = reduce(state, @action.TurnEnd, 107L)
+  assert_eq(state.steer_queue.length(), 1)
+  assert_eq(state.turn_index, 1)
+  assert_eq(state.phase, @common.Idle)
+  assert_true(state.open_turn_node_id is None)
+}
+
+///|
 test "UI 事件只改 state.ui，trace / 相位 / messages 一个字不动" {
   let state = loop_test_loaded()
   let (state, cmds) = reduce(state, user("查一下"), 100L)

@@ -787,6 +787,12 @@ pub fn transition(
         stop_reason,
         stop_cause,
         stop_cause_detail: stop_detail,
+        // 中止要记进 state（obs-1）：provider 轮询 should_abort 后以
+        // stop_reason=aborted 交回半截消息时，AbortRequest 可能还排在
+        // 队列里（泵卡在在跑的 effect 上）没归约 —— 不在这里置真的话，
+        // turn.end 会照常把排队的 steer/followUp 投成新回合，与「中断
+        // 时不投」相悖（首字前中止走 llm.failed(Aborted) 则没有这个洞）。
+        aborted: state.aborted || aborted,
       }
     }
     @action.LlmFailed(data) => {
