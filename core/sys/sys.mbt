@@ -35,19 +35,44 @@ pub fn cli_args() -> Array[String] {
 }
 
 ///|
-/// 自身可执行文件的路径（argv 里 exe 占的那位；js 下是脚本路径）。
-/// 拿不到（空 argv）返回空串。工具用它注入 `PI_MOON_BIN`，模型靠它调
-/// `pi-moon session get/patch` —— 开发态二进制不在 PATH 上。
-pub fn self_exe_path() -> String {
-  let raw = @env.args()
-  let skip = args_skip()
-  if skip >= 1 && skip <= raw.length() {
-    let path = raw[skip - 1]
-    if path.contains("/") {
-      return path
-    }
+/// argv[0] → 可执行路径（纯函数，两端同码）：含 `/` 说明调用方已经给了
+/// 路径（相对或绝对），原样用；裸名字（`pi-moon`、`pi-moon.exe`）返回空串，
+/// 由调用方按 PATH 解析。
+pub fn self_exe_path_from_argv0(argv0 : String) -> String {
+  if argv0.is_empty() {
+    return ""
   }
-  ""
+  if argv0.contains("/") || argv0.contains("\\") {
+    argv0
+  } else {
+    ""
+  }
+}
+
+///|
+/// 裸名字在 PATH 上的候选路径列表（纯函数，两端同码），按 PATH 顺序。空 PATH 段
+/// 当当前目录。平台层逐个 `exists && can_execute`，取第一个 —— 文件检查是
+/// async 且两端实现不同，所以这里只出候选。
+///
+/// R4 m-2：按 PATH 裸名字启动时 `PI_MOON_BIN` 以前是空的，prompt 里的
+/// `"$PI_MOON_BIN" session get` 直接 command not found。
+pub fn path_candidates(name : String, path_env : String?) -> Array[String] {
+  let out : Array[String] = []
+  if name.is_empty() {
+    return out
+  }
+  let path = match path_env {
+    Some(value) => value
+    None => return out
+  }
+  if path.is_empty() {
+    return out
+  }
+  for segment in path.split(":").collect() {
+    let dir = if segment.is_empty() { "." } else { segment.to_string() }
+    out.push(dir + "/" + name)
+  }
+  out
 }
 
 ///|

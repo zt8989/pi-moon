@@ -245,3 +245,37 @@ async test "m-1：落盘器 persist 途中 writer 被 observer 换掉 → 不把
   assert_eq(shared.writer.val.unwrap().file, _response.file)
   @fs.rmdir(agent_dir, recursive=true) catch { _ => () }
 }
+
+///|
+async test "m-4：侧栏 /api/sessions 的 time 是真实年月，不是 1970" {
+  // R4 W1：文件名 2026-12-30T13-11-41-507Z 的会话，侧栏给 "1970-01-21T19-37-16-348Z"。
+  let a = @session.new_session_paths("_build/webui-test/m4", "/web/cwd", 1798636348500L)
+  let b = @session.new_session_paths("_build/webui-test/m4", "/web/cwd", 1798636348500L)
+  // new_session_paths 只算路径不建目录；侧栏读的是会话目录本身。
+  let dir = match a.file.rev_find("/") {
+    Some(i) => a.file[:i].to_owned()
+    None => abort("no dir")
+  }
+  @sys.mkdir_p(dir) catch { _ => abort("mkdir") }
+  @fs.write_file(a.file, "{\"type\":\"session\"}\n") catch {
+    _ => abort("write a")
+  }
+  // 让 b 比 a 晚一点：排序新的在前。
+  @async.sleep(15)
+  @fs.write_file(b.file, "{\"type\":\"session\"}\n") catch { _ => abort("write b") }
+  let list = web_session_list(dir)
+  assert_true(list.contains("\"id\":\"" + a.id + "\""))
+  assert_true(list.contains("\"id\":\"" + b.id + "\""))
+  // 新的在前。
+  assert_true(list.find(b.id) < list.find(a.id))
+  // 年份是当下，不是 1970。
+  if list.contains("1970-") {
+    abort("侧栏 time 还是 1970：\{list}")
+  }
+  let stamp = @session.file_timestamp(@sys.now())
+  let year = stamp[:4].to_string()
+  if !list.contains("\"time\":\"" + year + "-") {
+    abort("time 不是 \{year}：\{list}")
+  }
+  @fs.rmdir("_build/webui-test/m4", recursive=true) catch { _ => () }
+}

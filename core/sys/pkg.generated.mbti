@@ -29,6 +29,8 @@ pub async fn mtime(String) -> Int64 raise SysError
 
 pub fn now() -> Int64
 
+pub fn path_candidates(String, String?) -> Array[String]
+
 pub async fn read_bytes(String) -> Bytes raise SysError
 
 pub async fn read_from_process() -> OutputPipe raise SysError
@@ -49,7 +51,9 @@ pub fn restore_vt_output() -> Unit
 
 pub async fn run_capture(String, Array[String], cwd? : String, timeout_ms? : Int32) -> Capture raise SysError
 
-pub fn self_exe_path() -> String
+pub fn self_exe_path_from_argv0(String) -> String
+
+pub async fn self_exe_path_resolved() -> String
 
 pub async fn[X] spawn(@async.TaskGroup[X], String, Array[String], extra_env? : Map[String, String], pipe? : OutputPipe, stdin? : InputPipe, cwd? : String) -> Process raise SysError
 
