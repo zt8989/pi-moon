@@ -92,6 +92,11 @@ pub(all) struct Agent {
   deferred : Array[@loop.Cmd]
   /// 还能处理多少条 action —— 防「effect 又发回同一条 action」的死循环。
   mut budget : Int32
+  /// 正在 await 的 effect 数：flush_deferred 把 deferred 条目 remove(0) 之后就
+  /// await，所以 effect 在跑期间 pending() 恒为 false（queue 空 + deferred 空）。
+  /// 换会话这类「有没有活还在跑」的判断必须看 busy()，不能只看 pending()
+  /// （R6-M1：流式中点新会话因此根本不发 AbortRequest）。
+  mut in_flight : Int
   /// 已经处理过的 action 数（测试与演示用）。
   mut processed : Int32
   /// 每归约一条 action 调一次（渲染层订阅增量用）。
@@ -116,6 +121,7 @@ pub fn Agent::new(
     head: 0,
     deferred: [],
     budget: 100000,
+    in_flight: 0,
     processed: 0,
     observer: None,
     sink: None,
@@ -265,12 +271,24 @@ async fn Agent::flush_deferred(self : Agent) -> Unit {
     let cmd = self.deferred.remove(0)
     let dispatch : Dispatch = { emit: action => self.pump(action), }
     match cmd {
-      @loop.RunAgent(_text) =>
+      @loop.RunAgent(_text) => {
+        // 在飞计数包住 await：effect 在跑期间 busy() 为真，换会话的收尾
+        // 循环靠它等到回合真正落地。
+        self.in_flight = self.in_flight + 1
         // effect 读的是**当前** state（reduce 已把它换成了迁移之后的那一版）。
         (self.table.run_agent)(self.state, dispatch)
-      @loop.RunTools(calls) =>
+        self.in_flight = self.in_flight - 1
+      }
+      @loop.RunTools(calls) => {
+        self.in_flight = self.in_flight + 1
         (self.table.run_tools)(self.state, calls, dispatch)
-      @loop.RunCompact => (self.table.run_compact)(self.state, dispatch)
+        self.in_flight = self.in_flight - 1
+      }
+      @loop.RunCompact => {
+        self.in_flight = self.in_flight + 1
+        (self.table.run_compact)(self.state, dispatch)
+        self.in_flight = self.in_flight - 1
+      }
       @loop.Redispatch(action) => self.pump(action)
       _ => ()
     }
@@ -296,6 +314,15 @@ pub fn Agent::pending(self : Agent) -> Bool {
 /// 不等 effect（`pending` 里的 deferred 会让它等到整个回合结束）。
 pub fn Agent::queued(self : Agent) -> Int {
   self.queue.length() - self.head.to_int()
+}
+
+///|
+/// 有 effect 正在 await 吗（LLM 流式 / 工具执行 / 压缩）。
+///
+/// `pending()` 在 effect 在跑期间恒为 false（条目已从 deferred remove 出来），
+/// 「回合还在跑」的判断必须是 `pending() || busy()`（R6-M1）。
+pub fn Agent::busy(self : Agent) -> Bool {
+  self.in_flight > 0
 }
 
 ///|

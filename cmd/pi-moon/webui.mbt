@@ -22,6 +22,9 @@ fn web_push(shared : WebShared, json : String) -> Unit {
 /// 是新会话；在这个点把 `/api/new` 备好的 writer 换上，400ms 落盘器不可能夹在
 /// 「state 已新、writer 还旧」或「writer 已新、state 还旧」的中间（R4 m-1）。
 fn web_on_reset(shared : WebShared) -> Unit {
+  // 换会话窗口关闭：窗口里的中断标志保持规则随之失效，之后的 UserMessage
+  // 照旧清 abort（新会话的正常开工）。
+  shared.switching.val = false
   match shared.pending.val {
     Some(pending) => {
       shared.writer.val = Some(pending.writer)
@@ -32,6 +35,38 @@ fn web_on_reset(shared : WebShared) -> Unit {
   web_mark_dirty(shared)
 }
 
+///|
+/// action 流 → SSE 事件 + 落盘脏标记 + 换会话窗口的中断标志维护。
+///
+/// UserMessage 上清 abort 是「新回合开工」：上一轮的中断标志不清掉，provider
+/// 一进来就自我掩断。但换会话窗口（switching）里反过来：保持 abort，让窗口
+/// 里归约的输入要么被在跑的 effect 在下一个检查点放弃、要么立即自掩 —— 窗口
+/// 里的回合本来就该随旧会话一起被抛下（R6-M1 W3：先归约 user 再归约
+/// AbortRequest 时，清了标志在跑的 effect 就读不到中断了）。抽成函数让测试
+/// 与 run_webui 共享同一份行为。
+fn web_install_observer(agent : @runtime.Agent, shared : WebShared) -> Unit {
+  agent.observe(action => {
+    match web_event(action, @sys.now()) {
+      Some(json) => web_push(shared, json)
+      None => ()
+    }
+    match action {
+      @action.UserMessage(_) => {
+        if shared.switching.val {
+          shared.abort.val = true
+        } else {
+          shared.abort.val = false
+        }
+        web_mark_dirty(shared)
+      }
+      @action.ConversationReset(_) => web_on_reset(shared)
+      @action.ToolResult(_)
+      | @action.CompactDone(_)
+      | @action.TurnEnd => web_mark_dirty(shared)
+      _ => ()
+    }
+  })
+}
 ///|
 /// 有新内容要落盘：dirty 置真 + 代次推进（R5-M1c）。
 ///
@@ -60,6 +95,7 @@ async fn run_webui(
   let _ = system_prompt
   let shared : WebShared = {
     abort,
+    switching: @ref.Ref(false),
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     dirty: @ref.Ref(false),
@@ -68,25 +104,7 @@ async fn run_webui(
     pending: @ref.Ref(None),
     persist_lock: @async.Mutex(),
   }
-  // action 流 → SSE 事件；顺带标记「会话文件脏了」。
-  agent.observe(action => {
-    match web_event(action, @sys.now()) {
-      Some(json) => web_push(shared, json)
-      None => ()
-    }
-    match action {
-      @action.UserMessage(_) => {
-        // 新回合开工：上一轮的中断标志清掉，否则 provider 一进来就自我掐断。
-        shared.abort.val = false
-        web_mark_dirty(shared)
-      }
-      @action.ConversationReset(_) => web_on_reset(shared)
-      @action.ToolResult(_)
-      | @action.CompactDone(_)
-      | @action.TurnEnd => web_mark_dirty(shared)
-      _ => ()
-    }
-  })
+  web_install_observer(agent, shared)
   // web_abort 要被 provider 闭包读到 —— 这里再包一层当前值同步已经完成
   // （abort 就是 main.mbt 传进来的同一个 Ref）。
   let _ = abort
@@ -103,14 +121,13 @@ async fn run_webui(
       while true {
         @async.sleep(400)
         if shared.dirty.val {
-          // 换会话窗口期（/api/new 已把 reset 入队、还没归约）：不 flush。此时
-          // state 还是旧会话，而 writer 马上要换成新文件 —— 拿新 writer flush
-          // 旧 state 就是旧对话泄漏进新文件；旧会话的尾巴已由 /api/new 自己在
-          // 锁内补 flush 过，reset 归约时 observer 会把 dirty 重新置真，新会话
-          // 第一条消息照常落盘。
-          if shared.pending.val is Some(_) {
-            continue
-          }
+          // 换会话窗口期（/api/new 已把 reset 入队、还没归约）：state 还是旧
+          // 会话，shared.writer 也还是旧 writer（两者同在 reset 归约的那一刻
+          // 才换新，且换新是无 yield 的原子段）—— 拿旧 writer flush 旧 state
+          // 恰好把窗口里迟到的回合尾巴补进旧文件（R6-M1：abort 超时的卡死
+          // effect 输出落在 reset 归约之前，旧文件不再缺尾巴）。「新 writer +
+          // 旧 state」不存在；「中途 reset 归约」由 web_persist_locked 的
+          // 回写守卫挡住（writer 已换则不回写、不注入 SessionPersisted）。
           shared.persist_lock.acquire()
           let gen0 = shared.dirty_gen.val
           web_persist_locked(shared, agent)
@@ -182,6 +199,7 @@ async fn web_body(body : &@io.Reader) -> String {
     err => "JSON 解析失败：" + err.to_string()
   }
 }
+
 
 ///|
 /// 环驱动器的一圈：有活跑环，跑完判一次自动压缩。
@@ -323,9 +341,7 @@ async fn web_handle(
       Some(kind) =>
         // 只入队不跑环：send() 会在 handler 上下文里把整个在跑的 LLM 回合
         // await 到结束，这个 HTTP 请求就卡到回合完。泵 ≤120ms 后会归约它。
-        agent.enqueue(
-          @action.QueueInput({ text: expanded, content: [], kind, }),
-        )
+        agent.enqueue(@action.QueueInput({ text: expanded, content: [], kind, }))
       None =>
         if agent.state.phase == @common.Idle {
           agent.enqueue(@action.UserMessage({ text: expanded, content: [], }))
@@ -431,23 +447,39 @@ async fn web_new_session(
     }
     None => ()
   }
-  // 回合在跑：先请求中止 —— 点「新会话」的语义就是抛下当前回合。不等的话，
-  // 回合剩余的输出（steer 注入、工具结果、迟到的 LlmDone）会在收尾 persist
-  // 之后、reset 归约之前落到旧 state 上，被 reset 抹掉且没落盘（真机探针
-  // 抓到过：连发 10 条 + 连点 10 次，6 条丢）。有界等待 effect 收尾（abort
-  // 后 provider 流会在下一个检查点退出），超时则继续 —— 不让一个卡死的
-  // 请求永远挡住换会话。
-  if agent.pending() {
+  // 新文件先建好、header 先写（R6-M1，W4 窗口）：init_file 是 async IO，
+  // 放在收尾 flush 循环之后的话，「flush 成功 → enqueue(reset)」之间就有
+  // await —— 窗口里到达并被泵归约的 user 排在 reset 前面、却不在最后一次
+  // flush 里，两个文件都没有（单元 W4：30 次 26 丢）。提前建好之后，这一段
+  // 不再有任何 await。
+  let new_paths = @session.new_session_paths(agent_dir, cwd, @sys.now())
+  let new_writer = @session.SessionWriter::new(new_paths.file, new_paths.id)
+  // header 立即落盘：响应 id 从这一刻起就有对应文件（R5-M1b）。写失败不拦
+  // 新会话：writer 保持未写状态，之后第一次 flush 会补 header。
+  let new_writer = new_writer.init_file(cwd) catch { _ => new_writer }
+  // 回合在跑（队列非空 / deferred 非空 / **effect 在跑**）：先请求中止 ——
+  // 点「新会话」的语义就是抛下当前回合。旧门只看 pending()，而 flush_deferred
+  // 先 remove(0) 再 await，effect 在跑期间 pending() 恒为 false —— 流式中点
+  // 新会话根本不发 AbortRequest，回答归约到旧 state 后被 reset 抹掉、落盘器
+  // 又因 pending 跳过，旧文件永远缺这条回答（R6-M1 真机 50/300/1500ms 三档
+  // 22/22 丢）。有界等待 effect 收尾（abort 后 provider 流在下一个检查点
+  // 退出），超时则继续 —— 不让一个卡死的请求永远挡住换会话。
+  if agent.pending() || agent.busy() {
+    shared.switching.val = true
     shared.abort.val = true
     agent.enqueue(@action.AbortRequest)
     let mut waited = 0
-    while agent.pending() && waited < 500 {
+    while (agent.pending() || agent.busy()) && waited < 500 {
       @async.sleep(10)
       waited = waited + 1
     }
-    // 下一回合开工时 observer 会把 abort 清掉；这里先清，避免窗口期里
-    // 新入队的输入被旧的中断标志抬断。
-    shared.abort.val = false
+    if !(agent.pending() || agent.busy()) {
+      // 已安静：abort 可以清（窗口期里新到的输入由 switching 让 observer
+      // 保持中断标志，不用这里管；reset 归约时窗口关闭）。
+      shared.abort.val = false
+    }
+    // 超时仍忙：留着 abort=true 与 switching=true，让在跑的 effect 在下一个
+    // 检查点停；期间落盘器照常能把迟到的输出补进旧文件（见下面 skip 的放宽）。
   }
   // reset 排在队列最后：此刻队列里已入队的动作全都属于旧会话，必须先等泵把
   // 它们归约完（只等归约，不等在跑的 effect —— 回合进行中点新会话不能被卡到
@@ -456,26 +488,29 @@ async fn web_new_session(
     @async.sleep(2)
   }
   // 先等已入队的动作归约完，再 persist；循环到「一次 flush 期间没有任何新
-  // 动作归约、队列也空」为止。期间到达的消息全部进旧文件（代次校验，R5-M1c）。
-  // 等待必须真 yield（sleep）：flush 没有新内容时一次 IO 都不做，不 yield
-  // 泵就永远轮不到，队列永远清不空。
+  // 动作归约、队列也空、也没有在跑的 effect」为止。期间到达的消息全部进旧
+  // 文件（代次校验，R5-M1c）。busy 是 R6-M1 补的退出条件：在跑 effect 迟到的
+  // llm.done / turn.end 不等它落地就 enqueue reset 的话，那些输出会落到新
+  // state 上（泄漏进新会话）。等待必须真 yield（sleep）。上限 ~12s：abort 没
+  // 被 effect 侧理睬（should_abort 不轮询）时不能永远挡住换会话。
+  let mut tail_ticks = 0
   while true {
     while agent.queued() > 0 {
       @async.sleep(2)
     }
     let gen_before = shared.dirty_gen.val
     web_persist_locked(shared, agent)
-    if shared.dirty_gen.val == gen_before && agent.queued() == 0 {
+    if shared.dirty_gen.val == gen_before && agent.queued() == 0 && !agent.busy() {
       break
     }
+    tail_ticks = tail_ticks + 1
+    if tail_ticks > 6000 {
+      break
+    }
+    @async.sleep(2)
   }
   // —— 从这里到 enqueue 是无 yield 的原子段 ——
   // 已入队的动作都已归约且都在旧文件里；reset 入队就是队列最后一条。
-  let new_paths = @session.new_session_paths(agent_dir, cwd, @sys.now())
-  let new_writer = @session.SessionWriter::new(new_paths.file, new_paths.id)
-  // header 立即落盘：响应 id 从这一刻起就有对应文件（R5-M1b）。写失败不拦
-  // 新会话：writer 保持未写状态，之后第一次 flush 会补 header。
-  let new_writer = new_writer.init_file(cwd) catch { _ => new_writer }
   agent.enqueue(
     @action.ConversationReset({
       session_id: Some(new_paths.id),
@@ -512,16 +547,18 @@ async fn web_persist_locked(
         }
       }
       // 回写守卫：flush 有 await，回来时 writer 可能已被 observer 换成新会话
-      // 的 —— 只回写还是同一文件的那个（旧 writer 的推进版）。
+      // 的 —— 只回写还是同一文件的那个（旧 writer 的推进版）。SessionPersisted
+      // 也只在仍是同一会话时注入：reset 中途归约的话，旧 cursor 注到新 state
+      // 上会把新会话的 persisted_seq 顶高，新会话开头的记录会被跳过。
       let still_current = match shared.writer.val {
         Some(current) => current.file == taken.file
         None => false
       }
       if still_current {
         shared.writer.val = Some(next)
-      }
-      agent.reduce_inline(@action.SessionPersisted(cursor)) catch {
-        _ => ()
+        agent.reduce_inline(@action.SessionPersisted(cursor)) catch {
+          _ => ()
+        }
       }
     }
   }

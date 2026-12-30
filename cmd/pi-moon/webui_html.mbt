@@ -25,6 +25,12 @@
 /// 一条 Web 会话的共享状态（全部 Ref：observer 回调是同步上下文）。
 struct WebShared {
   abort : @ref.Ref[Bool]
+  /// 换会话窗口（/api/new 从发 AbortRequest 到 reset 归约）：窗口里新到的
+  /// UserMessage **不清**中断标志反而保持它 —— 否则泵先归约窗口里的 user、
+  /// 再归约 AbortRequest 时，在跑的 effect 读到的 abort 已被清掉，回合跑到
+  /// 尾才停，回答丢在旧 state 上被 reset 抹掉（R6-M1 W3）。reset 归约时
+  /// （web_on_reset）清掉。
+  switching : @ref.Ref[Bool]
   /// SSE 事件队列（已序列化的 JSON 字符串）；`base` 是队首的绝对序号，
   /// 消费方的 cursor 用绝对序号对比，砍前半不影响正确性。
   events : @ref.Ref[Array[String]]

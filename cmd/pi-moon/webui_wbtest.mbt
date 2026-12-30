@@ -86,6 +86,7 @@ fn web_test_shared(
 ) -> WebShared {
   {
     abort: @ref.Ref(false),
+    switching: @ref.Ref(false),
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     dirty: @ref.Ref(false),
