@@ -148,3 +148,8 @@ stderr 会打出这一次用的是哪个文件、恢复了多少：
 - **工具集以恢复出来的记录为准**：有 `tools.changed` 就用它，否则用
   `prompt.init` 里那批；即使当前 `settings.json` 改了 `defaultTools` 也不会
   覆盖会话里的选择（否则历史里的 toolCall 会对不上）。
+- **Web 桥的会话**（issue #38）：每个页面会话一对文件（`x-pi-moon-session` →
+  内核会话），绑定关系记在 `<agent dir>/web-bindings.jsonl`（解绑写墓碑行）。
+  服务重启后按索引懒加载：首次被请求时 `load_session`（显式传 `trace_path` ——
+  规范布局里轨迹与会话同名不同目录）读回，经 `SessionRestored` 装进新 Agent。
+  页面删会话只解绑（移出注册表 + 墓碑），文件对保留，`--session <id>` 仍可恢复。

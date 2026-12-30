@@ -17,21 +17,13 @@
 //     思考级别与工具开关（页面 UI 恒发 deepseek-flash，真实选择走头）。
 //     模型头只在内核清单（GET /models 同源）里命中才切，否则忽略（issue #49）；
 //     search 头暂忽略。
+//   - x-pi-moon-session 请求头把页面会话绑到对应的内核会话（每个页面会话一个
+//     内核 Agent，issue #38；首现新建即 #37）；连接只是日志读者，断开不影响
+//     后台回合（绑定与注册表见 webpage_session.mbt）。
 //
-// 线程模型：run_forever 为每个连接跑独立 task；/messages 的处理会一直占着这条
-// 连接写 SSE，agent 的环在另一个 task 里由 pending 驱动（见 webpage_server.mbt），
-// 两边靠 bridge_events 队列衔接。
-
-///|
-/// 一条 Web 会话的共享状态（全部 Ref：observer 回调是同步上下文）。
-struct WebShared {
-  abort : @ref.Ref[Bool]
-  /// 协议桥（/messages）正在等待的 action 队列：observer 同步 push，
-  /// 桥在响应连接里逐条取出翻译成 Anthropic SSE。
-  bridge_events : @ref.Ref[Array[@action.AgentAction]]
-  /// 会话文件需要落盘（TurnEnd / 工具结果之后置真，落盘器消费）。
-  dirty : @ref.Ref[Bool]
-}
+// 线程模型：run_forever 为每个连接跑独立 task；/messages 的处理一直占着这条
+// 连接写 SSE，各条目的回合在各自驱动任务里推进，janitor 定期落盘
+// （见 webpage_server.mbt / webpage_session.mbt），读者按游标从条目日志里取事件。
 
 ///|
 /// 一个已上传的附件（页面 Files API 的内存存储；进程重启即失效）。
@@ -64,42 +56,6 @@ fn web_file_kind(mime : String) -> String {
 }
 
 ///|
-/// json 字符串转义。
-fn web_escape(text : String) -> String {
-  let buf = StringBuilder()
-  for ch in text {
-    match ch {
-      '"' => buf.write_string("\\\"")
-      '\\' => buf.write_string("\\\\")
-      '\n' => buf.write_string("\\n")
-      '\t' => buf.write_string("\\t")
-      '\r' => ()
-      c =>
-        if c < '\u{0020}' {
-          buf.write_string("\\u{")
-          buf.write_string(c.to_int().to_string())
-          buf.write_string("}")
-        } else {
-          buf.write_char(c)
-        }
-    }
-  }
-  buf.to_string()
-}
-
-///|
-/// json 字符串字面量（带引号）。
-fn web_q(text : String) -> String {
-  "\"" + web_escape(text) + "\""
-}
-
-///|
-/// json 转义入口（桥内统一走这个名字，见本文件 web_q）。
-fn bridge_q(text : String) -> String {
-  web_q(text)
-}
-
-///|
 /// Anthropic SSE 一帧：`event: <type>\ndata: <json>\n\n`。
 fn bridge_frame(event_type : String, json : String) -> String {
   "event: " + event_type + "\ndata: " + json + "\n\n"
@@ -128,11 +84,12 @@ async fn bridge_fail(
 
 ///|
 /// GET /models —— 页面启动校验与模型清单。列出配置里的全部 provider/model，
-/// 附带 default（内核当前模型）。
+/// 附带 default（该页面会话绑定的内核会话当前模型；没绑过 → 0 号的）。
 async fn bridge_models(
   conn : @http.ServerConnection,
-  agent : @runtime.Agent,
+  shared : WebShared,
   config : @provider.PiConfig,
+  session_header : String?,
 ) -> Unit raise {
   let buf = StringBuilder()
   buf.write_string("{\"object\":\"list\",\"data\":[")
@@ -160,7 +117,7 @@ async fn bridge_models(
       "{\"id\":\"deepseek-flash\",\"object\":\"model\",\"display_name\":\"pi-moon default\",\"owned_by\":\"pi-moon\"}",
     )
   }
-  buf.write_string("],\"default\":" + bridge_q(agent.state.model_id) + "}")
+  buf.write_string("],\"default\":" + bridge_q(web_default_model(shared, session_header)) + "}")
   conn.send_response(200, "OK", extra_headers={
     "Content-Type": "application/json",
     "Cache-Control": "no-store",

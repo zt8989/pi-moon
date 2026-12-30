@@ -1,7 +1,11 @@
 // POST /anthropic/v1/messages —— 桥的主路径。
 //
-// 请求 → 提取最后一条 user 输入（附件还原）→ 投给内核 agent →
-// observe 的 action 流实时翻成 Anthropic SSE 事件写回连接 → TurnEnd 收尾。
+// 请求 → 绑定条目（x-pi-moon-session，webpage_session.mbt）→ 提取最后一条 user 输入
+// （附件还原）→ 认领 / 投递给条目的 Agent → 从条目的事件日志里逐条取出 action
+// 翻成 Anthropic SSE 写回连接 → TurnEnd 收尾。
+//
+// 连接只是日志读者：断开（页面停止 / 刷新 / 断网）只让读者走人，回合照跑、
+// 照常落盘，不触发任何中断（#46 的边界，见 README）。
 //
 // 事件映射（内核 action → Anthropic 流）：
 //   TurnStart            → message_start（model=本轮生效模型：头切换成功则为切换后的）+ content_block_start(thinking)
@@ -18,7 +22,10 @@
 /// 一条 /messages 请求的会话桥：SSE 写回 + 事件翻译。
 struct Bridge {
   conn : @http.ServerConnection
-  shared : WebShared
+  /// 本请求绑定的条目（x-pi-moon-session）。
+  entry : KernelSession
+  /// 本读者的绝对游标（entry.base + events 下标）。
+  cursor : @ref.Ref[Int]
   /// SSE 序列号：content block 的临时 index。
   mut block_index : Int
   /// thinking 块是否已开。
@@ -193,10 +200,10 @@ async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool rais
 }
 
 ///|
-/// POST /anthropic/v1/messages 的完整处理：读 body → 解析 → 投内核 → SSE 回写。
+/// POST /anthropic/v1/messages 的完整处理：读 body → 解析 → 绑定条目 → 投内核
+/// → SSE 回写。
 async fn bridge_messages(
   conn : @http.ServerConnection,
-  agent : @runtime.Agent,
   shared : WebShared,
   config : @provider.PiConfig,
   skills : Array[@context.Skill],
@@ -293,7 +300,21 @@ async fn bridge_messages(
     bridge_fail(conn, 400, "Bad Request", "request has no user message")
     return
   }
-  // ── 请求头：模型 / 思考 / 搜索 ──
+  // ── 绑定：x-pi-moon-session = 页面会话 id（issue #38；首现新建即 #37）──
+  let entry = match web_entry_for(shared, web_session_key(header_get(headers, "x-pi-moon-session"))) {
+    Some(entry) => entry
+    None => {
+      bridge_fail(conn, 503, "Service Unavailable", "内核会话数已达上限（都有回合在跑），请稍后重试")
+      return
+    }
+  }
+  // ── 认领（同步；紧跟绑定，任何挂起点之前，防淘汰）+ 读者登记 ──
+  // 游标 = 登记时的绝对队尾：本请求只翻译之后归约的 action。
+  let claimed = web_turn_claim(entry)
+  let cursor = @ref.Ref(entry.base.val + entry.events.val.length())
+  let reader_id = web_reader_add(entry, cursor)
+  // ── 请求头：模型 / 思考 / 搜索（读本条目 Agent 的 state；不得引入挂起点）──
+  let agent = entry.agent
   let model_header = header_get(headers, "x-pi-moon-model")
   let thinking_header = header_get(headers, "x-pi-moon-thinking")
   let search_header = header_get(headers, "x-pi-moon-search")
@@ -326,10 +347,10 @@ async fn bridge_messages(
     // 搜索开关桥到工具集：MVP 先忽略（内核默认工具集已含可用工具）。
   }
   // ── 投给内核 ──
-  // 中断标志复位由启动器的 observer 做（webpage_server.mbt）；这里只投输入。
   let expanded = expand_skill_input(input_text, skills) catch { _ => input_text }
-  // 附件块 + 文本合成 UserInput。
+  let mut queued = false
   if !input_text.is_empty() || input_content.length() > 0 {
+    // 附件块 + 文本合成 UserInput。
     let content = if input_text.is_empty() {
       input_content
     } else {
@@ -345,18 +366,10 @@ async fn bridge_messages(
     } else {
       content
     }
-    if agent.state.phase == @common.Idle {
-      shared.abort.val = false
-      agent.enqueue(@action.UserMessage({ text: expanded, content: content2, }))
-    } else {
-      agent.enqueue(
-        @action.QueueInput({
-          text: expanded,
-          content: content2,
-          kind: @common.Steer,
-        }),
-      )
-    }
+    // 重新取着投：expand_skill_input 的挂起点期间条目的 Agent 可能已被预算回收
+    // 换新，web_dispatch_claimed 内部会重新读 entry.agent。三个决定各用各的判据
+    // （判据的推导见 webpage_session.mbt 的 web_dispatch_claimed）。
+    queued = web_dispatch_claimed(shared, entry, claimed, expanded, content2)
   }
   // ── SSE 响应头 ──
   conn.send_response(200, "OK", extra_headers={
@@ -367,73 +380,124 @@ async fn bridge_messages(
   })
   let bridge : Bridge = {
     conn,
-    shared,
+    entry,
+    cursor,
     block_index: -1,
     thinking_open: false,
     text_open: false,
     error_text: None,
   }
-  // message_start：内核当前（可能已被头切换）模型。
+  // message_start：本条目的内核会话 id + 当前（可能已被头切换）模型。
   bridge_send(
     bridge,
     "message_start",
     "{\"type\":\"message_start\",\"message\":{\"id\":\"" +
-    agent.state.session_id +
+    entry.agent.state.session_id +
     "\",\"model\":" +
     bridge_q(effective_model) +
     ",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}",
   )
-  // 消费 action 流：observer（服务端）把 action 推进 shared.bridge_events，
-  // 这里逐条取出翻成 Anthropic SSE 写回连接，直到 TurnEnd。
-  bridge_consume(bridge)
+  // 消费事件日志：这里逐条取出翻成 Anthropic SSE 写回连接，直到自己这回合的
+  // TurnEnd。连接断了写帧会抛错：读者走人，回合照跑、照常落盘，不中断。
+  try {
+    bridge_consume(bridge, queued)
+  } catch {
+    _ => ()
+  }
+  web_reader_release(entry, reader_id)
 }
 
 ///|
-/// 桥的 action 消费循环：等 TurnEnd 收尾。中断请求（AbortRequest）导致内核
-/// 提前 TurnEnd，这里同样正常收流；连接断了写帧会抛错，由 web_handle 的
-/// catch 收掉。
-async fn bridge_consume(self : Bridge) -> Unit raise {
-  // 游标：bridge_events 是共享队列（并发的其他 /messages 请求也会投输入），
-  // 桥只消费自己发起回合之后的增量；从当前队尾起步。
-  let mut cursor = self.shared.bridge_events.val.length()
-  let mut done = false
+/// 排队流：上一回合的 TurnEnd 之后，followUp 是否真的开跑了。
+/// TurnEnd 迁移在同一归约里把 followUp 投进新回合（相位同步置 Thinking），
+/// 所以看相位就够；新回合已经整个跑完的极端情形看日志里随后的 LlmStarted。
+/// `after` 是 TurnEnd 之后的绝对游标（裁剪只丢所有读者已读的前缀，
+/// 本读者还没读到那里，之后的事件一定还在）。
+fn web_followup_started(entry : KernelSession, after : Int) -> Bool {
+  if entry.agent.state.phase != @common.Idle {
+    return true
+  }
+  let last = entry.base.val + entry.events.val.length()
+  let mut i = after
+  while i < last {
+    if entry.events.val[i - entry.base.val] is @action.LlmStarted {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// 桥的 action 消费循环：等自己这回合的 TurnEnd 收尾。
+///
+/// 非排队流：从登记游标起逐条翻译，直到 TurnEnd。
+/// 排队流（queued=true）：先跳过上一回合的剩余事件（含它的 TurnEnd），等新回合
+/// 的第一个事件出现再翻译，直到新回合的 TurnEnd。三道保险：
+///   ① 绝对上限 WEB_FOLLOWUP_WAIT_MS：超时给 error 帧并收尾（排队的消息留在
+///      内核队列里，上一回合结束后仍会被执行并落盘，不撤回）；
+///   ② 丢失检测：TurnEnd 后短窗口内没等到新回合的第一个事件（followUp 没投 ——
+///      上一回合被中断时内核不投队列）→ error 帧请用户重发；
+///   ③ ~2 分钟没有任何 action：极长工具执行也该有进度；超时按错误收流（现有语义）。
+async fn bridge_consume(self : Bridge, queued : Bool) -> Unit raise {
+  let entry = self.entry
+  let started = @sys.now()
+  let mut skipping = queued
   let mut ticks = 0
+  let mut done = false
   while !done {
     @async.sleep(60)
-    let events = self.shared.bridge_events.val
-    if cursor < events.length() {
-      let mut i = cursor
-      while i < events.length() {
-        done = bridge_action(self, events[i]) catch { _ => done }
-        if done {
-          break
+    let last_abs = entry.base.val + entry.events.val.length()
+    if self.cursor.val < last_abs {
+      let mut progressed = false
+      while self.cursor.val < last_abs && !done {
+        // 索引必须现读 entry.base：bridge_action 写 socket 是挂起点，挂起期间
+        // janitor 可能裁剪日志（base 前移、events 换新数组），用旧快照算下标
+        // 会越界。裁剪只丢所有读者已读的前缀，本读者的 cursor 永远 ≥ base，
+        // cursor - base 现算恒合法。
+        let action = entry.events.val[self.cursor.val - entry.base.val]
+        self.cursor.val = self.cursor.val + 1
+        progressed = true
+        if skipping {
+          if action is @action.TurnEnd {
+            // 上一回合收尾。followUp 若被投递，新回合的事件会在同一批归约里
+            // 紧随其后；等不到 = 上一回合被中断、队列没投。
+            skipping = false
+            if !web_followup_started(entry, self.cursor.val) {
+              self.error_text = Some("上一回合被中断，本条消息未处理，请重发")
+              done = true
+            }
+          }
+          continue
         }
-        i = i + 1
+        // 写失败（连接断了）直接上抛：外层 catch 摘读者，回合照跑、照常落盘。
+        // 不在这里吞错 —— 吞了读者就永远不释放，日志也永远清不掉。
+        done = bridge_action(self, action)
       }
-      // 消费完把已读部分砍掉：队列只属于当前活跃的桥（同一时刻只有一条
-      // /messages 在跑；其他入口投的输入也会经过这条路径被翻掉 —— 无妨，
-      // 它们是 TurnStart/TurnEnd 之间的合法 action）。
-      cursor = events.length()
-      if done && events.length() > 64 {
-        let remaining : Array[@action.AgentAction] = []
-        for j in 64..<events.length() {
-          remaining.push(events[j])
-        }
-        self.shared.bridge_events.val = remaining
-        cursor = 64
+      if progressed {
+        ticks = 0
       }
-      ticks = 0
     } else {
       ticks = ticks + 1
       // ~2 分钟没有任何 action：极长工具执行也该有进度；超时说明环死了，
-      // 按错误收流，页面能恢复输入。
+      // 按错误收流，页面能恢复输入。回合照跑（可能在跑极长的工具，页面已放弃）。
       if ticks > 2000 {
         self.error_text = Some("服务器长时间没有进展，连接已收尾。请重试。")
         done = true
       }
     }
+    // 排队等待是绝对时限：不论上一回合是否还在出字。
+    if skipping && @sys.now() - started > WEB_FOLLOWUP_WAIT_MS.to_int64() {
+      self.error_text = Some("上一回合仍在后台生成，本条消息已排队、稍后会被处理")
+      done = true
+    }
   }
-  // 收尾帧：message_delta + message_stop（错误时先发 error 帧）。
+  web_finish_stream(self)
+}
+
+///|
+/// 收尾帧：error（若有）→ message_delta(end_turn) → message_stop → 结束响应。
+async fn web_finish_stream(self : Bridge) -> Unit raise {
   match self.error_text {
     Some(error) => {
       bridge_close_thinking(self)

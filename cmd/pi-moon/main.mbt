@@ -489,6 +489,51 @@ fn resolved_model_spec(
 }
 
 ///|
+/// provider 的钩子组。Web 模式不写 stdout（流式增量走 SSE，agent.observe 发的
+/// action），should_abort 读传入的中断标志：headless 传恒假的 Ref；Web 模式
+/// 每个条目传自己的 abort（/api/abort 定向置真，observer 在新回合开工时复位）。
+fn provider_hooks(
+  abort : @ref.Ref[Bool],
+  web_mode : Bool,
+  show_thinking : Bool,
+  show_tool_progress : Bool,
+) -> @provider.ProviderHooks {
+  {
+    on_content: async fn(text) {
+      if !web_mode {
+        @sys.write_out(text) catch {
+          _ => ()
+        }
+      }
+    },
+    on_thinking: async fn(text) {
+      if !web_mode && show_thinking {
+        @sys.write_err(text) catch {
+          _ => ()
+        }
+      }
+    },
+    on_tool_progress: async fn(tool_name, blocks) {
+      if !web_mode && show_tool_progress {
+        let text = @message.contents_text(blocks)
+        let line = match text.rev_find("\n") {
+          Some(index) => text[index + 1:].to_owned()
+          None => text
+        }
+        let (line, _) = @tools.truncate_line(line, max_chars=100)
+        @sys.write_err("\r\u{001b}[2K[" + tool_name + "] " + line) catch {
+          _ => ()
+        }
+      }
+    },
+    should_abort: fn() {
+      abort.val
+    },
+    on_tick: async fn(_dispatch) { () },
+  }
+}
+
+///|
 async fn seed(
   agent : @runtime.Agent,
   system_prompt : String,
@@ -1052,7 +1097,9 @@ async fn run(args : CliArgs) -> Unit {
   let fallback_model = resolved_model_spec(resolved)
   let loaded = match paths {
     Some(paths) =>
-      @session.load_session(paths.session, session_id) catch {
+      // 规范布局里轨迹与会话同名不同目录，必须把 trace_path 指过去；
+      // 不传会按老布局找 path + ".trace"，轨迹读不到，再落盘会撞坏轨迹文件。
+      @session.load_session(paths.session, session_id, trace_path=paths.trace) catch {
         err => {
           eprintln("[session] " + err.to_string())
           None
@@ -1106,58 +1153,44 @@ async fn run(args : CliArgs) -> Unit {
     }
     None => None
   }
-  // Web 模式（交互）的中断标志：浏览器点「中断」/按 Esc 时置真，provider 与
-  // 工具的 should_abort 闭包轮询它。headless（-p / 管道）下永远为假 ——
+  // Web 模式（交互）的中断标志：headless 钩子用（恒假；/api/abort 的定向中断
+  // 走各条目自己的标志，见 provider_hooks / 工厂）。headless（-p / 管道）下
   // 终端中断就是杀进程，不需要软中断。
   let web_abort : @ref.Ref[Bool] = @ref.Ref(false)
   let web_mode = args.interactive
-  let hooks : @provider.ProviderHooks = {
-    on_content: async fn(text) {
-      // Web 模式下流式增量走 SSE（agent.observe 里发的 action），不写 stdout。
-      if !web_mode {
-        @sys.write_out(text) catch {
-          _ => ()
-        }
-      }
-    },
-    on_thinking: async fn(text) {
-      if !web_mode && args.show_thinking {
-        @sys.write_err(text) catch {
-          _ => ()
-        }
-      }
-    },
-    on_tool_progress: async fn(tool_name, blocks) {
-      if !web_mode && args.show_tool_progress {
-        let text = @message.contents_text(blocks)
-        let line = match text.rev_find("\n") {
-          Some(index) => text[index + 1:].to_owned()
-          None => text
-        }
-        let (line, _) = @tools.truncate_line(line, max_chars=100)
-        @sys.write_err("\r\u{001b}[2K[" + tool_name + "] " + line) catch {
-          _ => ()
-        }
-      }
-    },
-    should_abort: fn() {
-      web_abort.val
-    },
-    on_tick: async fn(_dispatch) { () },
+  let hooks = provider_hooks(web_abort, web_mode, args.show_thinking, args.show_tool_progress)
+  // 恢复装载段（两模式共用）：headless 直接 send；Web 模式经工厂装进各条目。
+  let restore_data : @action.SessionRestoredData? = match loaded {
+    Some(loaded) =>
+      Some({
+        prompt: prompt_data,
+        tools: current_tools,
+        model: model_spec,
+        messages: loaded.messages,
+        trace: loaded.trace,
+        persisted_seq: loaded.persisted_seq,
+      })
+    None => None
   }
+  // Web 模式的宿主调用串行锁：扩展 / 远程宿主的行协议一次只有一条在途
+  // （core/rpc/rpc.mbt 硬约束：读到的响应 id 对不上就丢掉继续等），多 Agent
+  // 并发调同一宿主会互相吃掉响应而永久挂起 —— 全部调用与 emit 过同一把锁。
+  let host_lock : @async.Mutex = @async.Mutex::Mutex()
   // 扩展注册的工具接进同一条工具 effect：名字归扩展就交给宿主跑，归远程
   // 注册表就交远程宿主跑，其余照旧本地执行（路由链见 `run_tools_with_hooks`）。
   // 两个事件（`tool_execution_start/end`）对所有工具都发，与 pi 同口径 ——
-  // 扩展靠它做审计 / 提醒。
+  // 扩展靠它做审计 / 提醒。宿主调用经 web_serial 持 host_lock 串行。
   let external : @provider.ExternalTools? = if ext_runtime.is_empty() {
     None
   } else {
     Some({
       owns: fn(name) { ext_runtime.owns(name) },
-      run: async fn(call) { ext_runtime.call_tool(call) },
+      run: async fn(call) {
+        web_serial(host_lock, async fn() { ext_runtime.call_tool(call) })
+      },
       emit: async fn(event, payload) {
         let parsed = @json.parse(payload) catch { _ => Json::object(Map([])) }
-        ext_runtime.emit(event, parsed)
+        web_serial(host_lock, async fn() { ext_runtime.emit(event, parsed) })
       },
     })
   }
@@ -1166,7 +1199,7 @@ async fn run(args : CliArgs) -> Unit {
       Some({
         owns: fn(name) { session.owns(name) },
         run: async fn(call) {
-          let outcome = session.call_tool(call)
+          let outcome = web_serial(host_lock, async fn() { session.call_tool(call) })
           // 故障诊断（含宿主噪音行）进 stderr：会话文件与轨迹记的是结果，
           // 逐行诊断在这里；措辞里已带上宿主最近的噪音（console 之类）。
           if outcome.is_error {
@@ -1181,6 +1214,105 @@ async fn run(args : CliArgs) -> Unit {
         },
       })
     None => None
+  }
+  // 会话写句柄（两模式都要）：恢复的会话游标接在盘上位置，新会话从 0 写起。
+  let mut writer : @session.SessionWriter? = match paths {
+    Some(paths) =>
+      Some(
+        match loaded {
+          Some(loaded) =>
+            @session.SessionWriter::restored(paths.session, paths.trace, loaded)
+          None =>
+            @session.SessionWriter::new(paths.session, paths.trace, session_id)
+        },
+      )
+    None => None
+  }
+  // Web 模式（交互 = Web UI）：起本地 HTTP 服务，浏览器就是唯一的界面。
+  // 0 号条目与后续条目都经工厂造，保证 hooks / effect 表 / 宿主锁同一套。
+  if web_mode {
+    let web_factory : WebAgentFactory = {
+      create: async fn(session_id, restore, abort) -> @runtime.Agent {
+        let hooks = provider_hooks(abort, true, args.show_thinking, args.show_tool_progress)
+        let table = match remote_executor {
+          Some(runner) =>
+            @provider.effect_table_with_hooks(config, options, hooks, external?, remote=runner)
+          None => @provider.effect_table_with_hooks(config, options, hooks, external?)
+        }
+        let agent = @runtime.Agent::new(
+          initial_state(
+            resolved,
+            args.idle_timeout_ms,
+            prompt_data.system_prompt,
+            active_tool_names,
+            session_id,
+          ),
+          table,
+          fn() { @sys.now() },
+        )
+        // 扩展的事件钩子：`turn_start` / `turn_end` 由环上的 action 流送出去
+        // （送达推迟到下一个 effect 边界，见 `@runtime.EventSink`）。
+        // emit 走 external 的包装（内部持 host_lock）。
+        if !ext_runtime.is_empty() {
+          let turns = @ref.Ref(0)
+          agent.deliver_actions({
+            deliver: async fn(action) {
+              match action {
+                @action.TurnStart => {
+                  turns.val = turns.val + 1
+                  (external.unwrap().emit)("turn_start", turn_payload("turn_start", turns.val).stringify())
+                }
+                @action.TurnEnd =>
+                  (external.unwrap().emit)("turn_end", turn_payload("turn_end", turns.val).stringify())
+                _ => ()
+              }
+            },
+          })
+        }
+        // 这个 Agent 还没有驱动任务：send 是安全的（装载跑完就停）。
+        // observer 不在这里设 —— 条目的 web_attach_observer 另挂。
+        match restore {
+          Some(data) => agent.send(@action.SessionRestored(data))
+          None => seed(agent, prompt_data.system_prompt, current_tools, model_spec)
+        }
+        // 压缩参数读 `settings.json` 的 `compaction` 段（与 pi 同一份配置）。
+        agent.send(@action.CompactSettingsChanged(config.compaction))
+        agent
+      },
+    }
+    let agent0 = (web_factory.create)(session_id, restore_data, @ref.Ref(false)) catch {
+      err => {
+        runtime_failure(err.to_string())
+        return
+      }
+    }
+    match loaded {
+      Some(loaded) =>
+        eprintln(
+          "[session] 恢复 " +
+          paths.unwrap_or({ session: "(内存)", trace: "", id: session_id, }).session +
+          "（" +
+          loaded.messages.length().to_string() +
+          " 条消息 / " +
+          loaded.trace.order.length().to_string() +
+          " 个节点）",
+        )
+      None => ()
+    }
+    run_web_server(
+      agent0,
+      config,
+      web_factory,
+      writer,
+      paths,
+      cwd,
+      active_tool_names,
+      prompt_data.system_prompt,
+      skill_registry.skills,
+      tool_lookup,
+      ext_tools,
+    )
+    return
   }
   let table = match remote_executor {
     Some(runner) =>
@@ -1226,30 +1358,11 @@ async fn run(args : CliArgs) -> Unit {
       _ => ()
     }
   })
-  let mut writer : @session.SessionWriter? = match paths {
-    Some(paths) =>
-      Some(
-        match loaded {
-          Some(loaded) =>
-            @session.SessionWriter::restored(paths.session, paths.trace, loaded)
-          None =>
-            @session.SessionWriter::new(paths.session, paths.trace, session_id)
-        },
-      )
-    None => None
-  }
-  // 恢复或装载。
+  // 恢复或装载（writer 已在上面建好）。restore_data 是两模式共用的那份。
   match loaded {
     Some(loaded) => {
       agent.send(
-        @action.SessionRestored({
-          prompt: prompt_data,
-          tools: current_tools,
-          model: model_spec,
-          messages: loaded.messages,
-          trace: loaded.trace,
-          persisted_seq: loaded.persisted_seq,
-        }),
+        @action.SessionRestored(restore_data.unwrap()),
       ) catch {
         err => {
           runtime_failure(err.to_string())
@@ -1305,23 +1418,7 @@ async fn run(args : CliArgs) -> Unit {
       "  按 Ctrl-C 中断（流式输出在 stdout，诊断在 stderr）",
     )
   }
-  // 交互模式 = Web UI：起本地 HTTP 服务，浏览器就是唯一的界面。
-  if web_mode {
-    run_web_server(
-      agent,
-      config,
-      web_abort,
-      writer,
-      paths,
-      cwd,
-      active_tool_names,
-      prompt_data.system_prompt,
-      skill_registry.skills,
-      tool_lookup,
-      ext_tools,
-    )
-    return
-  }
+  // headless 继续：一次性 prompt / 管道输入（Web 模式已在上面 return）。
   // 一次性 prompt：`-p` 给了就跑；没给且不是交互模式则把 stdin 整段当 prompt。
   let one_shot : String? = match args.prompt {
     Some(prompt) => Some(prompt.trim(chars=" \t\r\n").to_owned())
