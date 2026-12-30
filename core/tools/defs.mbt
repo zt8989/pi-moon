@@ -9,29 +9,44 @@
 // 按 `resolveDefaultTools()` 的规则改写（见 `resolve_tool_selection`）。
 
 ///|
-/// 官方工具名。pi-moon 的工具面**只开 bash 一个**：读文件、改文件、改会话
-/// 都走 bash（会话自身的查看 / 修改靠注入的 `PI_MOON_SESSION` 路径 +
-/// `pi-moon session get` / `pi-moon session patch` 子命令，
+/// 官方工具名。pi-moon 的工具面只有 bash / powershell 两个 shell：读文件、
+/// 改文件、改会话都走 bash（会话自身的查看 / 修改靠注入的 `PI_MOON_SESSION`
+/// 路径 + `pi-moon session get` / `pi-moon session patch` 子命令，
 /// 见 `core/session/transcript.mbt`）。
-/// 执行侧仍保留其它名字的实现（远程工具注册表可能用到），但不再暴露给模型。
-pub let builtin_tool_names : Array[String] = ["bash"]
+/// Windows 下默认 bash 与 powershell 一起开（很多机器只有 PowerShell）；
+/// 非 Windows 默认只开 bash。执行侧仍保留其它名字的实现（远程工具注册表
+/// 可能用到），但不再暴露给模型。
+pub let builtin_tool_names : Array[String] = ["bash", "powershell"]
 
 ///|
-/// 默认开启集合：只有 bash。`resolve_tool_selection()` 的增删补丁语义照旧，
-/// 但没有别的内置名字可加了 —— 写 `-bash` 之外的选择都会被静默忽略。
+/// 默认开启集合（非 Windows）：只有 bash。`resolve_tool_selection()` 的增删
+/// 补丁语义照旧。
 pub let pi_default_tool_names : Array[String] = ["bash"]
 
 ///|
-/// 与 pi 的 `resolveDefaultTools()` 逐条一致：
+/// 默认开启集合（Windows）：bash + powershell。很多 Windows 机器没有 bash，
+/// 只有 PowerShell；两个 shell 都开，模型按环境挑能跑的。
+pub let windows_default_tool_names : Array[String] = ["bash", "powershell"]
+
+///|
+/// 与 pi 的 `resolveDefaultTools()` 逐条一致，外加平台默认：
 ///
-/// 1. `entries` 为空（或没配）→ 用 `DEFAULT_TOOL_NAMES`；
+/// 1. `entries` 为空（或没配）→ 用默认清单（Windows：bash + powershell；
+///    其它平台：bash）；
 /// 2. 出现**不带前缀**的名字 → 整份清单被**替换**（不是追加），`+` / `-` 再打补丁；
-/// 3. 只有 `+name` / `-name` → 先取默认清单，再按顺序应用增删。
+/// 3. 只有 `+name` / `-name` → 先取平台默认清单，再按顺序应用增删。
 ///
 /// 未知名字**不报错也不剔除**：用户写错一个名字时的表现与 pi 一样（那个工具不存在，
 /// 于是没开成）。执行侧按名字查表，查不到自然跳过。
-pub fn resolve_tool_selection(entries : Array[String]?) -> Array[String] {
-  let defaults = pi_default_tool_names.copy()
+pub fn resolve_tool_selection(
+  entries : Array[String]?,
+  is_windows : Bool,
+) -> Array[String] {
+  let defaults = if is_windows {
+    windows_default_tool_names.copy()
+  } else {
+    pi_default_tool_names.copy()
+  }
   let entries = match entries {
     Some(entries) => entries
     None => return defaults

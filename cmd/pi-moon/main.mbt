@@ -432,9 +432,10 @@ fn split_tool_list(text : String) -> Array[String] {
 /// 2. `--no-tools` 再清空（内置工具全关）；
 /// 3. `--exclude-tools` 最后剔除（与 pi 的 `-xt` 一致）。
 fn selected_tools(config : @provider.PiConfig, args : CliArgs) -> Array[String] {
+  let is_windows = @tools.is_windows_env(@env.get_env_vars())
   let base = match args.tools {
     Some(list) => split_tool_list(list)
-    None => @tools.resolve_tool_selection(config.default_tools)
+    None => @tools.resolve_tool_selection(config.default_tools, is_windows)
   }
   let base = if args.no_tools { [] } else { base }
   match args.exclude_tools {

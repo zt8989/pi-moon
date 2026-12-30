@@ -71,18 +71,14 @@ reducer ──► Cmd::RunTools(calls)
 
 名字、描述、参数 schema 与 pi 的 `BUILTIN_TOOL_NAMES` 一致：
 
-| 工具 | 默认 | 做什么 |
-| --- | --- | --- |
-| `read` | **开** | 读文件（文本 / 图片；`offset` / `limit`；头截断 2000 行 / 50KB） |
-| `write` | **开** | 写文件（自动建父目录；覆盖） |
-| `edit` | **开** | 多段精确文本替换（必须唯一、不重叠；保留 CRLF / BOM） |
-| `bash` | **开** | 跑 shell 命令（Git Bash / PATH 上的 bash；Unix 用 `/bin/bash` 或 `sh`） |
-| `powershell` | **关** | 跑 PowerShell 命令（仅 Windows；`pwsh.exe` 优先） |
-| `grep` | **关** | `rg --json` 搜内容（尊重 .gitignore；长行截到 500 字符） |
-| `find` | **关** | glob 找文件（`rg --files` 的清单 + 本项目的 glob 匹配器，尊重 .gitignore） |
-| `ls` | **关** | 列目录（按字母排序，目录加 `/`；含 dotfile） |
+| 工具 | 默认（Windows） | 默认（其它平台） | 做什么 |
+| --- | --- | --- | --- |
+| `bash` | **开** | **开** | 跑 shell 命令（Git Bash / PATH 上的 bash；Unix 用 `/bin/bash` 或 `sh`） |
+| `powershell` | **开** | 关 | 跑 PowerShell 命令（仅 Windows；`pwsh.exe` 优先） |
+| `read` / `write` / `edit` / `grep` / `find` / `ls` | 关 | 关 | 内置实现仍在，但不再暴露给模型；读文件 / 搜内容都让模型走 bash |
 
-默认开启的是 pi 的 `DEFAULT_TOOL_NAMES`：`read` / `bash` / `edit` / `write`。
+默认开启集合随平台变化：**Windows 是 `bash` + `powershell`**（很多 Windows
+机器没有 bash，只有 PowerShell），其它平台只有 `bash`。
 
 ## 开关：与 pi 的 `resolveDefaultTools()` 逐条一致
 
@@ -90,15 +86,15 @@ reducer ──► Cmd::RunTools(calls)
 
 ```json
 {
-  "defaultTools": ["read", "bash", "edit", "write", "+powershell"]
+  "defaultTools": ["bash", "powershell", "-powershell"]
 }
 ```
 
 解析规则（`core/tools` 的 `resolve_tool_selection`）：
 
-1. 没配 / 空数组 → `["read", "bash", "edit", "write"]`；
+1. 没配 / 空数组 → 平台默认（Windows：`["bash", "powershell"]`；其它：`["bash"]`）；
 2. 出现**不带前缀**的名字 → 整份清单被**替换**（不是追加）；
-3. 只有 `+name` / `-name` → 先取默认清单，再按顺序增删。
+3. 只有 `+name` / `-name` → 先取平台默认清单，再按顺序增删。
 
 未知名字**不报错也不剔除**：与 pi 一样，结果是「那个工具不存在，于是没开成」
 —— 它进不了发给模型的声明，也执行不了。

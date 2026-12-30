@@ -43,7 +43,7 @@ pi 的会话兼容布局（sessions/ + traces/ 两份同构文件）已删：同
 
 ## session get / session patch：模型改自己的会话
 
-pi-moon 只开 bash 一个工具，并在 bash 环境里注入本会话事实来源文件的路径
+pi-moon 的工具面只有 shell（默认 bash，Windows 下再加 powershell），并在 bash 环境里注入本会话事实来源文件的路径
 （`PI_MOON_SESSION` / `PI_MOON_SESSION_ID`）。模型在 bash 里用两条子命令
 对自己做查看与修改：
 

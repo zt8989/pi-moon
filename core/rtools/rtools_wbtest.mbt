@@ -1126,7 +1126,7 @@ fn sorted_names(names : Array[String]) -> Array[String] {
 test "真宿主的注册表名字与内置表一致（离线比对口径）" {
   // 内置表的顺序与内容来自 core/tools；真宿主组在缺 bun 时跳过，
   // 名单对齐这一层不依赖 bun —— 在这里钉住。
-  assert_eq(sorted_names(builtin_names_copy()).join(","), "bash")
+  assert_eq(sorted_names(builtin_names_copy()).join(","), "bash,powershell")
 }
 
 ///|
