@@ -301,7 +301,7 @@ async fn bridge_messages(
     return
   }
   // 空输入（没有文本也没有附件块）同样当"没有 user 消息"：直接 400。
-  // 必须挡在认领之前 —— 认领后无人投递会把条目永久械死在 running
+  // 必须挡在认领之前 —— 认领后无人投递会把条目永久楔死在 running
   // （消息排队到超时、不可淘汰、解绑 409，评审 F2）。
   if web_user_input_empty(input_text, input_content) {
     bridge_fail(conn, 400, "Bad Request", "request has no user message")

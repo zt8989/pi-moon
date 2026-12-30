@@ -139,7 +139,7 @@ fn web_session_key(raw : String?) -> String? {
 ///|
 /// 请求里有没有可投递的 user 输入：文本为空且无附件块 = 空。
 /// 空输入必须在认领之前 400 拦下（评审 F2）—— 认领后无人投递会把条目
-/// 永久械死在 running。这个判定被 bridge_messages 与 wbtest 共用。
+/// 永久楔死在 running。这个判定被 bridge_messages 与 wbtest 共用。
 fn web_user_input_empty(text : String, content : Array[@message.Content]) -> Bool {
   text.is_empty() && content.is_empty()
 }
