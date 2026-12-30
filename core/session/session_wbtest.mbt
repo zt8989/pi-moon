@@ -1,16 +1,19 @@
 // 会话 JSONL：编解码、增量 flush、回放、坏行容错。
 
 ///|
-fn session_test_path(name : String) -> String {
+async fn session_test_path(name : String) -> String {
+  // 夹具目录必须在这里建：@fs.write_file 不建父目录，干净 checkout 上
+  // async 测试交错执行时可能先于任何 flush 跑到（M-D：201/201 曾依赖本机
+  // 残留目录，干净树上直接崩）。
+  @sys.mkdir_p("_build/session-test") catch {
+    _ => ()
+  }
   "_build/session-test/" + name + ".jsonl"
 }
 
 ///|
 async fn remove_file(path : String) -> Unit {
   @fs.remove(path) catch {
-    _ => ()
-  }
-  @fs.remove(path + ".trace") catch {
     _ => ()
   }
 }
