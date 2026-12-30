@@ -130,6 +130,8 @@ pub(all) struct ProjectRecord {
   reason : String
 }
 
+type ProjectionMergeOutcome
+
 type ReplayAcc
 
 #derive(@debug.Debug)

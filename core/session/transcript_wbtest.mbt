@@ -831,3 +831,174 @@ async test "m-6：session get 输出的文件路径键是 file（存储层不再
   assert_false(json.contains("\"trace\":"))
   remove_file(path)
 }
+
+///|
+/// R5-m1（B4）：insert_after 的锚落在被摘要吞掉的历史上 —— 插入随摘要失效，
+/// 但必须置 dropped 提醒（原先静默丢弃，stderr 无任何输出）。
+async test "R5-m1：被摘要吞掉的 insert_after 置 dropped 提醒，不再静默" {
+  let path = session_test_path("r5m1-swallowed-insert")
+  remove_file(path)
+  // 回合 1：[U1("你好"), A1("你好呀")] 落盘。
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-r5m1")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let _ = writer
+  // patch：insert_after U1（U1 在压缩时会被摘要吞掉）。
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let u1_line = file.entries[0].ref.line
+  let insert = @json.parse(
+    "{\"target\":{\"line\":" +
+    u1_line.to_string() +
+    ",\"op\":\"message\"},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"插入的话\"}],\"timestamp\":6,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, insert).ok)
+  // 压缩形状：kept = [A1, U2]，U1（连同它的插入）落在摘要吞掉的区域。
+  let u2 : @message.Message = @message.UserMsg({
+    content: [@message.Text("第二问")],
+    timestamp: 20,
+    compaction_summary: false,
+    tokens_before: 0,
+  })
+  let summary : @message.Message = @message.UserMsg({
+    content: [@message.Text("<summary>摘要</summary>")],
+    timestamp: 100,
+    compaction_summary: true,
+    tokens_before: 10,
+  })
+  let messages : Array[@message.Message] = [summary, state.messages[1], u2]
+  let outcome = projection_merge(path, messages)
+  // 插入确实不在结果里（锚被吞掉，插入随摘要失效），但 dropped 提醒必须给出。
+  let texts : Array[String] = []
+  for message in outcome.messages {
+    texts.push(@message.contents_text(message.content()))
+  }
+  assert_false(texts.contains("插入的话"))
+  assert_true(outcome.dropped)
+  assert_false(outcome.unmerged)
+  // 内容仍是 [summary, A1, U2]。
+  assert_eq(outcome.messages.length(), 3)
+  assert_true(texts.contains("<summary>摘要</summary>"))
+  assert_true(texts.contains("你好呀"))
+  assert_true(texts.contains("第二问"))
+  remove_file(path)
+}
+
+///|
+/// R5-m2（B10）：resume 已携带旧投影（replace A1），文件里又多了本回合没进
+/// 内存的新投影（replace A2）→ compact 时新投影被合并进压缩结果，
+/// 不再只剩一条「未能合并」告警。
+async test "R5-m2：resume 带旧投影 + 文件新增投影 → compact 合并新投影" {
+  let path = session_test_path("r5m2-resume-new-patch")
+  remove_file(path)
+  // 回合 1：[U1, A1] 落盘；patch replace A1（resume 时已进内存的旧投影）。
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-r5m2")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a1_line = file.entries[1].ref.line
+  let patch_a1 = @json.parse(
+    "{\"target\":{\"line\":" +
+    a1_line.to_string() +
+    "},\"action\":\"replace\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"投影后的回答\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":5}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, patch_a1).ok)
+  // 回合 2：追加 [U2, A2] 落盘；文件原始历史 = [U1, A1, U2, A2]。
+  let u2 : @message.Message = @message.UserMsg({
+    content: [@message.Text("第二问")],
+    timestamp: 20,
+    compaction_summary: false,
+    tokens_before: 0,
+  })
+  let a2 : @message.Message = @message.AssistantMsg({
+    content: [@message.Text("第二答")],
+    stop_reason: "stop",
+    error_message: None,
+    usage: None,
+    timestamp: 21,
+  })
+  let turn2 = {
+    ..state,
+    messages: [state.messages[0], state.messages[1], u2, a2],
+  }
+  let (writer, _) = writer.flush(turn2) catch {
+    err => abort(err.to_string())
+  }
+  // resume 形状：内存 = 投影后视图（携带旧投影 A1'，A2 还是原始内容）。
+  let resumed = match load_session(path, "s-r5m2") {
+    Some(loaded) => loaded
+    None => abort("reload failed")
+  }
+  assert_eq(
+    @message.contents_text(resumed.messages[1].content()),
+    "投影后的回答",
+  )
+  assert_eq(@message.contents_text(resumed.messages[3].content()), "第二答")
+  // 本回合新 patch：replace A2 —— 只写文件（另一进程 / CLI 的形状），内存不带。
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a2_line = file2.entries[3].ref.line
+  let patch_a2 = @json.parse(
+    "{\"target\":{\"line\":" +
+    a2_line.to_string() +
+    "},\"action\":\"replace\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"新投影的第二答\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":21}}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, patch_a2).ok)
+  // 自动压缩：kept = resume 后内存的后缀 [U1, A1', U2, A2]。
+  let summary : @message.Message = @message.UserMsg({
+    content: [@message.Text("<summary>摘要</summary>")],
+    timestamp: 100,
+    compaction_summary: true,
+    tokens_before: 10,
+  })
+  let compacted : Array[@message.Message] = [summary]
+  for message in resumed.messages {
+    compacted.push(message)
+  }
+  let compacted_state = {
+    ..turn2,
+    session_path: path,
+    compaction_epoch: 1,
+    messages: compacted,
+  }
+  // 合并判定：新投影应当被合并（unmerged=false，dropped=false）。
+  let outcome = projection_merge(path, compacted)
+  assert_false(outcome.unmerged)
+  assert_false(outcome.dropped)
+  let (writer2, _) = writer.flush(compacted_state) catch {
+    err => abort(err.to_string())
+  }
+  let _ = writer2
+  // 回放：A2 的新投影活着，旧 A2 不复活；旧投影 A1' 也还在。
+  let reloaded = match load_session(path, "s-r5m2") {
+    Some(loaded) => loaded
+    None => abort("reload failed")
+  }
+  let texts : Array[String] = []
+  for message in reloaded.messages {
+    texts.push(@message.contents_text(message.content()))
+  }
+  assert_true(texts.contains("新投影的第二答"))
+  assert_false(texts.contains("第二答"))
+  assert_true(texts.contains("投影后的回答"))
+  assert_true(texts.contains("第二问"))
+  assert_true(texts.contains("<summary>摘要</summary>"))
+  remove_file(path)
+}

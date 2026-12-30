@@ -347,19 +347,38 @@ fn now_unix_ms() -> Int64 {
 ///
 /// 1. 原始视图对齐成功（k>0）→ 产出
 ///    `[summary] + 投影后对齐区间 + kept[k..]`（未 flush 的尾巴原样保留）；
-///    对齐区间之前的条目若还有生效投影，它们落在被摘要吞掉的历史上（提醒）；
+///    对齐区间之前的条目若还有生效投影（含合成条目），它们落在被摘要吞掉
+///    的历史上（`dropped` 提醒）；
 /// 2. 原始对齐失败（典型：resume 后内存已含投影，replace 改过内容）→
 ///    改与**投影后视图**做同样的前缀↔后缀对齐，只要有一段重叠就说明内存
 ///    已经携带投影，直接用内存、不告警；
-/// 3. 兜底：仍有生效投影（deleted / projected_by / 合成条目）才告警；
+/// 2.5. 严格对齐全部失败（resume 已携带旧投影、文件里又多了本回合没进内存
+///    的新投影，R5-m2）→ 逐槽位与投影后视图比对，只在带投影痕迹的条目上
+///    （replace/delete 过的、insert_after 的合成条目）豁免失配，其余位置
+///    逐字节相等才接受；接受后产出同分支 1 的合并形状 —— 新投影进 compact，
+///    不再只剩一条告警。
+/// 3. 兜底：仍有生效投影（deleted / projected_by / 合成条目）才置 `unmerged`；
 ///    文案如实陈述（compact 之后 project 行在回放中被跳过，session get
 ///    看不到）。
-async fn projection_merged(
+///
+/// 提醒以标志返回（`projection_merged` 负责打印）：可测，也避免测试里靠
+/// 抓 stderr 断言。
+///|
+struct ProjectionMergeOutcome {
+  messages : Array[@message.Message]
+  /// 有生效投影落在被摘要吞掉的历史上（内容已随摘要失效）。
+  dropped : Bool
+  /// 未能合并文件里的投影（兜底告警）。
+  unmerged : Bool
+}
+
+///|
+async fn projection_merge(
   file : String,
   messages : Array[@message.Message],
-) -> Array[@message.Message] {
+) -> ProjectionMergeOutcome {
   if messages.is_empty() {
-    return messages
+    return { messages, dropped: false, unmerged: false }
   }
   let has_summary = match messages[0] {
     @message.UserMsg(part) => part.compaction_summary
@@ -367,7 +386,7 @@ async fn projection_merged(
   }
   let kept_start = if has_summary { 1 } else { 0 }
   if kept_start >= messages.length() {
-    return messages
+    return { messages, dropped: false, unmerged: false }
   }
   let kept_length = messages.length() - kept_start
   // kept[i] 在 messages 里的下标（kept_start + i）。
@@ -376,10 +395,10 @@ async fn projection_merged(
   }
   let exists = @sys.exists(file) catch { _ => false }
   if !exists {
-    return messages
+    return { messages, dropped: false, unmerged: false }
   }
   let text = @sys.read_text_lossy(file) catch {
-    _ => return messages
+    _ => return { messages, dropped: false, unmerged: false }
   }
   let acc = replay_file(text, "")
   let entries = apply_projects(acc)
@@ -410,6 +429,39 @@ async fn projection_merged(
     }
     0
   }
+  // 对齐区间之前是否还有生效投影（含合成条目 —— insert_after 的产物
+  // projected_by 为空、未删除，只靠 ref.op 才认得出来）。
+  let dropped_before = fn(region_start : Int) -> Bool {
+    let mut dropped = false
+    for index in 0..<region_start {
+      let entry = entries[index]
+      if entry.deleted ||
+        !entry.projected_by.is_empty() ||
+        entry.ref.op == "project" {
+        dropped = true
+        break
+      }
+    }
+    dropped
+  }
+  let merge_from = fn(region_start : Int, align : Int) -> Array[@message.Message] {
+    let out : Array[@message.Message] = []
+    if has_summary {
+      out.push(messages[0])
+    }
+    // 对齐区间用投影后的视图（replace 换内容、delete 去掉、insert_after 跟锚）。
+    for index in region_start..<entries.length() {
+      let entry = entries[index]
+      if !entry.deleted {
+        out.push(entry.message)
+      }
+    }
+    // 未 flush 的尾巴（kept[align..]）原样保留。
+    for index in align..<kept_length {
+      out.push(kept(index))
+    }
+    out
+  }
   // 1) 原始视图对齐。
   let align = prefix_suffix_match(acc.messages)
   if align > 0 {
@@ -425,46 +477,62 @@ async fn projection_merged(
       }
     }
     if region_start >= 0 {
-      // 对齐区间之前的条目若还有生效投影，它们落在被摘要吞掉的历史上。
-      let mut dropped = false
-      for index in 0..<region_start {
-        let entry = entries[index]
-        if entry.deleted || !entry.projected_by.is_empty() {
-          dropped = true
-          break
-        }
-      }
-      if dropped {
-        eprintln_sync(
-          "[session] 部分投影落在被压缩吞掉的历史上，已随摘要失效；需要的话压缩后重新 patch",
-        )
-      }
-      let out : Array[@message.Message] = []
-      if has_summary {
-        out.push(messages[0])
-      }
-      // 对齐区间用投影后的视图（replace 换内容、delete 去掉、insert_after 跟锚）。
-      for index in region_start..<entries.length() {
-        let entry = entries[index]
-        if !entry.deleted {
-          out.push(entry.message)
-        }
-      }
-      // 未 flush 的尾巴（kept[align..]）原样保留。
-      for index in align..<kept_length {
-        out.push(kept(index))
-      }
-      return out
+      let dropped = dropped_before(region_start)
+      return { messages: merge_from(region_start, align), dropped, unmerged: false }
     }
   }
   // 2) 投影后视图对齐（resume 后再压缩：内存序列本身已含投影）。
   let projected_all = entries_messages(entries)
   let projected_align = prefix_suffix_match(projected_all)
   if projected_align > 0 {
-    return messages
+    return { messages, dropped: false, unmerged: false }
   }
-  // 3) 兜底：有生效投影才告警（含合成条目 —— insert_after 的产物
-  //    projected_by 为空、未删除，只靠 ref.op 才认得出来）。
+  // 2.5) 容忍槽位对齐（R5-m2）：resume 已携带旧投影、文件里又多了本回合没
+  // 进内存的新投影时，严格对齐全部失败（差异恰好在新投影的槽位上）。逐槽
+  // 位比对投影后视图：只在**带投影痕迹的条目**（被 replace/delete 过、或
+  // insert_after 的合成条目）上豁免失配 —— 那些位置内存里还是旧版，文件里
+  // 是新版，取文件的新版就是合并。其余位置必须逐字节相等，无关历史依然
+  // 对不上，照旧走兜底告警。
+  let view_entry : Array[Int] = []
+  for index in 0..<entries.length() {
+    if !entries[index].deleted {
+      view_entry.push(index)
+    }
+  }
+  let slot_projected = fn(view_index : Int) -> Bool {
+    let entry = entries[view_entry[view_index]]
+    !entry.projected_by.is_empty() || entry.ref.op == "project"
+  }
+  let tolerant_align = fn() -> Int {
+    let limit = if kept_length < projected_all.length() {
+      kept_length
+    } else {
+      projected_all.length()
+    }
+    let mut candidate = limit
+    while candidate > 0 {
+      let mut same = true
+      for index in 0..<candidate {
+        let view_index = projected_all.length() - candidate + index
+        if kept(index) != projected_all[view_index] && !slot_projected(view_index) {
+          same = false
+          break
+        }
+      }
+      if same {
+        return candidate
+      }
+      candidate = candidate - 1
+    }
+    0
+  }
+  let tolerant = tolerant_align()
+  if tolerant > 0 {
+    let region_start = view_entry[projected_all.length() - tolerant]
+    let dropped = dropped_before(region_start)
+    return { messages: merge_from(region_start, tolerant), dropped, unmerged: false }
+  }
+  // 3) 兜底：有生效投影才告警（含合成条目）。
   let mut has_live_projection = false
   for entry in entries {
     if entry.deleted || !entry.projected_by.is_empty() || entry.ref.op == "project" {
@@ -472,13 +540,28 @@ async fn projection_merged(
       break
     }
   }
-  if has_live_projection {
+  { messages, dropped: false, unmerged: has_live_projection }
+}
+
+///|
+/// compact 落盘用的投影合并：合并结果 + 把提醒打到 stderr（落盘器不在环上）。
+async fn projection_merged(
+  file : String,
+  messages : Array[@message.Message],
+) -> Array[@message.Message] {
+  let outcome = projection_merge(file, messages)
+  if outcome.dropped {
+    eprintln_sync(
+      "[session] 部分投影落在被压缩吞掉的历史上，已随摘要失效；需要的话压缩后重新 patch",
+    )
+  }
+  if outcome.unmerged {
     eprintln_sync(
       "[session] 本次 compact 未能合并文件里的投影（投影与内存不同源）；" +
       "被压缩吞掉的投影已失效，需要的话压缩后重新 patch",
     )
   }
-  messages
+  outcome.messages
 }
 
 ///|
