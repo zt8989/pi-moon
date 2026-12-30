@@ -180,7 +180,8 @@ pub(all) enum AgentAction {
   QueueInput(QueuedInputAction)
   /// 一条排队的输入已被取出并组装成 user 消息。
   QueueDelivered(QueuedInputAction)
-  /// 清空两条队列（不再投递）。
+  /// 清空两条队列（不再投递）。每条排队输入落一个 Aborted 轨迹节点
+  /// （全文进 detail），不进 messages —— 清掉的输入留痕但不发给模型。
   QueueClear
   /// 一次用户输入引发的整个回合。
   TurnStart

@@ -591,6 +591,15 @@ async fn web_new_session(
     tail_ticks = tail_ticks + 1
     @async.sleep(2)
   }
+  // 还没投递的排队输入（回合中排队 steer/followUp + 中断）不能随 reset 凭空
+  // 消失（R8-m3）：ConversationReset 整体换 create_initial_state，队列不随迁，
+  // O1 之后 TurnEnd 中断也不再把它们投成被捾的回合。QueueClear 把每条落成
+  // Aborted 轨迹节点（全文进 detail），下面的 persist 把它写进旧文件 ——
+  // 不再投递可以，蒸发不行（R7 同形状下它们是旧文件里的「steer: …」节点）。
+  if !agent.state.steer_queue.is_empty() || !agent.state.follow_up_queue.is_empty() {
+    agent.reduce_inline(@action.QueueClear) catch { _ => () }
+    web_persist_locked(shared, agent)
+  }
   // —— 从这里到 enqueue 是无 yield 的原子段 ——
   // 已入队的动作都已归约且都在旧文件里；reset 入队就是队列最后一条。
   agent.enqueue(

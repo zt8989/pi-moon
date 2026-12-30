@@ -858,3 +858,59 @@ test "SessionRestored 保留页与折叠，滚动与面板归零" {
   assert_eq(restored.ui.trace_scroll, 0)
   assert_true(restored.ui.picker is None)
 }
+
+///|
+/// R8-m3：QueueClear 不再无声蒸发 —— 每条排队输入落一个 Aborted 轨迹节点
+/// （全文进 detail、不进 messages、不发 Cmd），队列清空；空队列是纯 no-op。
+test "queue.clear 清队留痕：排队输入全文进轨迹，不进 messages" {
+  let state = loop_test_loaded()
+  // 回合在跑（phase ≠ idle）时入队的输入才会进两条队列。
+  let (state, _) = reduce(state, user("先跑起来的回合"), 20L)
+  let (state, _) = reduce(
+    state,
+    @action.QueueInput({ text: "排队 steer 的话", content: [], kind: @common.Steer }),
+    21L,
+  )
+  let (state, _) = reduce(
+    state,
+    @action.QueueInput({
+      text: "排队 followUp 的话",
+      content: [],
+      kind: @common.FollowUp,
+    }),
+    22L,
+  )
+  assert_eq(state.steer_queue.length(), 1)
+  assert_eq(state.follow_up_queue.length(), 1)
+  let messages_before = state.messages.length()
+  let nodes_before = state.trace.order.length()
+  let (next, cmds) = reduce(state, @action.QueueClear, 23L)
+  assert_eq(cmd_names(cmds).length(), 0)
+  assert_eq(next.steer_queue.length(), 0)
+  assert_eq(next.follow_up_queue.length(), 0)
+  // 不进 messages：这两句从没发给模型，resume 时不能凭空出现在上下文里。
+  assert_eq(next.messages.length(), messages_before)
+  // 恰好两个新节点，都是 Aborted 的 user 节点，detail 是全文。
+  assert_eq(next.trace.order.length(), nodes_before + 2)
+  let seen : Array[String] = []
+  for id in next.trace.order {
+    match next.trace.nodes.get(id) {
+      Some(node) =>
+        if node.status == @trace.Aborted && node.kind == @trace.User {
+          match node.detail {
+            Some(detail) => seen.push(detail)
+            None => ()
+          }
+          assert_true(@trace.meta_get(node, "undelivered") == Some("true"))
+        }
+      None => ()
+    }
+  }
+  assert_eq(seen.length(), 2)
+  assert_true(seen.contains("排队 steer 的话"))
+  assert_true(seen.contains("排队 followUp 的话"))
+  // 空队列：no-op，不落节点（返回同一 state）。
+  let (empty, cmds2) = reduce(next, @action.QueueClear, 24L)
+  assert_eq(cmds2.length(), 0)
+  assert_eq(empty.trace.order.length(), next.trace.order.length())
+}

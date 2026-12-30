@@ -378,7 +378,33 @@ pub fn transition(
       if state.steer_queue.is_empty() && state.follow_up_queue.is_empty() {
         state
       } else {
-        { ..state, steer_queue: [], follow_up_queue: [], }
+        // 清队 = 这些输入永远不再投递，但**不许凭空消失**（R8-m3）：每条排队
+        // 输入落一个轨迹节点，全文进 detail。O1 之后 TurnEnd 中断不再把排队
+        // steer 投成被捾的回合，Web UI 换会话若不记这一笔，用户排进来的话会
+        // 从所有文件里蒸发（R7 同形状下它们是旧文件里的「steer: …」节点）。
+        // 不进 messages：它从没发给模型，resume 时不能凭空出现在上下文里。
+        // 父节点取 tip（此刻回合已收尾）；状态 Aborted：排队过、没跑过。
+        let mut tree = state.trace
+        for (label, queue) in [
+          ("steer", state.steer_queue),
+          ("followUp", state.follow_up_queue),
+        ] {
+          for item in queue {
+            let (next, _) = @trace.append_node(
+              tree,
+              tree.tip_id,
+              @trace.User,
+              @trace.Aborted,
+              label + "（清队未投递）： " + @common.summarize(item.text),
+              now,
+              detail=item.text,
+              meta=[("queued", label), ("undelivered", "true")],
+              ended_at=now,
+            )
+            tree = next
+          }
+        }
+        { ..state, trace: tree, steer_queue: [], follow_up_queue: [], }
       }
     // ── 回合 / 步 ──
     @action.TurnStart => {
