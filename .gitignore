@@ -11,3 +11,8 @@ target
 
 # Windows 保留名：某些 `> nul` 重定向会顺手建出一个空文件，不该进仓库
 nul
+
+# chat-demo vendor（web/chat-demo）的前端构建产物与依赖：补丁在 src/，
+# dist 由 pnpm build 产出、嵌入物由 scripts/embed-chatpage.mjs 生成，均不入库
+web/chat-demo/node_modules/
+web/chat-demo/dist/

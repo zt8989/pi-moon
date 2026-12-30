@@ -1097,6 +1097,8 @@ fn replay_file(text : String, session_id : String) -> ReplayAcc {
 /// 读一个会话文件（sessions/ 目录下的 JSONL，唯一事实来源）。
 /// 文件不存在 / 空文件返回 None（当新会话）。
 pub async fn load_session(path : String, session_id : String) -> LoadedSession? {
+  // 集成说明：旧接口的 `trace_path?` 参数随独立轨迹层级一起消失 —— 会话文件
+  // 本身就是原 trace JSONL（含轨迹记录），不再有 traces/ 同名兄弟文件可寻。
   let exists = @sys.exists(path) catch { _ => false }
   if !exists {
     return None

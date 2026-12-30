@@ -605,3 +605,30 @@ async test "M-2：new_session_paths 同毫秒并发 → 两个不同文件；文
   assert_false(session_id_from_path(a.file) == session_id_from_path(b.file))
   @fs.rmdir(dir, recursive=true) catch { _ => () }
 }
+
+///|
+/// 集成自 origin 的 trace_path 回归（原测试前提「sessions/ 与 traces/ 同名
+/// 不同目录」随独立轨迹层级消失而失效）：规范布局下 load_session 从会话
+/// JSONL 一把装回消息与轨迹，不需要也不能再单独指轨迹路径。
+async test "load_session：规范布局一把装回消息与轨迹（原 trace_path 回归的替身）" {
+  // 独立根目录：_build/session-test 是既有用例的共享区，那里有已知的
+  // mkdir 竞态，别再给它们添一个并发建目录的。
+  let root = "_build/session-trace-test"
+  @sys.remove_dir(root) catch {
+    _ => ()
+  }
+  let paths = new_session_paths(root, "web-test-cwd", @sys.now())
+  let writer = SessionWriter::new(paths.file, paths.id)
+  let (_writer, _cursor) = writer.flush(session_state_after_turn()) catch {
+    err => abort(err.to_string())
+  }
+  let loaded = match load_session(paths.file, paths.id) {
+    Some(loaded) => loaded
+    None => abort("load failed")
+  }
+  assert_eq(loaded.messages, session_state_after_turn().messages)
+  assert_true(loaded.trace.order.length() > 0)
+  @sys.remove_dir(root) catch {
+    _ => ()
+  }
+}

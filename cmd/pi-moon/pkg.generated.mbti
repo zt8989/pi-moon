@@ -2,6 +2,9 @@
 package "pi-moon/cmd/pi-moon"
 
 // Values
+pub fn webpage_file_names() -> Array[String]
+
+pub fn webpage_prefix() -> String
 
 // Errors
 pub suberror CliError {
@@ -12,11 +15,21 @@ pub suberror CliError {
 pub fn CliError::to_string(Self) -> String
 
 // Types and methods
+type Bridge
+
 type CliArgs
 
 type CompactSnapshot
 
-type WebPendingReset
+type FileStore
+
+type KernelSession
+
+type MultipartFile
+
+type WebAgentFactory
+
+type WebFile
 
 type WebShared
 

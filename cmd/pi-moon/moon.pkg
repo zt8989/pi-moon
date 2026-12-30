@@ -3,7 +3,6 @@ import {
   "pi-moon/core/message",
   "pi-moon/core/trace",
   "pi-moon/core/action",
-  "pi-moon/core/compact",
   "pi-moon/core/context",
   "pi-moon/core/ext",
   "pi-moon/core/packages",
@@ -20,7 +19,9 @@ import {
   "moonbitlang/async/socket" @socket,
   "moonbitlang/async/io" @io,
   "moonbitlang/core/env",
-  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/buffer" @buffer,
+  "moonbitlang/core/encoding/base64" @base64,
+  "moonbitlang/core/encoding/utf8" @utf8,
   "moonbitlang/core/json",
   "moonbitlang/core/math",
   "moonbitlang/core/ref",
@@ -42,9 +43,14 @@ import {
 // js 后端给一个 stub（提示 + 退回 headless）。
 options(
   targets: {
-    "webui.mbt": [ "native" ],
-    "webui_js.mbt": [ "js" ],
-    // 「＋ 新会话」测试要真写文件 + 跑 native 才有的 webui.mbt。
-    "webui_wbtest.mbt": [ "native" ],
+    "webpage_server.mbt": [ "native" ],
+    "webpage_server_js.mbt": [ "js" ],
+    // 页面 / 协议桥 / 产物都摸 @http.ServerConnection（native 独有），
+    // js 构建只走 webpage_server_js.mbt 的 stub。
+    "webpage.mbt": [ "native" ],
+    "webpage_data.mbt": [ "native" ],
+    "webpage_bridge.mbt": [ "native" ],
+    "webpage_stream.mbt": [ "native" ],
+    "webpage_wbtest.mbt": [ "native" ],
   },
 )

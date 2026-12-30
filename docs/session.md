@@ -226,3 +226,10 @@ stderr 会打出这一次用的是哪个文件、恢复了多少：
   到首字节之后的分片边界才生效（最终状态始终正确）。修它要改普通回合的
   中断语义（首字前掐断走 llm.failed 还是 aborted 标记），与 R6-M1 接受
   的「首字前中止」口径相关，暂不动。
+- **Web 桥的会话**（issue #38，集成时按新布局改写）：每个页面会话一份会话
+  文件（`x-pi-moon-session` → 内核会话），绑定关系记在
+  `<agent dir>/web-bindings.jsonl`（解绑写墓碑行）。服务重启后按索引懒加载：
+  首次被请求时 `resolve_session_paths` + `load_session` 一把读回消息与轨迹
+  （会话文件本身就是原 trace JSONL，不需要也不能再单独指轨迹路径），经
+  `SessionRestored` 装进新 Agent。页面删会话只解绑（移出注册表 + 墓碑），
+  文件保留，`--session <id>` 仍可恢复。
