@@ -583,19 +583,29 @@ async fn web_new_session(
       @async.sleep(2)
       tail_ticks = tail_ticks + 1
     }
+    // 清队纳入稳定判定（R9-m1）：还没投递的排队输入（回合中排队 steer/
+    // followUp + 中断）先落成 Aborted 轨迹节点（全文进 detail，R8-m3），随
+    // 本轮 persist 进旧文件。若这次 flush 的 IO 窗口里又有输入到达或输出归约
+    // （dirty_gen 被推走 / queued>0 / 队列非空 / effect 在跑），稳定判定不过，
+    // 循环再来一轮 —— 修前收尾 persist 在稳定判定**之后**，回来不复查，窗口
+    // 里的输入不在刚才那份 flush 里、又随 reset 整体蒸发（旧/新都没有）。
+    if !agent.state.steer_queue.is_empty() || !agent.state.follow_up_queue.is_empty() {
+      agent.reduce_inline(@action.QueueClear) catch { _ => () }
+    }
     let gen_before = shared.dirty_gen.val
     web_persist_locked(shared, agent)
-    if shared.dirty_gen.val == gen_before && agent.queued() == 0 && !agent.busy() {
+    if shared.dirty_gen.val == gen_before &&
+      agent.queued() == 0 &&
+      !agent.busy() &&
+      agent.state.steer_queue.is_empty() &&
+      agent.state.follow_up_queue.is_empty() {
       break
     }
     tail_ticks = tail_ticks + 1
     @async.sleep(2)
   }
-  // 还没投递的排队输入（回合中排队 steer/followUp + 中断）不能随 reset 凭空
-  // 消失（R8-m3）：ConversationReset 整体换 create_initial_state，队列不随迁，
-  // O1 之后 TurnEnd 中断也不再把它们投成被捾的回合。QueueClear 把每条落成
-  // Aborted 轨迹节点（全文进 detail），下面的 persist 把它写进旧文件 ——
-  // 不再投递可以，蒸发不行（R7 同形状下它们是旧文件里的「steer: …」节点）。
+  // 退化收尾：稳定 break 时两条队列必空，走到这里只剩预算耗尽（R7-m1 的
+  // 明码标价）—— 尽力清队留痕 + persist，不蒸发（R8-m3）。
   if !agent.state.steer_queue.is_empty() || !agent.state.follow_up_queue.is_empty() {
     agent.reduce_inline(@action.QueueClear) catch { _ => () }
     web_persist_locked(shared, agent)
