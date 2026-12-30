@@ -249,6 +249,7 @@ async test "m-1：落盘器 persist 途中 writer 被 observer 换掉 → 不把
 ///|
 async test "m-4：侧栏 /api/sessions 的 time 是真实年月，不是 1970" {
   // R4 W1：文件名 2026-12-30T13-11-41-507Z 的会话，侧栏给 "1970-01-21T19-37-16-348Z"。
+  @fs.rmdir("_build/webui-test/m4", recursive=true) catch { _ => () }
   let a = @session.new_session_paths("_build/webui-test/m4", "/web/cwd", 1798636348500L)
   let b = @session.new_session_paths("_build/webui-test/m4", "/web/cwd", 1798636348500L)
   // new_session_paths 只算路径不建目录；侧栏读的是会话目录本身。

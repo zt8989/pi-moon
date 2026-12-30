@@ -294,6 +294,10 @@ async test "m-3：agent_dir 就是 ~/.pi/agent 时，pi 兼容层不再把同一
   // R4 m-3：PI_CODING_AGENT_DIR=~/.pi/agent（本机 shell 默认就带）时，
   // `collect(agent_dir + "/skills")` 与 `collect(home + "/.pi/agent/skills")` 指向
   // 同一目录 → 每个技能一条假「重名」诊断（本机 30 个技能 → 30 行）。
+  // 夹具目录先清：后半段会往 $HOME/.agents/skills 放真冲突技能，不清的话第二次
+  // 跑（全量 / 重跑）前半段的「0 条重名」就撞上残留（M-D 同类）。
+  @fs.rmdir(skills_root() + "/m3-home", recursive=true) catch { _ => () }
+  @fs.rmdir(skills_root() + "/m3-cwd", recursive=true) catch { _ => () }
   let home = make_dir("m3-home")
   let agent = home + "/.pi/agent"
   put(agent + "/skills/foo/SKILL.md", skill_md(description="foo 技能"))
@@ -314,5 +318,9 @@ async test "m-3：agent_dir 就是 ~/.pi/agent 时，pi 兼容层不再把同一
   )
   let registry2 = load_skill_registry(cwd, agent, home_dir=home)
   assert_eq(registry2.skills.length(), 2)
-  assert_true(registry2.diagnostics.any(fn(d) { d.contains("重名") && d.contains("foo") }))
+  assert_true(
+    registry2.diagnostics.any(fn(d) { d.contains("重名") && d.contains("foo") }),
+  )
+  @fs.rmdir(skills_root() + "/m3-home", recursive=true) catch { _ => () }
+  @fs.rmdir(skills_root() + "/m3-cwd", recursive=true) catch { _ => () }
 }
