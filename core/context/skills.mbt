@@ -346,12 +346,15 @@ pub async fn load_skill_registry(
       }
     }
   }
-  // 已扫过的目录（normalize 后）。同一个目录只能扫一遍：R4 m-3 ——
+  // 已扫过的目录（判重键见下）。同一个目录只能扫一遍：R4 m-3 ——
   // `PI_CODING_AGENT_DIR=~/.pi/agent` 时 `agent_dir + "/skills"` 与
   // `home + "/.pi/agent/skills"` 是同一目录，扫两遍每个技能都报一条假「重名」。
   let scanned : Array[String] = []
   let collect = async fn(directory : String, scope : String, root_files : Bool) {
-    let key = normalize_skills_dir(directory)
+    // 判重键用规范绝对路径（R5-m6）：词法 normalize 认不出 `./`、符号链接、
+    // 相对 agent_dir 这些同一目录的变体；realpath 把它们折叠成同一个键。
+    // realpath 失败（目录还不存在等）退回词法 normalize。
+    let key = normalize_skills_dir(@sys.realpath(directory))
     if scanned.contains(key) {
       return
     }

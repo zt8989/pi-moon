@@ -224,6 +224,13 @@ extern "js" fn js_realpath(path : String) -> String =
   #| }
 
 ///|
+/// 路径的规范绝对路径（解析符号链接 / `.` / `..`）。失败退回原样 ——
+/// 判重键拿不到规范路径时调用方退回词法路径（R5-m6）。
+pub async fn realpath(path : String) -> String {
+  js_realpath(path)
+}
+
+///|
 /// 解析后的自身可执行路径（注入 `PI_MOON_BIN` 用，R4 m-2）：
 /// argv[0] 含 `/` 原样；裸名字在 `PATH` 上找（存在 + 可执行）并解析成绝对路径；
 /// 都没有返回空串。与 native 同一语义。
@@ -237,7 +244,8 @@ pub async fn self_exe_path_resolved() -> String {
   }
   let direct = self_exe_path_from_argv0(argv0)
   if !direct.is_empty() {
-    return direct
+    // R5-m5：相对路径（如 `./pi-moon`）也要解析成绝对路径；失败退回原样。
+    return js_realpath(direct)
   }
   if argv0.is_empty() {
     return ""

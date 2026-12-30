@@ -159,3 +159,10 @@ pub async fn self_exe_path_resolved() -> String {
     None => ""
   }
 }
+
+///|
+/// 路径的规范绝对路径（解析符号链接 / `.` / `..`）。失败退回原样 ——
+/// 判重键拿不到规范路径时调用方退回词法路径（R5-m6）。
+pub async fn realpath(path : String) -> String {
+  @fs.realpath(path) catch { _ => path }
+}

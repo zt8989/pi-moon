@@ -324,3 +324,45 @@ async test "m-3：agent_dir 就是 ~/.pi/agent 时，pi 兼容层不再把同一
   @fs.rmdir(skills_root() + "/m3-home", recursive=true) catch { _ => () }
   @fs.rmdir(skills_root() + "/m3-cwd", recursive=true) catch { _ => () }
 }
+
+///|
+/// R5-m6：同一目录的词法变体（`./`、符号链接、相对 agent_dir）不再双扫 ——
+/// 判重键用 realpath，符号链接与相对路径都折叠成同一个规范路径。
+async test "R5-m6：skills 判重按 realpath —— ./ / 符号链接 / 相对 agent_dir 不再假重名" {
+  @fs.rmdir(skills_root() + "/m6-home", recursive=true) catch { _ => () }
+  @fs.rmdir(skills_root() + "/m6-cwd", recursive=true) catch { _ => () }
+  @fs.rmdir(skills_root() + "/m6-link", recursive=true) catch { _ => () }
+  let home = make_dir("m6-home")
+  let agent = home + "/.pi/agent"
+  put(agent + "/skills/foo/SKILL.md", skill_md(description="foo 技能"))
+  put(agent + "/skills/bar/SKILL.md", skill_md(description="bar 技能"))
+  let cwd = make_dir("m6-cwd")
+  let check = async fn(agent_dir : String, label : String) -> Unit raise {
+    let registry = load_skill_registry(cwd, agent_dir, home_dir=home)
+    let collisions = registry.diagnostics.filter(fn(d) { d.contains("重名") })
+    if registry.skills.length() != 2 || collisions.length() != 0 {
+      abort(label + "：skills=" + registry.skills.length().to_string() + " 重名=" + collisions.length().to_string() + "（" + collisions.join(" | ") + "）")
+    }
+  }
+  // `./` 变体。
+  check(agent + "/./", "./ 变体")
+  // 相对 agent_dir（相对 home 的 `agent` 拼出来仍是同一目录）。
+  check(home + "/.pi/../.pi/agent", ".. 变体")
+  // 符号链接：link-agent -> .pi/agent。
+  @fs.mkdir(skills_root() + "/m6-link", recursive=true) catch { _ => () }
+  let link = skills_root() + "/m6-link/link-agent"
+  @fs.symlink(target=agent, link, force_symlink=true)
+  check(link, "符号链接变体")
+  // 真正的另一个目录同名仍然要报（realpath 判重不能吞掉真实冲突）。
+  put(
+    home + "/.agents/skills/foo/SKILL.md",
+    skill_md(description="agents 层的 foo"),
+  )
+  let registry2 = load_skill_registry(cwd, agent, home_dir=home)
+  assert_true(
+    registry2.diagnostics.any(fn(d) { d.contains("重名") && d.contains("foo") }),
+  )
+  @fs.rmdir(skills_root() + "/m6-home", recursive=true) catch { _ => () }
+  @fs.rmdir(skills_root() + "/m6-cwd", recursive=true) catch { _ => () }
+  @fs.rmdir(skills_root() + "/m6-link", recursive=true) catch { _ => () }
+}
