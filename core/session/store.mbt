@@ -558,12 +558,27 @@ async fn projection_merge(
     }
     // 被 replace 过的真实槽位：内存要么持有投影前原文（文件侧新 replace
     // 没进内存，比对原文，取新版就是合并），要么已携带旧投影（resume 回放
-    // 进来的，与视图相等，取新版不变）。两者都安全；都不等说明内存对不上
-    // 这个槽位的投影历史，失配。
+    // 进来的，与视图相等，取新版不变），要么持有这条槽位的**某个历史版本**
+    // （R7-m2：patch A1→A1' → resume → 再 patch 同一条 A1→A1''，内存里是
+    // 中间版本 A1'，既非原文也非当前视图 —— 文件里留着每次 replace 一条的
+    // project 记录，即全部历史版本，任一相等即放行：内存版本只是这条槽位
+    // 的旧投影，合并取最新版）。三者都不等说明内存对不上这个槽位的投影
+    // 历史，失配。
     let raw_index = raw_index_of(entry_index)
     if raw_index >= 0 {
-      return kept_message == acc.messages[raw_index] ||
-        kept_message == projected_all[view_index]
+      if kept_message == acc.messages[raw_index] ||
+        kept_message == projected_all[view_index] {
+        return true
+      }
+      for project in acc.projects {
+        if project.action == "replace" &&
+          ref_matches(entries[entry_index], project) &&
+          project.message is Some(version) &&
+          version == kept_message {
+          return true
+        }
+      }
+      return false
     }
     false
   }
