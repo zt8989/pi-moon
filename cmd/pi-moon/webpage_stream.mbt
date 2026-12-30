@@ -18,7 +18,6 @@
 /// 一条 /messages 请求的会话桥：SSE 写回 + 事件翻译。
 struct Bridge {
   conn : @http.ServerConnection
-  agent : @runtime.Agent
   shared : WebShared
   /// SSE 序列号：content block 的临时 index。
   mut block_index : Int
@@ -26,8 +25,6 @@ struct Bridge {
   mut thinking_open : Bool
   /// 正文块是否已开。
   mut text_open : Bool
-  /// 是否已经写过块内容（决定正文前要不要补个间隔）。
-  mut wrote_any : Bool
   /// 出错收尾时给页面的错误文案。
   mut error_text : String?
 }
@@ -107,7 +104,6 @@ async fn bridge_close_text(self : Bridge) -> Unit raise {
 /// 正文增量。
 async fn bridge_text_delta(self : Bridge, text : String) -> Unit raise {
   bridge_open_text(self)
-  self.wrote_any = true
   bridge_send(
     self,
     "content_block_delta",
@@ -132,10 +128,7 @@ async fn bridge_tool_line(self : Bridge, line : String) -> Unit raise {
 /// 把一条 action 翻成 SSE；返回 true 表示流已收尾（TurnEnd）。
 async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool raise {
   match action {
-    @action.TurnStart => {
-      self.wrote_any = false
-      false
-    }
+    @action.TurnStart => false
     @action.LlmThinking(fragment) => {
       bridge_open_thinking(self)
       bridge_send(
@@ -167,7 +160,7 @@ async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool rais
     @action.ToolResult(result) => {
       let text = @message.contents_text(result.content)
       let head = if text.length() > 200 {
-        text[:200].to_string() + "…"
+        text[:200].to_owned() + "…"
       } else {
         text
       }
@@ -327,7 +320,7 @@ async fn bridge_messages(
     // 搜索开关桥到工具集：MVP 先忽略（内核默认工具集已含可用工具）。
   }
   // ── 投给内核 ──
-  // 中断标志复位由 webui 的 observer 做；这里只投输入。
+  // 中断标志复位由启动器的 observer 做（webpage_server.mbt）；这里只投输入。
   let expanded = expand_skill_input(input_text, skills) catch { _ => input_text }
   // 附件块 + 文本合成 UserInput。
   if !input_text.is_empty() || input_content.length() > 0 {
@@ -368,12 +361,10 @@ async fn bridge_messages(
   })
   let bridge : Bridge = {
     conn,
-    agent,
     shared,
     block_index: -1,
     thinking_open: false,
     text_open: false,
-    wrote_any: false,
     error_text: None,
   }
   // message_start：内核当前（可能已被头切换）模型。
@@ -386,7 +377,7 @@ async fn bridge_messages(
     bridge_q(agent.state.model_id) +
     ",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}",
   )
-  // 消费 action 流：observer（webui 侧）把 action 推进 shared.bridge_events，
+  // 消费 action 流：observer（服务端）把 action 推进 shared.bridge_events，
   // 这里逐条取出翻成 Anthropic SSE 写回连接，直到 TurnEnd。
   bridge_consume(bridge)
 }
@@ -396,7 +387,7 @@ async fn bridge_messages(
 /// 提前 TurnEnd，这里同样正常收流；连接断了写帧会抛错，由 web_handle 的
 /// catch 收掉。
 async fn bridge_consume(self : Bridge) -> Unit raise {
-  // 游标：bridge_events 是共享队列（旧页面的 /api/send 也会投输入），
+  // 游标：bridge_events 是共享队列（并发的其他 /messages 请求也会投输入），
   // 桥只消费自己发起回合之后的增量；从当前队尾起步。
   let mut cursor = self.shared.bridge_events.val.length()
   let mut done = false
@@ -414,7 +405,7 @@ async fn bridge_consume(self : Bridge) -> Unit raise {
         i = i + 1
       }
       // 消费完把已读部分砍掉：队列只属于当前活跃的桥（同一时刻只有一条
-      // /messages 在跑；旧页面 API 的输入也会经过这条路径被翻掉 —— 无妨，
+      // /messages 在跑；其他入口投的输入也会经过这条路径被翻掉 —— 无妨，
       // 它们是 TurnStart/TurnEnd 之间的合法 action）。
       cursor = events.length()
       if done && events.length() > 64 {

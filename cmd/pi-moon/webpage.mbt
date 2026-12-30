@@ -103,18 +103,18 @@ fn webpage_csp() -> String {
 
 ///|
 /// 是不是页面静态文件请求：GET/HEAD + /chat/ 前缀；命中返回产物文件名。
-fn webpage_route(method : String, path : String) -> String? {
-  if method != "GET" && method != "HEAD" {
+fn webpage_route(verb : String, path : String) -> String? {
+  if verb != "GET" && verb != "HEAD" {
     return None
   }
   if !(path.has_prefix(webpage_prefix() + "/")) {
     return None
   }
-  let rest = path[webpage_prefix().length():].to_string()
+  let rest = path[webpage_prefix().length():].to_owned()
   let name = if rest == "/" {
     "index.html"
   } else {
-    rest[1:].to_string()
+    rest[1:].to_owned()
   }
   // 路径清洗：不接受 . / .. 与目录穿越。
   if name.contains("..") || name.has_prefix("/") || name.contains("//") {
@@ -131,13 +131,13 @@ fn webpage_route(method : String, path : String) -> String? {
 /// 服务页面静态文件。命中返回 true；未命中（非页面路径）返回 false 交给下一层路由。
 async fn webpage_serve(
   conn : @http.ServerConnection,
-  method : String,
+  verb : String,
   path : String,
 ) -> Bool raise {
-  match webpage_route(method, path) {
+  match webpage_route(verb, path) {
     None => {
       // /chat 与 /chat/ 未带斜杠的归一化：/chat → 302 /chat/
-      if method == "GET" && path == webpage_prefix() {
+      if verb == "GET" && path == webpage_prefix() {
         conn.send_response(302, "Found", extra_headers={
           "Location": webpage_prefix() + "/",
         })
@@ -174,7 +174,7 @@ async fn webpage_serve(
         "OK",
         extra_headers=headers,
       )
-      if method != "HEAD" {
+      if verb != "HEAD" {
         conn.write(data)
       }
       conn.end_response()

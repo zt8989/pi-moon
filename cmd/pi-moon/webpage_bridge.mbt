@@ -17,13 +17,23 @@
 //     思考级别与工具开关（页面 UI 恒发 deepseek-flash，真实选择走头）。
 //
 // 线程模型：run_forever 为每个连接跑独立 task；/messages 的处理会一直占着这条
-// 连接写 SSE，agent 的环在另一个 task 里由 pending 驱动（见 webui.mbt），两边
-// 靠 events 队列衔接。
+// 连接写 SSE，agent 的环在另一个 task 里由 pending 驱动（见 webpage_server.mbt），
+// 两边靠 bridge_events 队列衔接。
+
+///|
+/// 一条 Web 会话的共享状态（全部 Ref：observer 回调是同步上下文）。
+struct WebShared {
+  abort : @ref.Ref[Bool]
+  /// 协议桥（/messages）正在等待的 action 队列：observer 同步 push，
+  /// 桥在响应连接里逐条取出翻译成 Anthropic SSE。
+  bridge_events : @ref.Ref[Array[@action.AgentAction]]
+  /// 会话文件需要落盘（TurnEnd / 工具结果之后置真，落盘器消费）。
+  dirty : @ref.Ref[Bool]
+}
 
 ///|
 /// 一个已上传的附件（页面 Files API 的内存存储；进程重启即失效）。
 struct WebFile {
-  id : String
   name : String
   mime : String
   kind : String // "image" | "pdf" | "text"
@@ -52,7 +62,37 @@ fn web_file_kind(mime : String) -> String {
 }
 
 ///|
-/// json 转义（webui.mbt 的 web_q 同款；这里独立一份避免交叉依赖顺序问题）。
+/// json 字符串转义。
+fn web_escape(text : String) -> String {
+  let buf = StringBuilder()
+  for ch in text {
+    match ch {
+      '"' => buf.write_string("\\\"")
+      '\\' => buf.write_string("\\\\")
+      '\n' => buf.write_string("\\n")
+      '\t' => buf.write_string("\\t")
+      '\r' => ()
+      c =>
+        if c < '\u{0020}' {
+          buf.write_string("\\u{")
+          buf.write_string(c.to_int().to_string())
+          buf.write_string("}")
+        } else {
+          buf.write_char(c)
+        }
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// json 字符串字面量（带引号）。
+fn web_q(text : String) -> String {
+  "\"" + web_escape(text) + "\""
+}
+
+///|
+/// json 转义入口（桥内统一走这个名字，见本文件 web_q）。
 fn bridge_q(text : String) -> String {
   web_q(text)
 }
@@ -161,7 +201,6 @@ async fn bridge_file_upload(
   }
   let id = "file_" + @session.new_session_id(@sys.now())
   let file : WebFile = {
-    id,
     name: uploaded.name,
     mime: uploaded.mime,
     kind,
@@ -205,12 +244,12 @@ fn web_multipart_boundary(content_type : String) -> String? {
     Some(i) => i
     None => return None
   }
-  let rest = content_type[idx + marker.length():].to_string()
+  let rest = content_type[idx + marker.length():].to_owned()
   let end = match rest.find(";") {
     Some(i) => i
     None => rest.length()
   }
-  let boundary = rest[:end].to_string().trim(chars=" \"\r\n").to_string()
+  let boundary = rest[:end].to_owned().trim(chars=" \"\r\n").to_owned()
   if boundary.is_empty() {
     None
   } else {
@@ -245,9 +284,6 @@ let nl4 : Bytes = @utf8.encode("\r\n\r\n")
 let crlf : Bytes = @utf8.encode("\r\n")
 
 ///|
-let nl : Bytes = @utf8.encode("\n")
-
-///|
 let dashdash : Bytes = @utf8.encode("--")
 
 ///|
@@ -259,7 +295,7 @@ fn loop_parts(body : Bytes, delim : Bytes, pos : Int) -> MultipartFile? {
   }
   // 段头起点跳过 delimiter 与紧随的 \r\n
   let head_start = start + delim.length()
-  if body[head_start:head_start + 2].to_bytes() == dashdash {
+  if body[head_start:head_start + 2].to_owned() == dashdash {
     return None // 结束标记
   }
   let head_end_v = body[head_start:].find(nl4)
@@ -279,7 +315,7 @@ fn loop_parts(body : Bytes, delim : Bytes, pos : Int) -> MultipartFile? {
     Some(i) => body_from + i
     None => return None
   }
-  let body_end = next - (if body[next - 2:next].to_bytes() == crlf { 2 } else { 1 })
+  let body_end = next - (if body[next - 2:next].to_owned() == crlf { 2 } else { 1 })
   if body_end < body_from {
     return None
   }
@@ -293,12 +329,12 @@ fn loop_parts(body : Bytes, delim : Bytes, pos : Int) -> MultipartFile? {
       Some(i) => i + "filename=\"".length()
       None => return None
     }
-    let name_rest = disp_line[0][name_start:].to_string()
+    let name_rest = disp_line[0][name_start:].to_owned()
     let name_end = match name_rest.find("\"") {
       Some(i) => i
       None => name_rest.length()
     }
-    let name = name_rest[:name_end].to_string()
+    let name = name_rest[:name_end].to_owned()
     let mime = headers
       .split("\n")
       .filter(line => line.trim(chars=" \r").has_prefix("Content-Type:"))
@@ -307,12 +343,12 @@ fn loop_parts(body : Bytes, delim : Bytes, pos : Int) -> MultipartFile? {
       // "Content-Type: text/plain" → "text/plain"
       let line = mime[0].trim(chars=" \r")
       let colon = line.find(":").unwrap_or(line.length() - 1)
-      line[colon + 1:].to_string().trim(chars=" ").to_string()
+      line[colon + 1:].to_owned().trim(chars=" ").to_owned()
     } else {
       "application/octet-stream"
     }
     // 段体原字节直接切出（不经 String）；尾部 \r\n 属于 delimiter，去掉。
-    let data = body[body_from:body_end].to_bytes()
+    let data = body[body_from:body_end].to_owned()
     return Some({
       name,
       mime: mime_text,

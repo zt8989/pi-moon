@@ -1,6 +1,6 @@
 // js 后端的 Web UI stub：moonbitlang/async 的 http server 只有 native 实现。
-// 真正的 Web UI 见 webui.mbt（native）。js 构建请用 -p / 管道的 headless 模式。
-async fn run_webui(
+// 真正的 Web UI 见 webpage_server.mbt（native）。js 构建请用 -p / 管道的 headless 模式。
+async fn run_web_server(
   agent : @runtime.Agent,
   config : @provider.PiConfig,
   abort : @ref.Ref[Bool],

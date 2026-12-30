@@ -44,6 +44,20 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 
 ## 未改动的部分（服务端约定）
 
+服务端路由表（按匹配顺序，见 `cmd/pi-moon/webpage_server.mbt` 的 `web_handle`）：
+
+| 方法与路径 | 行为 |
+|---|---|
+| `GET/HEAD /chat`、`/chat/`、`/chat/<file>` | 页面静态文件（`webpage.mbt`）：`/chat` 302 到 `/chat/`，产物 200 + 严格 CSP，`static/` 下 immutable 缓存；`/chat/` 下查不到的文件 404 |
+| `GET/HEAD /`、`/?...` | 302 → `/chat/`（产物 index.html 用相对路径引资源，不能在根路径直服） |
+| `GET /models` | 模型清单（配置里的全部 provider/model + 当前默认） |
+| `POST /anthropic/v1/messages` | SSE 流式对话（内核会话是真相，页面历史不进内核） |
+| `POST /anthropic/v1/files` | 附件上传（multipart，字段 `file`） |
+| `DELETE /anthropic/v1/files/{id}` | 删附件 |
+| `POST/GET /v1/tools/asr`、`/v1/tools/tts` | 501（语音未接） |
+| `POST /api/abort` | 中断兑底：置 abort 标志 + `AbortRequest`，返回 `{"ok":true}` |
+| 其他 | 404 |
+
 - 附件：页面走 `POST /anthropic/v1/files`（multipart，字段 `file`），引用用 `{type:'image'|'document', source:{type:'file', file_id}}`；pi-moon 服务端存内存、在 `/messages` 请求里还原为内核可用的块。
 - 语音：`POST /v1/tools/asr|tts`；pi-moon MVP 可回 501（页面按错误提示处理）。
 - 历史：页面存 IndexedDB，每轮全量发 `messages`；pi-moon 只取最后一条 user 输入投内核，页面会话即视作独立聊天。

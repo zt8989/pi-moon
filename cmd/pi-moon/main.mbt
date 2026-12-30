@@ -8,13 +8,13 @@
 let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "\n" +
   "用法:\n" +
-  "  pi-moon                      全屏 TUI（默认落盘，可 -c 恢复）\n" +
+  "  pi-moon                      Web UI（默认落盘，可 -c 恢复）\n" +
   "  pi-moon -p \"你的问题\"        跑一条就退出\n" +
   "  pi-moon --list-models          看 pi 配置里有什么 provider / model\n" +
-  "  echo \"问题\" | pi-moon          从 stdin 读 prompt（不启 TUI）\n" +
+  "  echo \"问题\" | pi-moon          从 stdin 读 prompt（不起 Web UI）\n" +
   "\n" +
   "选项:\n" +
-  "  -p, --prompt <text>      用户消息；省略时：终端进 TUI，管道读 stdin\n" +
+  "  -p, --prompt <text>      用户消息；省略时：终端进 Web UI，管道读 stdin\n" +
   "  -P, --provider <name>    覆盖 settings.json 的 defaultProvider\n" +
   "  -m, --model <id>         覆盖 settings.json 的 defaultModel\n" +
   "      --api-key <key>      覆盖 models.json / auth.json / 环境变量\n" +
@@ -38,7 +38,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "  -c, --continue           恢复 sessions 目录里最新的会话\n" +
   "      --no-session         不落盘 / 不恢复\n" +
   "  -i, --interactive        Web UI（默认交互模式；浏览器打开提示的地址）\n" +
-  "                             TUI 里 /tools 换工具，/compact 压缩上下文，/exit 退出\n" +
+  "                             工具开关用启动参数 -t / -xt / --no-tools\n" +
   "      --no-trace           不打印轨迹树\n" +
   "  -h, --help               显示这段文字"
 
@@ -1307,7 +1307,7 @@ async fn run(args : CliArgs) -> Unit {
   }
   // 交互模式 = Web UI：起本地 HTTP 服务，浏览器就是唯一的界面。
   if web_mode {
-    run_webui(
+    run_web_server(
       agent,
       config,
       web_abort,
