@@ -25,10 +25,18 @@ fn web_push(shared : WebShared, json : String) -> Unit {
 /// base 配（旧）数组长度，才等于「最后一条已写事件的绝对序号 + 1」；
 /// 若回写时现读 shared.base.val，砍半已把 base 推进 drop 格，算出的
 /// cursor 比正确值大 drop，该连接随后漏掉最多 ~800 条事件。
+///
+/// `snapshot` 是惰性的全量状态 JSON（只在 resync 时才序列化，平时每帧
+/// 调用零成本）。cursor 落进被砍区间时发它（obs-3）：被砍事件静默丢弃
+/// 会让页面停在「生成中」或滞留旧会话（丢的若是 turn end / reset）——
+/// 全量 snapshot 让页面整体重渲染，客户端零改动（复用已有的
+/// snapshot 处理）；随后跳过整个积压（snapshot 已含此刻状态，重放反而
+/// 会重复渲染），只续传未来的事件。
 async fn web_sse_tick(
   shared : WebShared,
   cursor : @ref.Ref[Int],
   emit : async (String) -> Unit,
+  snapshot : () -> String,
 ) -> Bool {
   let events = shared.events.val
   let base = shared.base.val
@@ -38,10 +46,11 @@ async fn web_sse_tick(
     // 砍掉的区间里）算出来的 start 是负数 —— 不拦住的话 events[负数]
     // 直接 panic 掀翻整个服务器（R6 探针实机抓到：流式回合每回合上千
     // 个 delta 事件，两轮就触发一次砍半）；只拦不跳也不行，cursor
-    // 停在负数永远追不上，连接从此只收 ping（实机第二次抓到）。被砍
-    // 掉的事件补不回来，跳到当前窗口队首续传。
-    start = 0
-    cursor.val = base
+    // 停在负数永远追不上，连接从此只收 ping（实机第二次抓到）。
+    emit("data: " + snapshot() + "\n\n")
+    start = events.length()
+    cursor.val = base + events.length()
+    return true
   }
   if start < events.length() {
     let mut i = start
@@ -340,9 +349,16 @@ async fn web_handle(
     let mut ticks = 0
     while alive {
       @async.sleep(150)
-      let wrote = web_sse_tick(shared, cursor, async fn(line) {
-        conn.write_string(line)
-      })
+      let wrote = web_sse_tick(
+        shared,
+        cursor,
+        async fn(line) {
+          conn.write_string(line)
+        },
+        fn() {
+          web_snapshot(agent.state)
+        },
+      )
       if wrote {
         conn.flush()
         ticks = 0

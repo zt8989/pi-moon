@@ -139,17 +139,25 @@ async test "R7-m4 写循环中砍半：cursor 回写用快照 base，不过推�
   let cursor : @ref.Ref[Int] = @ref.Ref(3)
   let written : Array[String] = []
   let halved = @ref.Ref(false)
-  let wrote = web_sse_tick(shared, cursor, async fn(line) {
-    written.push(line)
-    if !halved.val {
-      halved.val = true
-      // 写循环进行中：泵 push 1700 条 → >1600 触发砍半（drop=905，
-      // base 0→905，数组换成 late-900..late-1699 的 800 条窗口）。
-      for index in 0..<1700 {
-        web_push(shared, "late-" + index.to_string())
+  let wrote = web_sse_tick(
+    shared,
+    cursor,
+    async fn(line) {
+      written.push(line)
+      if !halved.val {
+        halved.val = true
+        // 写循环进行中：泵 push 1700 条 → 到 1601 条时触发砍半（drop=801，
+        // base 0→801，数组换成 late-796..late-1595 的窗口，后续追加进新
+        // 数组）。
+        for index in 0..<1700 {
+          web_push(shared, "late-" + index.to_string())
+        }
       }
-    }
-  })
+    },
+    fn() {
+      "{\"t\":\"snapshot\"}"
+    },
+  )
   // e3、e4 写出后数组被追加到 1601 条，写循环把追加进旧数组的
   // late-0..late-1595 一并送达（良性：少丢不错）；cursor = 快照 base(0)
   // + 冻结长度(1601) = 1601。
@@ -164,9 +172,16 @@ async test "R7-m4 写循环中砍半：cursor 回写用快照 base，不过推�
   // （late-1596）续传到队尾 late-1699；修前 cursor=2402 会算出
   // start=1601 ≥ 904 → 整帧空转，这 104 条全部漏掉。
   let resumed : Array[String] = []
-  let wrote2 = web_sse_tick(shared, cursor, async fn(line) {
-    resumed.push(line)
-  })
+  let wrote2 = web_sse_tick(
+    shared,
+    cursor,
+    async fn(line) {
+      resumed.push(line)
+    },
+    fn() {
+      "{\"t\":\"snapshot\"}"
+    },
+  )
   assert_true(wrote2)
   assert_true(resumed.length() > 0)
   assert_true(resumed[0].contains("late-1596"))
@@ -315,4 +330,67 @@ async test "R7-m5 压缩中点新会话：压缩被中止、换会话快速完�
 ///|
 async fn old_file_has(path : String, needle : String) -> Bool {
   web_test_read(path).contains(needle)
+}
+
+///|
+/// obs-3：cursor 落进被砍区间时不再静默跳 —— 先发全量 snapshot 让页面
+/// 整体重渲染（丢的若是 turn end / reset，页面会停在「生成中」或滞留
+/// 旧会话），然后跳过整个积压，只续传未来的事件；重放积压会重复渲染。
+async test "obs-3 砍半丢事件时发 snapshot resync，不再无感知" {
+  let shared : WebShared = {
+    abort: @ref.Ref(false),
+    switching: @ref.Ref(false),
+    events: @ref.Ref([]),
+    base: @ref.Ref(0),
+    dirty: @ref.Ref(false),
+    dirty_gen: @ref.Ref(0),
+    writer: @ref.Ref(None),
+    pending: @ref.Ref(None),
+    persist_lock: @async.Mutex(),
+  }
+  // 制造真实砍半：1700 条 → 到 1601 条时 drop=801，base=801；砍掉
+  // evt-0..evt-800，窗口剩 evt-801..evt-1600（800 条），setup 里继续追加
+  // 的 evt-1601..evt-1699（99 条）进新窗口 —— 共 899 条。
+  for index in 0..<1700 {
+    web_push(shared, "evt-" + index.to_string())
+  }
+  // 连接停在 abs 1（evt-1 之后的都没见过，而 0..800 已被砍掉）。
+  let cursor : @ref.Ref[Int] = @ref.Ref(1)
+  let written : Array[String] = []
+  let snapshot_calls : @ref.Ref[Int] = @ref.Ref(0)
+  let wrote = web_sse_tick(
+    shared,
+    cursor,
+    async fn(line) {
+      written.push(line)
+    },
+    fn() {
+      snapshot_calls.val = snapshot_calls.val + 1
+      "{\"t\":\"snapshot\",\"phase\":\"idle\"}"
+    },
+  )
+  // resync：写了 snapshot，cursor 跳到「当前队尾」，本帧不重放积压。
+  assert_true(wrote)
+  assert_eq(snapshot_calls.val, 1)
+  assert_eq(written.length(), 1)
+  assert_true(written[0].contains("\"t\":\"snapshot\""))
+  // cursor = base(801) + 窗口长度(899) = 1700 = 下一条新事件的绝对序号。
+  assert_eq(cursor.val, 1700)
+  // 下一帧起只收新事件：push 一条新的，正常续传。
+  web_push(shared, "fresh-1")
+  let after : Array[String] = []
+  let wrote2 = web_sse_tick(
+    shared,
+    cursor,
+    async fn(line) {
+      after.push(line)
+    },
+    fn() {
+      "{\"t\":\"snapshot\"}"
+    },
+  )
+  assert_true(wrote2)
+  assert_eq(after.length(), 1)
+  assert_true(after[0].contains("fresh-1"))
+  assert_eq(cursor.val, 1701)
 }
