@@ -35,7 +35,7 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 - 轮数上限、空闲超时、可重试错误分类、`/continue` 的尾消息修复；
 - 轨迹渲染：lazygit 风格的轨道树；
 - **真实 provider**：读 `~/.pi-moon/` 下自己的 `models.json` / `auth.json` / `settings.json`
-  （与 pi 同址同形状，位置分开；`PI_MOON_AGENT_DIR` / `PI_CODING_AGENT_DIR` 可改），
+  （与 pi 同形状、异址 —— pi 在 `~/.pi/agent`；`PI_MOON_AGENT_DIR` / `PI_CODING_AGENT_DIR` 可改），
   走 OpenAI 兼容的流式接口，token 增量逐字到达（见 [docs/provider.md](docs/provider.md)）；
 - **真实工具**：read / write / edit / bash / powershell / grep / find / ls 八个内置工具，
   工具面只有 shell：默认开 `bash`，Windows 下再加 `powershell`；共享 settings.json 里的 `defaultTools` 会过滤到暴露面并提示（见 docs/tools.md）。会话的查看与修改用注入的 `PI_MOON_SESSION` + `PI_MOON_BIN` 路径跑 `pi-moon session get` / `session patch`（prompt 已带指引），

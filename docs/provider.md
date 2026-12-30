@@ -28,7 +28,7 @@ reducer ──► Cmd::RunAgent ──► Agent 的 deferred 队列
 传输仍然走 `moonbitlang/async` 的 `@http.post_stream`，每读一行套一个**空闲**超时。
 native 走 socket + TLS，js 走 `fetch`（`@http` 自己按目标选了实现）。
 
-## 配置：与 pi 同址、同形状
+## 配置：与 pi 同形状、异址
 
 形状与 pi 一致，位置是 pi-moon 自己的（`~/.pi-moon`，与 pi 的 `~/.pi/agent` 分开）。
 优先级从高到低：

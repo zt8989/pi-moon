@@ -630,7 +630,7 @@ pub fn SessionError::to_string(self : SessionError) -> String {
     NotFound(id~) =>
       "没有找到会话 " +
       id +
-      "（可用 /resume 打开会话面板看有哪些会话）"
+      "（Web UI 侧栏可列出当前目录的会话；CLI 用 pi-moon --session <id> 恢复）"
   }
 }
 
