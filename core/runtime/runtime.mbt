@@ -91,6 +91,14 @@ pub(all) struct Agent {
   /// 归约途中产生、等当前 effect 返回后再执行的 effect 命令。
   deferred : Array[@loop.Cmd]
   /// 还能处理多少条 action —— 防「effect 又发回同一条 action」的死循环。
+  ///
+  /// 每归约一条 action（含 reduce_inline 的 SessionPersisted）减一，归零后
+  /// pump/reduce_inline 抛 BudgetExhausted 且永不回填（obs-4 已验证）：环
+  /// 当场死掉、state 不再前进，后续任何归约都抛同一错误。调用方口径：CLI
+  /// 的 send 带 catch（报错退出，main.mbt 的 runtime_failure）；Web UI 泵
+  /// 任务的 agent.run() 没有 catch，耗尽即泵任务带错退场。消耗速度：每个
+  /// 流式 delta / 工具事件 / 400ms 落盘回执各一条，10 万条在单次运行内
+  /// 通常到不了，但超长会话（数万条流式 delta 的重度使用）需要留意。
   mut budget : Int32
   /// 正在 await 的 effect 数：flush_deferred 把 deferred 条目 remove(0) 之后就
   /// await，所以 effect 在跑期间 pending() 恒为 false（queue 空 + deferred 空）。

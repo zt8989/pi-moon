@@ -579,3 +579,40 @@ async test "事件汇：钩子抛错不影响环，也不吞掉后续事件" {
   assert_eq(agent.state.messages.length(), 4)
   assert_true(seen.val > 0)
 }
+
+///|
+/// obs-4（R7 观察）：预算耗尽行为验证 —— 不再是「未探」。budget 每归约
+/// 一条 action（含 reduce_inline 的 SessionPersisted）−1，归零后
+/// pump/reduce_inline 抛 BudgetExhausted：环当场死掉、state 不再前进，
+/// 且没有任何恢复机制（预算不回填）。调用方口径：CLI 的 send 带 catch
+/// （报错退出）；Web UI 泵任务的 agent.run() 没有 catch，预算耗尽即泵
+/// 任务带错退场、服务不再处理输入 —— 长会话的理论上限，已在
+/// Agent::new 的注释里写明。
+async test "预算耗尽：pump 抛 BudgetExhausted，state 不动且不可恢复（obs-4）" {
+  let agent = seed_agent(noop_effect_table())
+  agent.budget = 2
+  // 开工：user 归约（2→1）→ turn.start（1→0）→ step.start 时预算归零，
+  // run() 把 BudgetExhausted 抛给调用方。
+  agent.enqueue(@action.UserMessage({ text: "一", content: [] }))
+  let raised = @ref.Ref(false)
+  agent.run() catch {
+    _ => raised.val = true
+  }
+  assert_true(raised.val)
+  // state 只前进到抛错前：user 已进 messages，回合停在 thinking。
+  assert_eq(agent.state.messages.length(), 1)
+  assert_eq(agent.state.phase, @common.Thinking)
+  // 后续任何归约（队列里的、reduce_inline 的）都抛同一错误，环不可恢复。
+  agent.enqueue(@action.UserMessage({ text: "二", content: [] }))
+  let raised_again = @ref.Ref(false)
+  agent.run() catch {
+    _ => raised_again.val = true
+  }
+  assert_true(raised_again.val)
+  assert_eq(agent.state.messages.length(), 1)
+  let raised_inline = @ref.Ref(false)
+  agent.reduce_inline(@action.SessionPersisted(0)) catch {
+    _ => raised_inline.val = true
+  }
+  assert_true(raised_inline.val)
+}
