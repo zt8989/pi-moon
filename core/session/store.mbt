@@ -609,19 +609,18 @@ async fn projection_merge(
   if tolerant > 0 && !poisoned {
     let region_start = view_entry[projected_all.length() - tolerant]
     let merged = merge_from(region_start, tolerant)
-    // 合并账目校验（R6-M3）：输出条数必须是「summary + 区间生效条目 +
-    // 未 flush 尾巴」。对不上说明区间里有未预料的位移条目，转兜底告警。
-    let mut region_live = 0
-    for index in region_start..<entries.length() {
-      if !entries[index].deleted {
-        region_live = region_live + 1
-      }
-    }
-    let expected = (if has_summary { 1 } else { 0 }) + region_live + (kept_length - tolerant)
-    if merged.length() == expected {
-      let dropped = dropped_before(region_start)
-      return { messages: merged, dropped, unmerged: false }
-    }
+    // 关于「合并账目校验」（R7-m3 删除）：曾在这里比对 merged.length() 与
+    // 「summary + 区间存活条目 + kept 尾巴」的条数公式，但 merge_from 的输出
+    // 条数按构造就是同一公式，比对恒真、是死代码；评审建议的
+    // tolerant == region_live 同样是恒等式（region_start 取自
+    // view_entry[len_view - tolerant]，区间内存活条目恰好就是对齐的那
+    // tolerant 个视图槽）。任何由同一组对齐输入推出来的条数公式都只能是
+    // 恒等式 —— 真正的防护在这里之前的逐槽判据：slot_same（干净槽位逐字节
+    // 相等、被 replace 槽位只认原文/视图/历史版本）、poisoned（被删消息
+    // 不得回流）与 dropped_before（区间前投影提醒），由 P1–P9 / Q 系列
+    // 用例锁住；含删除条目与尾巴的合并条目数形状见 r7_store_wbtest。
+    let dropped = dropped_before(region_start)
+    return { messages: merged, dropped, unmerged: false }
   }
   // 3) 兜底：有生效投影才告警（含合成条目）。
   let mut has_live_projection = false

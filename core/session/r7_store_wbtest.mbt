@@ -80,3 +80,43 @@ async test "R7-m2 对照：内存版本不在槽位历史里 → 照旧兜底告
   assert_true(r6_texts_of(outcome.messages).contains("内存里的陌生版本"))
   remove_file(path)
 }
+
+///|
+/// R7-m3：删除恒真「账目校验」后的行为锁 —— 对齐区间内含已删除条目 +
+/// 未 flush 尾巴的 2.5 合并：输出条数必须是「summary + 区间存活条目 +
+/// 尾巴」，被删消息不出现。这条形状正是旧校验声称要防护的形状，
+/// 由 slot_same / poisoned 真实防护，条目数行为在这里锁住。
+async test "R7-m3 对齐区间含删除条目 + 尾巴：条目数与内容精确" {
+  let path = session_test_path("r7-m3-del")
+  let _ = r6_two_turn_file(path, "s-r7m3del")
+  // resume 前的老 delete：U2（落对齐区间内）。
+  let u2 = r6_line_at(path, 2)
+  assert_true(apply_patch(path, r6_patch(u2, "delete", "null")).ok)
+  let resumed = match load_session(path, "s-r7m3del") {
+    Some(loaded) => loaded
+    None => abort("reload failed")
+  }
+  assert_eq(r6_texts_of(resumed.messages), "你好,你好呀,第二答")
+  // resume 后的新 replace：A2 → 新投影的第二答（只落文件）。
+  let a2 = r6_line_at(path, 3)
+  assert_true(
+    apply_patch(path, r6_patch(a2, "replace", r6_user_json("新投影的第二答", 30))).ok,
+  )
+  // 未 flush 尾巴：本回合新的一问一答。
+  let kept : Array[@message.Message] = []
+  for index in 0..<resumed.messages.length() {
+    kept.push(resumed.messages[index])
+  }
+  kept.push(r6_user_msg("第三问", 30))
+  kept.push(r6_asst_msg("第三答", 31))
+  let outcome = projection_merge(path, r6_summary_plus(kept))
+  assert_false(outcome.dropped)
+  assert_false(outcome.unmerged)
+  // summary 1 条 + 区间存活 3 条（U2 已删不出现）+ 尾巴 2 条 = 6 条。
+  assert_eq(
+    r6_texts_of(outcome.messages),
+    "<summary>摘要</summary>,你好,你好呀,新投影的第二答,第三问,第三答",
+  )
+  assert_false(r6_texts_of(outcome.messages).contains("第二问"))
+  remove_file(path)
+}
