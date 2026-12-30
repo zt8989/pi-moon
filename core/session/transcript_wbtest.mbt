@@ -1002,3 +1002,104 @@ async test "R5-m2：resume 带旧投影 + 文件新增投影 → compact 合并�
   assert_true(texts.contains("<summary>摘要</summary>"))
   remove_file(path)
 }
+
+///|
+/// R5-m3（C1–C3）：真实锚的后代子树要整段跳过 —— 链式 / 交叉插入后，
+/// 新插入排在**整棵子树**之后，不再插进祖节点和孙节点中间。
+async test "R5-m3：链式 insert_after 跳过整棵后代子树（C1/C2/C3）" {
+  // C1：L2→A，A→B，再 L2→C → L2,A,B,C（原先 L2,A,C,B：C 插进 A、B 中间）。
+  let path = session_test_path("r5m3-chain-c1")
+  remove_file(path)
+  let base = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"L2\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"L3\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}"
+  @fs.write_file(path, base) catch {
+    err => abort(err.to_string())
+  }
+  let insert_at = fn(line : Int, op : String, text : String, ts : Int64) -> Json {
+    @json.parse(
+      "{\"target\":{\"line\":" +
+      line.to_string() +
+      ",\"op\":\"" +
+      op +
+      "\"},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+      text +
+      "\"}],\"timestamp\":" +
+      ts.to_string() +
+      ",\"compaction_summary\":false,\"tokens_before\":0}}",
+    ) catch {
+      _ => abort("json")
+    }
+  }
+  let order_of = async fn() -> Array[String] {
+    let file = match read_transcript(path) {
+      Some(file) => file
+      None => abort("transcript missing")
+    }
+    let order : Array[String] = []
+    for entry in file.entries {
+      order.push(@message.contents_text(entry.message.content()))
+    }
+    order
+  }
+  // L2 在第 2 行。
+  assert_true(apply_patch(path, insert_at(2, "message", "A", 3)).ok)
+  let file_a = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a_line = file_a.entries[1].ref.line
+  assert_true(apply_patch(path, insert_at(a_line, "project", "B", 4)).ok)
+  assert_true(apply_patch(path, insert_at(2, "message", "C", 5)).ok)
+  let order1 = order_of()
+  assert_eq(order1.join(","), "L2,A,B,C,L3")
+  remove_file(path)
+  // C2：A 下已有 C→E→F，再对 A 插 G → L2,A,C,E,F,G（原先 G 插在 C、E 中间）。
+  @fs.write_file(path, base) catch {
+    err => abort(err.to_string())
+  }
+  assert_true(apply_patch(path, insert_at(2, "message", "A", 3)).ok)
+  let file_a2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a_line2 = file_a2.entries[1].ref.line
+  assert_true(apply_patch(path, insert_at(a_line2, "project", "C", 4)).ok)
+  let file_c = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let c_line = file_c.entries[2].ref.line
+  assert_true(apply_patch(path, insert_at(c_line, "project", "E", 5)).ok)
+  let file_e = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let e_line = file_e.entries[3].ref.line
+  assert_true(apply_patch(path, insert_at(e_line, "project", "F", 6)).ok)
+  assert_true(apply_patch(path, insert_at(a_line2, "project", "G", 7)).ok)
+  let order2 = order_of()
+  assert_eq(order2.join(","), "L2,A,C,E,F,G,L3")
+  remove_file(path)
+  // C3：A→B→C 再对 A 插 D → L2,A,B,C,D（原先 D 插在 B、C 中间）。
+  @fs.write_file(path, base) catch {
+    err => abort(err.to_string())
+  }
+  assert_true(apply_patch(path, insert_at(2, "message", "A", 3)).ok)
+  let file_a3 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a_line3 = file_a3.entries[1].ref.line
+  assert_true(apply_patch(path, insert_at(a_line3, "project", "B", 4)).ok)
+  let file_b = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let b_line = file_b.entries[2].ref.line
+  assert_true(apply_patch(path, insert_at(b_line, "project", "C", 5)).ok)
+  assert_true(apply_patch(path, insert_at(a_line3, "project", "D", 6)).ok)
+  let order3 = order_of()
+  assert_eq(order3.join(","), "L2,A,B,C,D,L3")
+  remove_file(path)
+}

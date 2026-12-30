@@ -918,17 +918,29 @@ fn apply_projects(acc : ReplayAcc) -> Array[TranscriptEntry] {
       "insert_after" =>
         match project.message {
           Some(message) => {
-            // 插入点：跳过锚点之后、本投影之前已插进来的、**父锚也是这个锚**的
-            // 合成条目 —— 同一锚多次 insert_after 按文件顺序排（A, C, D）。锚后面
-            // 父锚不同的合成条目是锚的兄弟（同一个真实锚下的其它插入），不跳：
-            // 「insert_after 某合成条目」就是紧挨它、在兄弟之前（L2, A, C, B）。
-            let anchor = anchor_key(entries[at].ref)
+            // 插入点：跳过锚点之后、本投影之前已插进来的、**本锚的后代子树**
+            //（沿 parent_of 链判断，含孙节点及更深，R5-m3：L2,A,B,C 不是
+            // L2,A,C,B）；锚的兄弟（同一真实锚下的其它插入，不在本锚的后代
+            // 链上）不跳 ——「insert_after 某合成条目」就是紧挨它、在兄弟之前
+            //（L2, A, C, B）。同一锚的多次插入互为后代（parent 都是本锚），
+            // 按文件顺序排在彼此之后（A, C, D）。父链来自文件顺序，
+            // 每条合成条目的父锚都已存在，无环。
+            let anchor_ref = entries[at].ref
+            let is_descendant = fn(child : MessageRef) -> Bool {
+              let mut current = parent_of.get(anchor_key(child))
+              while current is Some(parent) {
+                if parent == anchor_ref {
+                  return true
+                }
+                current = parent_of.get(anchor_key(parent))
+              }
+              false
+            }
             let mut point = at + 1
             while point < entries.length() &&
               entries[point].ref.op == "project" &&
               entries[point].ref.line <= project.line &&
-              parent_of.get(anchor_key(entries[point].ref)) ==
-              Some(entries[at].ref) {
+              is_descendant(entries[point].ref) {
               point = point + 1
             }
             let ref : MessageRef = {
