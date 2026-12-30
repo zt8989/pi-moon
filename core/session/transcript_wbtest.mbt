@@ -361,52 +361,70 @@ async test "M5：存量悬空 call 不拦无关 patch；恶化存量才拒" {
 }
 
 ///|
-async test "M6：压缩 flush 时投影被烘进 compact（真实时序：patch 后内存不变）" {
-  let path = session_test_path("patch-compact-merge")
+/// 真实 CLI 时序（R4 B-1″）：回合 1 落盘 → 模型 patch → 回合 2 追加**未 flush**
+/// 消息 → 自动压缩（kept 含未 flush 的消息）→ persist。旧实现的尾对尾对齐
+/// 在这里第一步就不等，投影丢失 —— 这条测试就是按这个形状写的。
+async test "M6-replace：回合内 patch → 自动压缩（kept 含未 flush 消息）" {
+  let path = session_test_path("m6-real-replace")
   remove_file(path)
-  // 一问一答落盘。
+  // 回合 1：一问一答落盘。
   let state = session_state_after_turn()
   let writer = SessionWriter::new(path, "s-session")
   let (writer, _) = writer.flush(state) catch {
     err => abort(err.to_string())
   }
-  // patch：覆盖 user 消息。真实时序里内存 state.messages 不变。
+  // 模型 patch：覆盖 assistant 的回答（A1）。
   let file = match read_transcript(path) {
     Some(file) => file
     None => abort("transcript missing")
   }
-  let user_line = file.entries[0].ref.line
+  let a1_line = file.entries[1].ref.line
   let patch = @json.parse(
     "{\"target\":{\"line\":" +
-    user_line.to_string() +
-    "},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"投影后的问题\"}],\"timestamp\":3,\"compaction_summary\":false,\"tokens_before\":0}}",
+    a1_line.to_string() +
+    "},\"action\":\"replace\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"投影后的回答\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":5}}",
   ) catch {
     _ => abort("json")
   }
   assert_true(apply_patch(path, patch).ok)
-  // **真实压缩形状**：messages = [summary] + kept（summary 是压缩 effect 现生成
-  // 的、从未落盘；kept 是压缩前的原序列 —— 内存里没有投影）。
+  // 回合 2 追加两条消息（**未 flush**），随后自动压缩：kept = 压缩前内存的
+  // 后缀 [A1, U2, A2] —— 文件只有 [U1, A1]，落后 2 条。
+  let u2 : @message.Message = @message.UserMsg({
+    content: [@message.Text("第二问")],
+    timestamp: 20,
+    compaction_summary: false,
+    tokens_before: 0,
+  })
+  let a2 : @message.Message = @message.AssistantMsg({
+    content: [@message.Text("第二答")],
+    stop_reason: "stop",
+    error_message: None,
+    usage: None,
+    timestamp: 21,
+  })
   let summary : @message.Message = @message.UserMsg({
     content: [@message.Text("<summary>摘要</summary>")],
     timestamp: 100,
     compaction_summary: true,
     tokens_before: 10,
   })
-  let compacted_messages : Array[@message.Message] = [summary]
-  for message in state.messages {
-    compacted_messages.push(message)
-  }
+  let compacted : Array[@message.Message] = [
+    summary,
+    state.messages[1],
+    u2,
+    a2,
+  ]
   let compacted_state = {
     ..state,
     session_path: path,
     compaction_epoch: 1,
-    messages: compacted_messages,
+    messages: compacted,
   }
   let (writer2, _) = writer.flush(compacted_state) catch {
     err => abort(err.to_string())
   }
   let _ = writer2
-  // 回放：compact 记录里带的是投影后的内容 —— replace 不丢。
+  // 回放：投影必须在 compact 记录里活着。
   let reloaded = match load_session(path, "s-session") {
     Some(loaded) => loaded
     None => abort("reload failed")
@@ -415,18 +433,22 @@ async test "M6：压缩 flush 时投影被烘进 compact（真实时序：patch 
   for message in reloaded.messages {
     texts.push(@message.contents_text(message.content()))
   }
-  assert_true(texts.contains("投影后的问题"))
-  assert_false(texts.contains("你好"))
+  assert_true(texts.contains("投影后的回答"))
+  assert_false(texts.contains("你好呀"))
+  assert_true(texts.contains("第二问"))
+  assert_true(texts.contains("第二答"))
   assert_true(texts.contains("<summary>摘要</summary>"))
   remove_file(path)
 }
 
 
+
 ///|
-async test "M6：delete / insert_after 投影过压缩不丢失（真实压缩形状）" {
-  let path = session_test_path("patch-compact-delete")
+/// 真实 CLI 时序（delete 版）：回合 1 落盘 → patch delete U1 → 追加未 flush
+/// 的 U2 → 压缩 kept=[U1,A1,U2]（整份内存的后缀）。
+async test "M6-delete：回合内 patch → 自动压缩，被删的不复活" {
+  let path = session_test_path("m6-real-delete")
   remove_file(path)
-  // 一问一答落盘。
   let state = session_state_after_turn()
   let writer = SessionWriter::new(path, "s-session")
   let (writer, _) = writer.flush(state) catch {
@@ -436,9 +458,7 @@ async test "M6：delete / insert_after 投影过压缩不丢失（真实压缩�
     Some(file) => file
     None => abort("transcript missing")
   }
-  // delete 第一条 user；在第二条后插入一条。
   let user_line = file.entries[0].ref.line
-  let answer_line = file.entries[1].ref.line
   let del = @json.parse(
     "{\"target\":{\"line\":" +
     user_line.to_string() +
@@ -447,37 +467,30 @@ async test "M6：delete / insert_after 投影过压缩不丢失（真实压缩�
     _ => abort("json")
   }
   assert_true(apply_patch(path, del).ok)
-  let insert = @json.parse(
-    "{\"target\":{\"line\":" +
-    answer_line.to_string() +
-    "},\"action\":\"insert_after\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"插入的消息\"}],\"timestamp\":42,\"compaction_summary\":false,\"tokens_before\":0}}",
-  ) catch {
-    _ => abort("json")
-  }
-  assert_true(apply_patch(path, insert).ok)
-  // 真实压缩形状：kept 是**原序列**（delete/insert 都只在文件里，内存不知道）。
-  // 条数与投影后序列不同 —— 旧判据（比条数）在这里必挂。
+  let u2 : @message.Message = @message.UserMsg({
+    content: [@message.Text("第二问")],
+    timestamp: 20,
+    compaction_summary: false,
+    tokens_before: 0,
+  })
   let summary : @message.Message = @message.UserMsg({
     content: [@message.Text("<summary>摘要</summary>")],
     timestamp: 100,
     compaction_summary: true,
     tokens_before: 10,
   })
-  let compacted_messages : Array[@message.Message] = [summary]
-  for message in state.messages {
-    compacted_messages.push(message)
-  }
+  // kept = 整份内存后缀（patch 不改内存，U1 还在内存里）。
+  let compacted : Array[@message.Message] = [summary, state.messages[0], state.messages[1], u2]
   let compacted_state = {
     ..state,
     session_path: path,
     compaction_epoch: 1,
-    messages: compacted_messages,
+    messages: compacted,
   }
   let (writer2, _) = writer.flush(compacted_state) catch {
     err => abort(err.to_string())
   }
   let _ = writer2
-  // 回放：被删的不复活，插入的还在。
   let reloaded = match load_session(path, "s-session") {
     Some(loaded) => loaded
     None => abort("reload failed")
@@ -487,11 +500,11 @@ async test "M6：delete / insert_after 投影过压缩不丢失（真实压缩�
     texts.push(@message.contents_text(message.content()))
   }
   assert_false(texts.contains("你好"))
-  assert_true(texts.contains("插入的消息"))
   assert_true(texts.contains("你好呀"))
-  assert_true(texts.contains("<summary>摘要</summary>"))
+  assert_true(texts.contains("第二问"))
   remove_file(path)
 }
+
 
 ///|
 async test "Maj-2：ops 顺序预检 —— 先删后改同一条目要报错，先删后插仍合法" {

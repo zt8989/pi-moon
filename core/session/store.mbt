@@ -320,21 +320,23 @@ fn now_unix_ms() -> Int64 {
 }
 
 ///|
-/// compact 内容的投影合并（真实压缩形状：`state.messages = [summary] + kept`，
-/// summary 是压缩 effect 现生成的、从未落盘，所以**不能拿整份序列与文件比对**
-/// —— 那个判据在生产路径恒为假）。
+/// compact 内容的投影合并（真实压缩形状：`state.messages = [summary] + kept`）。
 ///
-/// 做法：
-/// 1. 把 kept 从尾部与文件**投影前**序列逐条对齐（文件可能落后于未 flush 的
-///    消息，对齐到第一个不匹配为止）；对齐区间内的条目用投影后的视图替换
-///    （delete 去掉、replace 换内容、insert_after 的合成条目跟在锚后），
-///    产出 `[summary] + kept前缀 + 投影后对齐区间`。落在被摘要吞掉的历史上
-///    的投影随之失效（有就在 stderr 提醒）；
-/// 2. 原始对齐失败时，再试 kept 与投影后视图尾部全等（resume 后再压缩：
-///    内存序列本身已含投影）—— 全等则直接用内存，不误告警；
-/// 3. 兼底：仍有生效投影（deleted / projected_by / 合成条目）才告警；文案
-///    不再说「session get 能看到」—— compact 之后这些 project 行在回放中被
-///    跳过，确实看不到了。
+/// 关键事实：**文件是压缩前内存的前缀**（flush 逐回合追加），kept 是压缩前
+/// 内存的**后缀**，而 CLI 自动压缩发生在 persist 之前 —— kept 几乎必然含
+/// 本回合尚未 flush 的消息。所以对齐必须做「kept 前缀 ↔ 文件后缀」：
+/// `kept[0..k) == acc.messages[R-k..R)`，k 从大往小找最大重叠。尾对尾比对
+/// 在文件落后时第一条就不等（那是 B-1″ 的根因）。
+///
+/// 1. 原始视图对齐成功（k>0）→ 产出
+///    `[summary] + 投影后对齐区间 + kept[k..]`（未 flush 的尾巴原样保留）；
+///    对齐区间之前的条目若还有生效投影，它们落在被摘要吞掉的历史上（提醒）；
+/// 2. 原始对齐失败（典型：resume 后内存已含投影，replace 改过内容）→
+///    改与**投影后视图**做同样的前缀↔后缀对齐，只要有一段重叠就说明内存
+///    已经携带投影，直接用内存、不告警；
+/// 3. 兜底：仍有生效投影（deleted / projected_by / 合成条目）才告警；
+///    文案如实陈述（compact 之后 project 行在回放中被跳过，session get
+///    看不到）。
 async fn projection_merged(
   file : String,
   messages : Array[@message.Message],
@@ -351,6 +353,10 @@ async fn projection_merged(
     return messages
   }
   let kept_length = messages.length() - kept_start
+  // kept[i] 在 messages 里的下标（kept_start + i）。
+  let kept = fn(index : Int) -> @message.Message {
+    messages[kept_start + index]
+  }
   let exists = @sys.exists(file) catch { _ => false }
   if !exists {
     return messages
@@ -361,13 +367,34 @@ async fn projection_merged(
   let acc = replay_file(text, "")
   let entries = apply_projects(acc)
   let raw_length = acc.messages.length()
-  // 1) 原始尾巴对齐：kept 与文件投影前序列从尾部逐条比对。
-  let mut align = 0
-  while align < kept_length &&
-    align < raw_length &&
-    messages[messages.length() - 1 - align] == acc.messages[raw_length - 1 - align] {
-    align = align + 1
+  // 「kept 前缀 ↔ 序列后缀」的最大重叠：k 从 min(kept, raw) 往下找，
+  // 第一个满足 kept[0..k) == 序列[-k..] 的就是最大重叠。
+  let prefix_suffix_match = fn(
+    other : Array[@message.Message],
+  ) -> Int {
+    let limit = if kept_length < other.length() {
+      kept_length
+    } else {
+      other.length()
+    }
+    let mut candidate = limit
+    while candidate > 0 {
+      let mut same = true
+      for index in 0..<candidate {
+        if kept(index) != other[other.length() - candidate + index] {
+          same = false
+          break
+        }
+      }
+      if same {
+        return candidate
+      }
+      candidate = candidate - 1
+    }
+    0
   }
+  // 1) 原始视图对齐。
+  let align = prefix_suffix_match(acc.messages)
   if align > 0 {
     let anchor = acc.refs[raw_length - align]
     let mut region_start = -1
@@ -399,34 +426,27 @@ async fn projection_merged(
       if has_summary {
         out.push(messages[0])
       }
-      for index in 0..<(kept_length - align) {
-        out.push(messages[kept_start + index])
-      }
+      // 对齐区间用投影后的视图（replace 换内容、delete 去掉、insert_after 跟锚）。
       for index in region_start..<entries.length() {
         let entry = entries[index]
         if !entry.deleted {
           out.push(entry.message)
         }
       }
+      // 未 flush 的尾巴（kept[align..]）原样保留。
+      for index in align..<kept_length {
+        out.push(kept(index))
+      }
       return out
     }
   }
-  // 2) 内存尾巴已是投影后内容（resume 后再压缩）：kept 与投影后视图尾部全等。
+  // 2) 投影后视图对齐（resume 后再压缩：内存序列本身已含投影）。
   let projected_all = entries_messages(entries)
-  let mut projected_match = projected_all.length() >= kept_length
-  if projected_match {
-    for index in 0..<kept_length {
-      if messages[messages.length() - 1 - index] !=
-        projected_all[projected_all.length() - 1 - index] {
-        projected_match = false
-        break
-      }
-    }
-  }
-  if projected_match {
+  let projected_align = prefix_suffix_match(projected_all)
+  if projected_align > 0 {
     return messages
   }
-  // 3) 兼底：有生效投影才告警（含合成条目 —— insert_after 的产物
+  // 3) 兜底：有生效投影才告警（含合成条目 —— insert_after 的产物
   //    projected_by 为空、未删除，只靠 ref.op 才认得出来）。
   let mut has_live_projection = false
   for entry in entries {

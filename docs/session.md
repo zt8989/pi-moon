@@ -103,10 +103,12 @@ target 按 `{line, op, index}` 三元组定位：line 必填；op / index 可选
 
 - patch 落盘即持久，但**运行中的本回合内存消息不变**：本回合的 LLM 仍看
   旧序列，投影在下次 resume / 重放后生效；
-- 真实压缩（`[summary] + kept`）不会静默抹掉投影：flush 写 `compact` 记录
-  时，把 kept 与文件**投影前**序列从尾部对齐，对齐区间内的投影（replace /
-  delete / insert_after）烘进 compact 记录；resume 后再压缩时内存序列本身
-  已含投影，直接沿用不重复处理；
+- 真实压缩（`[summary] + kept`）不会静默抹掉投影：CLI 自动压缩发生在
+  persist 之前，kept 几乎必然含本回合尚未 flush 的消息（文件是压缩前内存
+  的**前缀**、kept 是它的**后缀**），所以对齐做的是「kept 前缀 ↔ 文件后缀」
+  的最大重叠 —— 重叠区间内的投影（replace / delete / insert_after）烘进
+  compact 记录，未 flush 的尾巴原样保留；resume 后再压缩时改与投影后视图
+  对齐，内存序列本身已含投影，直接沿用不重复处理、不误告警；
 - 边界：作用在**被摘要吞掉的历史**上的投影会随摘要失效（stderr 会提醒）；
   摘要文本在压缩时已算好，改被吞掉的旧消息应在压缩后重做；
 - 无法安全合并时（投影与内存不同源且对齐失败）flush 会在 stderr 告警；
