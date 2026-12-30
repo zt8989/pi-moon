@@ -137,6 +137,14 @@ fn web_session_key(raw : String?) -> String? {
 }
 
 ///|
+/// 请求里有没有可投递的 user 输入：文本为空且无附件块 = 空。
+/// 空输入必须在认领之前 400 拦下（评审 F2）—— 认领后无人投递会把条目
+/// 永久械死在 running。这个判定被 bridge_messages 与 wbtest 共用。
+fn web_user_input_empty(text : String, content : Array[@message.Content]) -> Bool {
+  text.is_empty() && content.is_empty()
+}
+
+///|
 /// 按 page id 找条目（调用方决定要不要持 registry_lock）。
 fn web_registry_find(shared : WebShared, page_id : String) -> KernelSession? {
   for entry in shared.sessions.val {
@@ -764,7 +772,18 @@ async fn web_unbind_entry(shared : WebShared, page_id : String) -> Bool {
   shared.registry_lock.acquire()
   let found = web_registry_find(shared, page_id)
   let result = match found {
-    None => true
+    None => {
+      // 条目已被 LRU 淘汰（或重启后未再触碰）：内存里没有，但索引可能还留着
+      // 绑定 —— 不补墓碑就永久泄漏（评审 F4）。幂等：本来就没绑过就什么都不写。
+      match web_registry_lookup_binding(shared, page_id) {
+        Some(_) => {
+          web_bind_tombstone(shared, page_id)
+          eprintln("[session] 页面会话 " + page_id + " → 已解绑（条目已淘汰，补写墓碑）")
+        }
+        None => ()
+      }
+      true
+    }
     Some(entry) =>
       if entry.running.val {
         false

@@ -25,6 +25,7 @@
 async fn run_web_server(
   agent0 : @runtime.Agent,
   config : @provider.PiConfig,
+  abort0 : @ref.Ref[Bool],
   factory : WebAgentFactory,
   writer0 : @session.SessionWriter?,
   paths : @session.SessionPaths?,
@@ -41,12 +42,13 @@ async fn run_web_server(
   let _ = ext_tools
   @async.with_task_group(group => {
     // 0 号条目：main 的启动 Agent（匿名）。无头请求落在这里；永不淘汰。
+    // abort 用 main 传入的同一个 Ref：agent0 的 hooks 也读它（评审 F1）。
     let entry0 : KernelSession = {
       page_id: @ref.Ref(""),
       paths,
       writer: @ref.Ref(writer0),
       agent: agent0,
-      abort: @ref.Ref(false),
+      abort: abort0,
       events: @ref.Ref([]),
       base: @ref.Ref(0),
       readers: @ref.Ref([]),
