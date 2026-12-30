@@ -752,7 +752,46 @@ pub fn decode_message_strict(json : Json) -> @message.Message? {
         None => None
       }
     }
-    "system" | "developer" => decode_message(json)
+    "system" | "developer" => {
+      // 严格口径（R5-m4）：不回落宽松分支。content 规范形状是字符串；给了
+      // 数组时逐块严格解 —— 有未知块整个拒绝（宽松分支会无视数组、静默放行
+      // 成空内容）。数组里全是可识别块时把文本拼成 content（SystemMsg.content
+      // 是 String）。缺失时为空串，与宽松语义一致（system 允许空内容）。
+      let content = match field_string(obj, "content") {
+        Some(text) => text
+        None =>
+          match decode_contents_strict(obj, "content") {
+            Some(blocks) => @message.contents_text(blocks)
+            None => return None
+          }
+      }
+      let sections : Array[(String, String)] = []
+      match field_array(obj, "sections") {
+        Some(items) =>
+          for item in items {
+            match item {
+              Array(pair) =>
+                if pair.length() >= 2 {
+                  match (pair[0], pair[1]) {
+                    (String(key), String(value)) => sections.push((key, value))
+                    _ => ()
+                  }
+                }
+              _ => ()
+            }
+          }
+        None => ()
+      }
+      Some(
+        @message.SystemMsg({
+          role: field_string_or(obj, "role", "system"),
+          content,
+          sections,
+          source: field_string(obj, "source"),
+          timestamp,
+        }),
+      )
+    }
     _ => None
   }
 }

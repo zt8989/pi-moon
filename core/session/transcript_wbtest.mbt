@@ -1103,3 +1103,51 @@ async test "R5-m3：链式 insert_after 跳过整棵后代子树（C1/C2/C3）" 
   assert_eq(order3.join(","), "L2,A,B,C,D,L3")
   remove_file(path)
 }
+
+///|
+/// R5-m4：严格解码对 system / developer 不再回落宽松分支 —— content 数组里
+/// 混进未知块整个拒绝（原先静默放行、文本变空）；可识别块照常收。
+async test "R5-m4：system/developer 严格解码拒绝未知 content 块" {
+  let sys_with = fn(content_json : String) -> Json {
+    @json.parse(
+      "{\"role\":\"system\",\"content\":" +
+      content_json +
+      ",\"timestamp\":1}",
+    ) catch {
+      _ => abort("json")
+    }
+  }
+  let dev_with = fn(content_json : String) -> Json {
+    @json.parse(
+      "{\"role\":\"developer\",\"content\":" +
+      content_json +
+      ",\"timestamp\":1}",
+    ) catch {
+      _ => abort("json")
+    }
+  }
+  // 未知块：拒（宽松分支此前返回 Some 且文本为空 —— R5-m4 的探针形状）。
+  assert_true(decode_message_strict(sys_with("[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"bogus\",\"text\":\"x\"}]")) is None)
+  assert_true(decode_message_strict(dev_with("[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"bogus\",\"text\":\"x\"}]")) is None)
+  // 全是可识别块：收，文本拼进 content。
+  let valid = decode_message_strict(sys_with("[{\"type\":\"text\",\"text\":\"保留\"},{\"type\":\"text\",\"text\":\"两段\"}]"))
+  assert_true(valid is Some(_))
+  match valid {
+    // SystemMsg 的文本在 part.content（content() 对 system 返回空数组）。
+    Some(msg) => assert_eq(msg.text(), "保留 两段")
+    None => abort("unreachable")
+  }
+  // 规范形状（字符串 content）不受影响。
+  let canonical = decode_message_strict(sys_with("\"你是助手\""))
+  match canonical {
+    Some(msg) => assert_eq(msg.text(), "你是助手")
+    None => abort("unreachable")
+  }
+  // 缺 content：空串放行（与宽松语义一致）。
+  let missing = decode_message_strict(
+    @json.parse("{\"role\":\"system\",\"timestamp\":1}") catch {
+      _ => abort("json")
+    },
+  )
+  assert_true(missing is Some(_))
+}
