@@ -131,6 +131,17 @@ export const deleteFile = async (apiKey: string, fileId: string): Promise<void> 
   })
 }
 
+/**
+ * pi-moon：会话删除后通知服务端解绑内核会话（issue #38，服务端只解绑不删文件）。
+ * 由 removeSessionData fire-and-forget 调用，失败静默 —— 页面删除不依赖它。
+ */
+export const unbindSession = async (sessionId: string): Promise<void> => {
+  await request(`${API_ORIGIN}/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
 /** pi-moon：streamReply 每轮设置的头（模型/思考/搜索），streamMessage 取快照并入请求 */
 let streamReplyHeadersSnapshot: Record<string, string> | null = null
 

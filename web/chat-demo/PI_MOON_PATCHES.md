@@ -19,19 +19,24 @@ chat-demo 源码直接 vendor 在 `web/chat-demo/`（上游 https://github.com/d
 
 页面启动即有 key，不再弹「输入 API Key」设置窗（服务端不校验 key）。
 
-## 4. src/services/chat/store.ts — 请求头同步模型/开关
+## 4. src/services/chat/store.ts — 请求头同步模型/开关 + 删会话解绑
 
 `streamReply` 发请求前调用 `setStreamReplyHeaders()` 设置：
 
 - `x-pi-moon-model`: 本轮模型（页面 UI 恒发 `deepseek-flash`，真实模型由头传给服务端；服务端只接受 `GET /models` 清单里的 id，其余值忽略并保持当前模型，见 issue #49）
 - `x-pi-moon-thinking`: 深度思考开关
 - `x-pi-moon-search`: 智能搜索开关
+- `x-pi-moon-session`: 页面会话 id（issue #38，服务端据此把请求绑到对应的内核会话；首现自动新建内核会话即 #37）
 
-pi-moon 服务端按这三个头切换内核模型 / thinking level / 工具开关。
+另外 `removeSessionData` 在 `db.deleteSession(id)` 成功后 fire-and-forget 调 `unbindSession(id)`（服务端只解绑内核会话、不删文件；失败静默，不影响页面删除）。
 
-## 5. src/services/api/client.ts — 请求头并入 streamMessage
+pi-moon 服务端按这些头切换内核模型 / thinking level / 绑定会话。
+
+## 5. src/services/api/client.ts — 请求头并入 streamMessage + unbindSession
 
 新增模块级 `streamReplyHeadersSnapshot` 与导出 `setStreamReplyHeaders()`；`streamMessage` 的请求头并入该快照。
+
+另新增导出 `unbindSession(id)`：`DELETE {API_ORIGIN}/api/sessions/{id}`，错误由调用方吞掉。
 
 ## 6. src/services/chat/reply.ts — message_start 带回真实模型
 
@@ -51,11 +56,12 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 | `GET/HEAD /chat`、`/chat/`、`/chat/<file>` | 页面静态文件（`webpage.mbt`）：`/chat` 302 到 `/chat/`，产物 200 + 严格 CSP，`static/` 下 immutable 缓存；`/chat/` 下查不到的文件 404 |
 | `GET/HEAD /`、`/?...` | 302 → `/chat/`（产物 index.html 用相对路径引资源，不能在根路径直服） |
 | `GET /models` | 模型清单（配置里的全部 provider/model + 当前默认） |
-| `POST /anthropic/v1/messages` | SSE 流式对话（内核会话是真相，页面历史不进内核） |
+| `POST /anthropic/v1/messages` | SSE 流式对话（`x-pi-moon-session` 绑定的内核会话是真相，页面历史不进内核；同会话忙时新消息排队） |
 | `POST /anthropic/v1/files` | 附件上传（multipart，字段 `file`） |
 | `DELETE /anthropic/v1/files/{id}` | 删附件 |
 | `POST/GET /v1/tools/asr`、`/v1/tools/tts` | 501（语音未接） |
-| `POST /api/abort` | 中断兜底：置 abort 标志 + `AbortRequest`，返回 `{"ok":true}` |
+| `POST /api/abort` | 中断：带 `x-pi-moon-session` 只中断该会话在跑的回合；无头中断全部（脚本兜底） |
+| `DELETE /api/sessions/{id}` | 解绑页面会话（issue #38）：移出注册表 + 索引墓碑，内核文件保留；忙时 409 |
 | 其他 | 404 |
 
 - 附件：页面走 `POST /anthropic/v1/files`（multipart，字段 `file`），引用用 `{type:'image'|'document', source:{type:'file', file_id}}`；pi-moon 服务端存内存、在 `/messages` 请求里还原为内核可用的块。

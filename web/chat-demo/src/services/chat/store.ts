@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { createId } from '../../utils/id.js'
-import { ApiError, setStreamReplyHeaders, streamMessage } from '../api/client.js'
+import { ApiError, setStreamReplyHeaders, streamMessage, unbindSession } from '../api/client.js'
 import type { ChatModel, CreateMessageRequest } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
 import {
@@ -508,6 +508,9 @@ const removeSessionData = async (id: string): Promise<boolean> => {
       return false
     }
     await db.deleteSession(id)
+    // pi-moon：服务端同步解绑内核会话（issue #38，服务端只解绑不删文件）。
+    // fire-and-forget：失败不影响页面删除。
+    void unbindSession(id).catch(() => {})
     if (epoch !== historyEpoch) {
       return true
     }
@@ -990,11 +993,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.add(controller)
   }
   // pi-moon：请求发出前把模型与开关同步给服务端（请求头），
-  // 服务端据其切换内核模型 / 思考级别 / 工具开关。
+  // 服务端据其切换内核模型 / 思考级别 / 工具开关；x-pi-moon-session 是页面会话 id，
+  // 服务端据此把请求绑到对应的内核会话（每个页面会话一个内核 Agent，见 issue #38）。
   setStreamReplyHeaders({
     'x-pi-moon-model': initial.model ?? MODEL,
     'x-pi-moon-thinking': String(initial.thinking ?? false),
     'x-pi-moon-search': String(initial.search ?? false),
+    'x-pi-moon-session': sessionId,
   })
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
   let reply = initial

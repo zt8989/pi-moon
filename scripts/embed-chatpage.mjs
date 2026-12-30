@@ -12,8 +12,10 @@
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+// URL.pathname 在 Windows 下得到 "/C:/…"，existsSync 恒 false；必须转成本地路径。
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const DIST = join(ROOT, "web/chat-demo/dist");
 const OUT = join(ROOT, "cmd/pi-moon/webpage_data.mbt");
 
