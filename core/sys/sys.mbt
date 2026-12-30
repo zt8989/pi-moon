@@ -72,7 +72,7 @@ pub fn path_candidates(name : String, path_env : String?) -> Array[String] {
   if path.is_empty() {
     return out
   }
-  let windows_style = path.contains(";")
+  let windows_style = looks_like_windows_path(path)
   let separator = if windows_style { ";" } else { ":" }
   for segment in path.split(separator).collect() {
     let dir = if segment.is_empty() { "." } else { segment.to_string() }
@@ -80,6 +80,32 @@ pub fn path_candidates(name : String, path_env : String?) -> Array[String] {
     out.push(dir + joiner + name)
   }
   out
+}
+
+///|
+/// PATH 是否 Windows 口径：首个**非空** `;` 段以盘符开头（`^[A-Za-z]:`）。
+///
+/// R6-m1：以前「含 `;` 即 Windows」有两个边界 —— Windows 单段 PATH（无 `;`，
+/// 如 `C:\\Windows\\System32`）被 `:` 切碎；Unix 目录名含 `;`（如
+/// `/opt/a;b:/usr/bin`）被误判 Windows。改用盘符判定：冒号在 Windows PATH
+/// 里出现在盘符位置（段首），Unix PATH 首段不可能是盘符。只看首段 —— 后续
+/// 「段」在 Unix 口径里可能是目录名里的 `;` 切出来的假段（`/opt/a;b:` 切出
+/// 形似盘符的 `b:`），不能拿来定口径；空首段（`;C:\x`）跳过继续看。
+fn looks_like_windows_path(path : String) -> Bool {
+  let mut judged = false
+  let mut windows = false
+  for segment in path.split(";").collect() {
+    if judged || segment.is_empty() {
+      continue
+    }
+    judged = true
+    if segment.length() >= 2 {
+      let first = segment[0]
+      let letter = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+      windows = letter && segment[1] == ':'
+    }
+  }
+  windows
 }
 
 ///|

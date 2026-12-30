@@ -81,3 +81,32 @@ test "R5-m5：path_candidates 认 Windows 的 ; 分隔与盘符；相对 argv0 �
   // Windows 空段 = 当前目录。
   assert_eq(path_candidates("pi-moon.exe", Some(";C:\\x")), ["./pi-moon.exe", "C:\\x\\pi-moon.exe"])
 }
+
+///|
+test "R6-m1：path_candidates 改盘符判定 —— Windows 单段不切碎，Unix 含 ; 不误判" {
+  // Windows 单段 PATH（无 `;`）：修前被 `:` 切碎（C/pi-moon.exe |
+  // \Windows\System32/pi-moon.exe），修后整段一个候选。
+  assert_eq(
+    path_candidates("pi-moon.exe", Some("C:\\Windows\\System32")),
+    ["C:\\Windows\\System32\\pi-moon.exe"],
+  )
+  // Unix 目录名含 `;`：修前被误判 Windows（/opt/a/pi-moon | b:/usr/bin/pi-moon），
+  // 修后按 Unix 口径切分。
+  assert_eq(
+    path_candidates("pi-moon", Some("/opt/a;b:/usr/bin")),
+    ["/opt/a;b/pi-moon", "/usr/bin/pi-moon"],
+  )
+  // 空首段的 Windows PATH 仍认（`;C:\x` 形状不回退）。
+  assert_eq(
+    path_candidates("pi-moon.exe", Some(";C:\\x;D:\\y")),
+    ["./pi-moon.exe", "C:\\x\\pi-moon.exe", "D:\\y\\pi-moon.exe"],
+  )
+  // Unix 空首段不受影响。
+  assert_eq(
+    path_candidates("pi-moon", Some(":/usr/bin")),
+    ["./pi-moon", "/usr/bin/pi-moon"],
+  )
+  // 全空段：按 `:` 切出来是一段非空串，原样当目录名。
+  assert_eq(path_candidates("pi-moon", Some(";;")), [";;/pi-moon"])
+  assert_eq(path_candidates("pi-moon", Some("x")), ["x/pi-moon"])
+}
