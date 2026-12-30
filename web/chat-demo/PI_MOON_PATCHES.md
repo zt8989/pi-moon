@@ -55,7 +55,7 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 | `POST /anthropic/v1/files` | 附件上传（multipart，字段 `file`） |
 | `DELETE /anthropic/v1/files/{id}` | 删附件 |
 | `POST/GET /v1/tools/asr`、`/v1/tools/tts` | 501（语音未接） |
-| `POST /api/abort` | 中断兑底：置 abort 标志 + `AbortRequest`，返回 `{"ok":true}` |
+| `POST /api/abort` | 中断兜底：置 abort 标志 + `AbortRequest`，返回 `{"ok":true}` |
 | 其他 | 404 |
 
 - 附件：页面走 `POST /anthropic/v1/files`（multipart，字段 `file`），引用用 `{type:'image'|'document', source:{type:'file', file_id}}`；pi-moon 服务端存内存、在 `/messages` 请求里还原为内核可用的块。
