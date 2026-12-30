@@ -1270,6 +1270,10 @@ pub fn transition(
         Some(id) => id
         None => state.trace.session_id
       }
+      let trace_path = match data.trace_path {
+        Some(path) => path
+        None => state.trace_path
+      }
       let tool_names : Array[String] = []
       for tool in state.prompt.tools {
         tool_names.push(tool.name)
@@ -1285,7 +1289,7 @@ pub fn transition(
         llm_timeout_ms: state.llm_timeout_ms,
         session_id,
         cwd: state.cwd,
-        trace_path: state.trace_path,
+        trace_path,
         trace: None,
       }
       let fresh = @state.create_initial_state(options)

@@ -326,15 +326,29 @@ async fn web_handle(
     match paths {
       None =>
         web_json_msg(conn, "{\"ok\":false,\"error\":\"当前未落盘，无法新建会话\"}")
-      Some(paths) => {
-        // 旧会话先落盘，再开新文件。
+      Some(_) => {
+        // 旧会话先落盘，再开**新文件**：复用旧路径会写双 header、旧对话泄漏进
+        // 新会话、文件名 id 与 header id 不一致（trace 是唯一事实来源，文件身份
+        // 就是会话身份）。
         let next = persist(writer.val, agent)
         writer.val = next
         let new_id = @session.new_session_id(@sys.now())
-        agent.enqueue(@action.ConversationReset({ session_id: Some(new_id), }))
-        writer.val = Some(
-          @session.SessionWriter::new(paths.trace, new_id),
+        let cwd = match @env.current_dir() {
+          Some(cwd) => cwd
+          None => "."
+        }
+        let new_paths = @session.new_session_paths(
+          config.agent_dir,
+          cwd,
+          @sys.now(),
         )
+        agent.enqueue(
+          @action.ConversationReset({
+            session_id: Some(new_id),
+            trace_path: Some(new_paths.trace),
+          }),
+        )
+        writer.val = Some(@session.SessionWriter::new(new_paths.trace, new_id))
         web_json_msg(conn, "{\"ok\":true,\"id\":" + web_q(new_id) + "}")
       }
     }

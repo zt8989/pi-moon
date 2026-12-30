@@ -140,6 +140,10 @@ pub(all) struct SessionRestoredData {
 /// 清空对话（可选换一个新会话 id）。
 pub(all) struct ConversationResetData {
   session_id : String?
+  /// 新会话的事实来源文件路径；None = 沿用旧路径。
+  /// Web UI「＋ 新会话」必须给：复用旧路径会把旧对话泄漏进新会话、
+  /// 文件里出现双 header，且 PI_MOON_SESSION 仍指向旧文件。
+  trace_path : String?
 } derive(Eq, Debug)
 
 ///|

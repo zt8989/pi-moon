@@ -73,6 +73,7 @@ pub(all) struct CompactFailedData {
 #derive(Eq, @debug.Debug)
 pub(all) struct ConversationResetData {
   session_id : String?
+  trace_path : String?
 }
 
 #derive(Eq, @debug.Debug)
