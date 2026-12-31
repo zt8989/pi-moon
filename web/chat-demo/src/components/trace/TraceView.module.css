@@ -1,0 +1,271 @@
+.view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── 记录表 ── */
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
+  scrollbar-color: var(--scroll-color) transparent;
+  padding: 8px 16px 16px;
+}
+
+.list {
+  max-width: var(--message-list-max-width);
+  margin: 0 auto;
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.line:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.lineTurn {
+  margin-top: 6px;
+}
+
+.lineTurn .label {
+  font-weight: 600;
+}
+
+.depth1 {
+  margin-left: 24px;
+}
+
+.depth2 {
+  margin-left: 48px;
+}
+
+.turnGroup {
+  padding-left: 10px;
+  border-left: 2px solid var(--dsw-alias-border-l2);
+}
+
+.icon {
+  display: flex;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.icon > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ok {
+  color: var(--dsw-static-green-500);
+}
+
+.error {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.stopped {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.pendingIcon {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.pendingIcon > svg {
+  animation: spin 1s linear infinite;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.chevron {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.chevron:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-secondary);
+}
+
+.label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.kind {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  font-family: var(--dsw-font-family);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  user-select: none;
+}
+
+.duration {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 展开的 detail ── */
+
+.body {
+  margin: 2px 0 6px 28px;
+}
+
+.bodyPre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.bodyMarkdown {
+  font-size: 13px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.loadingFull {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* ── 空态 / 失败态 / 上下文分隔 ── */
+
+.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 160px;
+  font-size: 13px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.retry {
+  display: block;
+  margin: 40px auto;
+  padding: 6px 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: transparent;
+  font-size: 13px;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+.retry:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.contextMark {
+  margin: 10px 0 2px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-dimmed);
+  user-select: none;
+}
+
+/* ── Overview 时间轴 ── */
+
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.timelineRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 14px;
+}
+
+.timelineLabel {
+  flex: 0 0 auto;
+  width: 88px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.track {
+  position: relative;
+  flex: 1;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.bar {
+  position: absolute;
+  top: 0;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--dsw-alias-brand-primary);
+  opacity: 0.55;
+}
+
+.tick {
+  position: absolute;
+  top: -1px;
+  width: 2px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--dsw-alias-brand-text);
+  opacity: 0.8;
+}

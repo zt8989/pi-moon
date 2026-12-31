@@ -13,6 +13,7 @@ import {
 } from '../attachments.js'
 import { useSettings } from '../settings.js'
 import { takePendingSelection } from '../models.js'
+import { refreshTrace } from '../trace.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
 import {
@@ -1176,5 +1177,12 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       ),
     }))
     persist(sessionId)
+    // pi-moon：回合收尾后拉一次轨迹（阶段 3），轨迹页下次打开就有最新一轮。
+    // message_stop 先于内核的 turn.end 归约，立即拉的那次可能缺收尾节点，
+    // 稍候再补一次（1.5s > 内核收尾 + janitor 落盘周期）。
+    void refreshTrace(sessionId).catch(() => {})
+    setTimeout(() => {
+      void refreshTrace(sessionId).catch(() => {})
+    }, 1500)
   }
 }

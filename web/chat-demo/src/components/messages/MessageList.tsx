@@ -40,7 +40,8 @@ export const MessageList = ({
 }: {
   session: Session
   streaming: boolean
-  footer: React.ReactNode
+  /** 缺省时不渲染（阶段 3 起 composer 由 SessionView 统一持有，切标签不重挂） */
+  footer?: React.ReactNode
 }) => {
   const isMobile = useIsMobile()
   const scrollRef = useRef<HTMLDivElement>(null)
