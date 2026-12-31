@@ -13,6 +13,8 @@
 //                                             无头中断全部在跑的条目（脚本兜底）
 //   DELETE    /api/sessions/{id}            → 页面删会话 = 解绑（#38）：移出注册表 +
 //                                             索引墓碑，内核文件保留
+//   GET       /api/skills                   → 技能清单（页面「+」菜单「插入技能」的
+//                                             列表源，Cache-Control: no-store）
 //   其他                                     → 404
 //
 // 线程模型：单线程事件循环 + 任务组。每个条目的回合由自己的驱动任务推进
@@ -282,6 +284,21 @@ async fn web_handle(
       None => web_abort_all(shared)
     }
     web_json_ok(conn)
+    return
+  }
+  // 技能清单（阶段 2「+」菜单「插入技能」）：随启动时装载的清单下发，只读，
+  // 不建条目。技能清单一轮启动内不变，但重启会重装 → no-store 防页面缓存。
+  if path == "/api/skills" {
+    if verb == "GET" {
+      conn.send_response(200, "OK", extra_headers={
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      })
+      conn.write_string(web_skills_json(skills))
+      conn.end_response()
+      return
+    }
+    bridge_fail(conn, 405, "Method Not Allowed", "GET /api/skills")
     return
   }
   conn.send_response(404, "Not Found")

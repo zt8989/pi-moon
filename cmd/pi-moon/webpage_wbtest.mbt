@@ -458,6 +458,42 @@ async test "webpage/桥：/models 形状" {
   assert_true(json.contains("\"default_thinking\":\"off\""))
 }
 
+///|
+/// GET /api/skills 响应体形状：字段名 / 布尔 / 转义 / 空表；不暴露路径字段。
+test "webpage/技能：JSON 形状" {
+  assert_eq(web_skills_json([]), "[]")
+  let plain : Array[@context.Skill] = [
+    {
+      name: "code-review",
+      description: "评审代码变更",
+      file_path: "/tmp/skills/code-review/SKILL.md",
+      base_dir: "/tmp/skills/code-review",
+      disable_model_invocation: false,
+      scope: "user",
+    },
+  ]
+  assert_eq(
+    web_skills_json(plain),
+    "[{\"name\":\"code-review\",\"description\":\"评审代码变更\",\"disable_model_invocation\":false}]",
+  )
+  let escaped : Array[@context.Skill] = [
+    {
+      name: "a\"b\\c",
+      description: "line1\nline2",
+      file_path: "/tmp/x.md",
+      base_dir: "/tmp",
+      disable_model_invocation: true,
+      scope: "project",
+    },
+  ]
+  let json = web_skills_json(escaped)
+  assert_true(json.contains("\"name\":\"a\\\"b\\\\c\""))
+  assert_true(json.contains("\"description\":\"line1\\nline2\""))
+  assert_true(json.contains("\"disable_model_invocation\":true"))
+  assert_false(json.contains("file_path"))
+  assert_false(json.contains("base_dir"))
+}
+
 // ── 多会话绑定（issue #37 / #38）──
 
 ///|

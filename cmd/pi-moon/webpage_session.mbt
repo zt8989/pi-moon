@@ -881,6 +881,34 @@ fn web_default_model(shared : WebShared, session_header : String?) -> String {
 }
 
 ///|
+/// GET /api/skills 的响应体：启动时装载的技能清单（阶段 2 页面「+」菜单
+/// 「插入技能」的列表源）。只读，字段 name / description /
+/// disable_model_invocation，不暴露路径；排序 = 装载顺序。纯函数放本文件
+/// （js+native 共编），wbtest 直测。
+fn web_skills_json(skills : Array[@context.Skill]) -> String {
+  let buf = StringBuilder()
+  buf.write_string("[")
+  for i, skill in skills {
+    if i > 0 {
+      buf.write_string(",")
+    }
+    buf.write_string("{\"name\":")
+    buf.write_string(web_q(skill.name))
+    buf.write_string(",\"description\":")
+    buf.write_string(web_q(skill.description))
+    buf.write_string(",\"disable_model_invocation\":")
+    buf.write_string(if skill.disable_model_invocation {
+      "true"
+    } else {
+      "false"
+    })
+    buf.write_string("}")
+  }
+  buf.write_string("]")
+  buf.to_string()
+}
+
+///|
 /// 登记一个 SSE 读者：游标 = 登记时的绝对队尾。
 fn web_reader_add(entry : KernelSession, cursor : @ref.Ref[Int]) -> Int {
   let id = web_reader_seq.val + 1
