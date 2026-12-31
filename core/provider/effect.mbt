@@ -265,7 +265,7 @@ async fn stream_completion(
             ) +
             "上游流中报错：" +
             message,
-            kind: classify_transport(message),
+            kind: classify_upstream_error(message),
             node_id: None,
             cause: None,
           }),
@@ -743,6 +743,21 @@ fn classify_transport(message : String) -> @common.LlmErrorKind {
     // 连接被掐断的文案千奇百怪；transport 层的失败默认按网络抖动处理。
     @common.Unknown => @common.Network
     _ => kind
+  }
+}
+
+///|
+/// 流中 error 事件的定性（N1）：没有 HTTP 状态码可比，OpenRouter 等网关
+/// 又会原样透传上游文案（"Upstream request aborted" / "Model is overloaded"
+/// 很常见），而 `classify_llm_error` 的关键字规则是为 transport 文案设计的
+/// —— 含 abort / model / api key 字样的上游报错会被误判成
+/// Aborted / Model / Auth（不可重试），Aborted 还会被当成用户主动中止展示。
+/// 这里只认 Timeout（含 timeout / 超时），其余一律 Network（可重试）。
+fn classify_upstream_error(message : String) -> @common.LlmErrorKind {
+  if @common.classify_llm_error(message) == @common.Timeout {
+    @common.Timeout
+  } else {
+    @common.Network
   }
 }
 

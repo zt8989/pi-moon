@@ -351,8 +351,13 @@ fn choice_has_payload(choices : Array[Json]) -> Bool {
 /// 一律不算；role 片也走这里（provider 真实输出的第一个事件）。
 /// 未知新字段（含 `reasoning` / `reasoning_text` 这类 OpenRouter 口径的
 /// 思考增量）算进度 —— 修前的白名单会把这类思考流当心跳挥掉。
+/// `tool_calls` 键跳过：非空数组但 id/name/arguments 全空不是进度，
+/// 由 `apply_tool_deltas` 的 touched 单独决定（N3，口径一致）。
 fn delta_has_payload(delta : Map[String, Json]) -> Bool {
-  for _key, value in delta {
+  for key, value in delta {
+    if key == "tool_calls" {
+      continue
+    }
     match value {
       Null => continue
       String(text) => if !text.is_empty() { return true }

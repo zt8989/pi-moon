@@ -887,6 +887,32 @@ test "apply_line 进度表：心跳/空行/空包不算进度，真实事件算"
   assert_true(
     acc.apply_line("data: {\"choices\":[{\"delta\":{}}],\"error\":null}").upstream_error is None,
   )
+  // tool_calls 非空数组但 id/name/arguments 全空：不是进度（N3，与
+  // apply_tool_deltas 的 touched 同口径；非空分片的续命已在上面的用例）。
+  assert_false(
+    acc.apply_line(
+      "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}",
+    ).progress,
+  )
+}
+
+///|
+/// N1：流中 error 的定性只允许 Timeout / Network —— 上游透传文案里的
+/// abort / model / api key 字样不得判成 Aborted / Model / Auth（那会让
+/// 可重试错误变成不可重试，Aborted 还会被当成用户主动中止展示）。
+test "classify_upstream_error 只产出 Timeout 或 Network" {
+  assert_true(
+    classify_upstream_error("Upstream request aborted") == @common.Network,
+  )
+  assert_true(
+    classify_upstream_error("Model is overloaded, try later") == @common.Network,
+  )
+  assert_true(classify_upstream_error("invalid api key") == @common.Network)
+  assert_true(
+    classify_upstream_error("HTTP 401 unauthorized") == @common.Network,
+  )
+  assert_true(classify_upstream_error("request timed out") == @common.Timeout)
+  assert_true(classify_upstream_error("上游超时") == @common.Timeout)
 }
 
 ///|
