@@ -103,6 +103,12 @@ pub(all) struct StartupExt {
   runtime : ExtRuntime
   /// 宿主是否可用（false 时扩展整体关闭）。
   available : Bool
+  /// `--ext` 名单里没对上任何已发现扩展的名字。非空 = 调用方应当报错退出；
+  /// 此时 runtime 必然为空（没有起过宿主）。
+  unmatched : Array[String]
+  /// 发现到的全部扩展的横幅标签（发现顺序），给「可用项」提示用；None 时
+  /// 为空。（不叫 available：那个名字已是 Bool 字段「宿主是否可用」。）
+  discovered : Array[String]
 }
 
 ///|
@@ -118,6 +124,8 @@ fn empty_startup(diagnostics : Array[String], available : Bool) -> StartupExt {
     artifacts: [],
     runtime: ExtRuntime::new(),
     available,
+    unmatched: [],
+    discovered: [],
   }
 }
 
@@ -125,14 +133,43 @@ fn empty_startup(diagnostics : Array[String], available : Bool) -> StartupExt {
 pub async fn prepare_at_startup(
   cwd : String,
   agent_dir : String,
+  select~ : ExtSelection = All,
   explicit~ : Array[String] = [],
   packages~ : Array[PackageExtension] = [],
 ) -> StartupExt {
+  // 默认（库级）全量装载：既有调用方与测试不传 select，行为不变。CLI 侧
+  // 显式传，缺省 None = 不装载 —— 零发现、零进程，放在最前面，连 readdir
+  // 都不做。
+  match select {
+    None => return empty_startup([], true)
+    All | Named(_) => ()
+  }
   let planned = plan(cwd, agent_dir, explicit~, packages~)
   let diagnostics = planned.diagnostics.copy()
-  let ready = planned.loaded()
+  let discovered = planned.entries.map(fn(entry) { ext_label(entry.source) })
+  // 名单过滤：作用在 discover 去重之后的清单上。先算没对上的名字，非空就
+  // 立刻返回 —— 这一步在 prepare_host_paths（find_bun 会 spawn
+  // `bun --version`）与 ExtSession::start 之前，未知名报错时零进程。
+  let (entries, unmatched) = match select {
+    Named(names) => {
+      let kept = planned.entries.filter(entry => select.matches(entry.source))
+      let missing = names.filter(name =>
+        !planned.entries.any(entry =>
+          entry.source.name == name || ext_label(entry.source) == name))
+      (kept, missing)
+    }
+    _ => (planned.entries, [])
+  }
+  if !unmatched.is_empty() {
+    let empty = empty_startup(diagnostics, true)
+    return { ..empty, unmatched, discovered }
+  }
+  let ready = entries.filter(entry => match entry.step {
+    Skip(_) => false
+    _ => true
+  })
   if ready.is_empty() {
-    return empty_startup(diagnostics, true)
+    return { ..empty_startup(diagnostics, true), discovered }
   }
   // 宿主需要 pi 的 node_modules 才能解析扩展 import 的包。
   let modules = match resolve_pi_modules(agent_dir) {
@@ -246,5 +283,7 @@ pub async fn prepare_at_startup(
     artifacts,
     runtime,
     available: true,
+    unmatched: [],
+    discovered,
   }
 }

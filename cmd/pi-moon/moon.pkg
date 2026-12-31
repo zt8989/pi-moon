@@ -37,6 +37,7 @@ warnings = "-79-67"
 import {
   "moonbitlang/core/immut/hashmap" @ihm,
   "moonbitlang/async/fs" @fs,
+  "pi-moon/core/rpc",
 } for "wbtest"
 
 // Web UI 的 HTTP server（moonbitlang/async/http）只有 native 实现：
@@ -52,5 +53,8 @@ options(
     "webpage_bridge.mbt": [ "native" ],
     "webpage_stream.mbt": [ "native" ],
     "webpage_wbtest.mbt": [ "native" ],
+    // r6m2 的用例复用 webpage_wbtest（native-only）的 helper：同规限 native，
+    // 否则 js 目标下 helper 未绑定、check 报错。
+    "r6m2_web_wbtest.mbt": [ "native" ],
   },
 )

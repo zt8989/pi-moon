@@ -44,6 +44,11 @@ build for %s` 那些字符串就是它的插件宿主逻辑）。
 
 ## 一次启动的时序
 
+0. **开关**（`--ext <all|none|名单>`，缺省 `none`）：默认不装载 —— 不发现、
+   不探测 bun、不写缓存、零宿主进程（`prepare_at_startup` 的 `None` 分支在
+   发现之前直接返回空结果）。`all` / 名单才进入下面的发现；名单里有对不上
+   的名字时启动失败（exit 1，列出可用项）—— 校验发生在任何宿主进程启动
+   之前。
 1. **发现**（`discover.mbt`）：`<agent dir>/extensions` 与
    `<cwd>/.pi/extensions`，单文件 `.ts/.mts/.cts/.js/.mjs/.cjs` 或
    「目录 + `index.ts`/`index.js`」；`node_modules` 与点开头的目录不递归。
@@ -106,9 +111,25 @@ build for %s` 那些字符串就是它的插件宿主逻辑）。
 扩展工具的**启用检查**读 `state.prompt.tools`，与内置工具同一口径：没声明给
 模型的工具即使被硬调也只会拿到「未知工具」。
 
-它们默认是**常开**的（pi 里也是扩展自己把工具挂上去）：`--no-tools` 与
-`--exclude-tools <name>` 能关掉，REPL 里的 `/tools <list>` 只换内置那一份，
-扩展工具照旧在。
+它们**已装载的默认进声明**（pi 里也是扩展自己把工具挂上去）：`--no-tools` 与
+`--exclude-tools <name>` 能关掉。扩展本身默认不装载 —— 用 `--ext all` 或
+`--ext 名单` 打开（见「一次启动的时序」第 0 步）；`-t` 只替换内置那份，
+不移除扩展工具。两组开关正交：`--ext` 决定**有哪些扩展进程**，`-t` /
+`-xt` / `--no-tools` 决定**向模型声明什么**。
+
+| 启动参数 | 进程 | 模型看到的工具 | 钩子 / 事件 |
+| --- | --- | --- | --- |
+| （缺省） | 无宿主 | 平台默认内置（Windows `bash,powershell`；其它 `bash`） | 无 |
+| `--ext all` | 每个可装载扩展一个 bun | 内置 + 全部扩展工具 | 有 |
+| `--ext a,b` | 只有 a、b | 内置 + a、b 注册的工具 | 只有 a、b 的 |
+| `--ext all --no-tools` | 全部 | **无**（`tools=(none)`） | 有 |
+| `--ext all -xt demo_tool` | 全部 | 内置 + 除 `demo_tool` 外的扩展工具 | 有 |
+| `--ext all -t bash` | 全部 | `bash` + 全部扩展工具（`-t` 只替换内置那份） | 有 |
+| `--ext nope` | **无**（校验在起宿主前） | — 启动失败 exit 1 | — |
+
+恢复旧会话时可能带着上次装载的扩展工具声明：本次没有能跑它们的宿主时，
+这些名字从声明里去掉并打一行告警（会话文件不动）；需要它们就用 `--ext`
+重新装载。
 
 ### 事件
 
@@ -221,10 +242,11 @@ core/rpc/
                      在途、id 自检、fatal 语义；传输经「字节双工」插拔（stdio /
                      TCP / 内存均可），传输错误按值交回（issue #2 从 serve 抽出）
 core/ext/
-  ext.mbt            类型：来源、装载步骤、缓存键（FNV-1a 64）、工具定义
+  ext.mbt            类型：来源、装载步骤、缓存键（FNV-1a 64）、工具定义、
+                     ExtSelection（--ext 的取值与名单匹配）
   discover.mbt       <agent dir>/extensions、<cwd>/.pi/extensions、--extension
   pi_modules.mbt     找 pi 装机里的 node_modules（宿主解析扩展 import 的包）
-  prepare.mbt        启动前的计划 + 起常驻宿主 + 汇总 StartupExt
+  prepare.mbt        启动前的计划（select~ 开关闸在发现之前）+ 起常驻宿主 + 汇总 StartupExt
   host.mbt           宿主一次性装载（`--mode load`）：spawn bun、解析回传 JSON
   serve.mbt          常驻宿主（`--mode serve`）：注册表、call / emit、ExtRuntime；
                      协议本体在 core/rpc，这里做 stdio 适配与错误措辞
@@ -282,9 +304,12 @@ export default function (pi: ExtensionAPI) {
 }
 TS
 
-pi-moon -p "hi"                                  # 第一次：打包 + 装载
-pi-moon -p "用 demo_tool 说你好"                  # 第二次：命中产物缓存，工具真被执行
+pi-moon --ext all -p "hi"                       # 第一次：打包 + 装载
+pi-moon --ext all -p "用 demo_tool 说你好"        # 第二次：命中产物缓存，工具真被执行
 ```
+
+不带 `--ext` 时扩展默认不装载：没有任何 `[ext]` 输出，也不起宿主进程；
+要先看名单再按需点：`--ext demo`（按名）或 `--ext demo.ts`（按横幅标签）。
 
 诊断走 stderr：
 

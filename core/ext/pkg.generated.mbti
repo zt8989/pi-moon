@@ -54,7 +54,7 @@ pub async fn plan_source(ExtSource, String) -> ExtEntry
 
 pub let prelude_version : String
 
-pub async fn prepare_at_startup(String, String, explicit? : Array[String], packages? : Array[PackageExtension]) -> StartupExt
+pub async fn prepare_at_startup(String, String, select? : ExtSelection, explicit? : Array[String], packages? : Array[PackageExtension]) -> StartupExt
 
 pub async fn prepare_host_paths(String, String, String) -> HostPaths raise HostError
 
@@ -107,6 +107,15 @@ pub fn ExtRuntime::listens(Self, String) -> Bool
 pub fn ExtRuntime::new() -> Self
 pub fn ExtRuntime::owns(Self, String) -> Bool
 pub fn ExtRuntime::push(Self, ExtSession) -> Unit
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ExtSelection {
+  None
+  All
+  Named(Array[String])
+}
+pub fn ExtSelection::matches(Self, ExtSource) -> Bool
+pub fn ExtSelection::parse(String) -> Result[Self, String]
 
 pub(all) struct ExtSession {
   name : String
@@ -199,6 +208,8 @@ pub(all) struct StartupExt {
   artifacts : Array[(String, String)]
   runtime : ExtRuntime
   available : Bool
+  unmatched : Array[String]
+  discovered : Array[String]
 }
 
 // Type aliases

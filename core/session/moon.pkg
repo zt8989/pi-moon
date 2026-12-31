@@ -26,5 +26,9 @@ options(
   targets: {
     "session_wbtest.mbt": [ "native" ],
     "transcript_wbtest.mbt": [ "native" ],
+    // r6/r7 的 store 用例复用 session_wbtest（native-only）的 helper：同规限
+    // native，否则 js 目标下 helper 未绑定、check 报错。
+    "r6_store_wbtest.mbt": [ "native" ],
+    "r7_store_wbtest.mbt": [ "native" ],
   },
 )
