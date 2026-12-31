@@ -44,6 +44,8 @@ pub fn encode_tools_changed(Array[@action.PromptToolDefinition]) -> @json.Json
 
 pub fn entries_messages(Array[TranscriptEntry]) -> Array[@message.Message]
 
+pub fn eval_jsonpath(@json.Json, String) -> Result[Array[@json.Json], JsonPathError]
+
 pub fn file_timestamp(Int64) -> String
 
 pub async fn find_file_by_id(String, String) -> String?
@@ -57,6 +59,8 @@ pub fn new_session_id(Int64) -> String
 pub fn new_session_path(String, Int64) -> String
 
 pub fn new_session_paths(String, String, Int64) -> SessionPaths
+
+pub fn parse_jsonpath(String) -> Result[Array[Segment], JsonPathError]
 
 pub fn parse_pointer(String) -> Result[Array[String], PointerError]
 
@@ -92,6 +96,57 @@ pub suberror SessionError {
 pub fn SessionError::to_string(Self) -> String
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum ChildSelector {
+  PName(String)
+  PIndex(Int32)
+}
+
+#derive(Eq)
+pub(all) enum FilterExpr {
+  Exists(FilterPath)
+  Compare(FilterPath, FilterOp, FilterOperand)
+  Not(FilterExpr)
+  And(FilterExpr, FilterExpr)
+  Or(FilterExpr, FilterExpr)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FilterOp {
+  OpEq
+  OpNe
+  OpLt
+  OpLe
+  OpGt
+  OpGe
+}
+
+#derive(Eq)
+pub(all) enum FilterOperand {
+  Lit(@json.Json)
+  RPath(FilterPath)
+  RootPath(FilterPath)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FilterPath {
+  selectors : Array[FilterSel]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FilterSel {
+  FName(String)
+  FIndex(Int32)
+  FWildcard
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct JsonPathError {
+  path : String
+  at : Int32
+  message : String
+}
+
 pub(all) struct LoadedSession {
   messages : Array[@message.Message]
   trace : @trace.TraceTree
@@ -109,6 +164,8 @@ pub(all) struct MessageRef {
   op : String
   index : Int32
 }
+
+type Parser
 
 pub(all) struct PatchOp {
   target_line : Int32
@@ -165,6 +222,14 @@ pub(all) struct ProjectRecord {
 type ProjectionMergeOutcome
 
 type ReplayAcc
+
+#derive(Eq)
+pub(all) enum Segment {
+  Child(Array[ChildSelector])
+  Wildcard
+  Slice(Int32?, Int32?, Int32)
+  Filter(FilterExpr)
+}
 
 #derive(@debug.Debug)
 pub(all) struct SessionPaths {
