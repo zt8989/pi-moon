@@ -67,7 +67,9 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
   （根路径 `/` 302 过去）。页面是 vendor 的 [DeepSeek chat-demo](https://github.com/deepseek-ai/chat-demo)
   （源码补丁见 [web/chat-demo/PI_MOON_PATCHES.md](web/chat-demo/PI_MOON_PATCHES.md)），
   经 Anthropic 协议桥接到内核（`/models`、`/anthropic/v1/messages`、`/anthropic/v1/files`）：
-  流式回复、思考折叠、附件上传、`/skill:<名字>` 技能展开都可用；产物内嵌在二进制里。
+  流式回复、思考折叠、附件上传、`/skill:<名字>` 技能展开都可用；composer 的模型位
+  可选模型与思考档位（按 provider 分组、按会话持久化，issue #51，服务端按目标模型
+  公布的档位校验请求头）；产物内嵌在二进制里。
   重建页面：`pnpm install --frozen-lockfile` → `rspack build` → `node scripts/embed-chatpage.mjs`。
   **已知缺口**（旧手写页面退役，issue #45）：「停止生成」只断开页面侧请求，内核会把本轮
   跑完（脚本可用 `POST /api/abort` 兜底，页面按钮接内核中断另开 issue）；手动压缩、

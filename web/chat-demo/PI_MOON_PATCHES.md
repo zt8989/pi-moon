@@ -47,6 +47,26 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 
 回复操作栏（复制按钮前）在非流式时渲染 `message.model`（`.modelTag` 样式，灰色小字）。
 
+## 8. src/services/chat/store.ts — 模型选择落在会话上（issue #51）
+
+- `Session` 新增可选字段 `model? / provider? / thinkingLevel?`（随 IndexedDB 持久化；不升 DB 版本）。
+- `createReply(session)` 从会话取模型与思考档位（未选回落旧的全局深度思考开关）；`AssistantMessage` 新增 `thinkingLevel?` 快照。
+- `streamReply` 每轮从会话现读选择组装请求头：`x-pi-moon-model`（未选发空串，服务端保持默认）、`x-pi-moon-provider`（同名 id 消歧，未选发空串）、`x-pi-moon-thinking`（档位名；未选发空串 = 服务端保持默认档位，避免对不公布 `off` 的默认模型每轮刷忽略日志）、`x-pi-moon-search`、`x-pi-moon-session`。
+- 新增 `setSessionModel(sessionId, { model?, provider?, thinkingLevel? })`：部分更新并持久化，下一轮发送生效；重新生成 / 编辑 / 续写 / 重试路径自动沿用会话值。
+- `sendMessage(null)` 建新会话时应用欢迎页的待定选择（`usePendingSelection`，见 §9）。
+
+## 9. src/components/chatInput/ModelPicker.tsx + services/models.ts — 模型位
+
+- `services/models.ts`（新）：`useModelsStore`（清单 / 全局默认 / 各会话服务端默认）、`loadModels()` 解析 `GET /models`、`initModels()` App 启动调一次、`useServerDefault(sessionId)` 切会话时带 `x-pi-moon-session` 复取 `/models` 拿该会话默认、`usePendingSelection` 欢迎页（sessionId=null）待定选择。
+- `ModelPicker`：composer 胶囊触发器（`模型显示名 · 档位`，未选显示「默认模型」；宽度不足只留图标，ResizeObserver 监听触发器自身）。两级菜单（`useAnchoredPosition({ side: 'top', align: 'end', maxHeight: 320 })` 向上展开）：第一级「默认（服务端）」+ 按 `owned_by` 分组的模型列表；第二级为所选模型公布的 `thinking_levels`（≤1 档时跳过，`reasoning:false` 模型无二级菜单）。导出 `openModelPicker(sessionId)` 供阶段 2 的「+」菜单打开模型位。
+- `ChatInput` 的「深度思考」toggle 被模型位取代（全局 `thinking` localStorage 开关仅作未选会话的老值回退）；「智能搜索」保留不动。
+
+## 10. src/services/api/types.ts 等 — 类型放宽
+
+- `ChatModel` 从两档字面量放宽为 `string`（模型 id 由服务端 `/models` 下发）。
+- `AssistantMessage.model : string | null`、新增 `thinkingLevel?`；回复标注文案 `model · thinkingLevel`（§7 的 `.modelTag`）。
+- `Select` 新增可选 `side`（菜单优先展开侧，默认 `'bottom'` 不改既有调用）。
+
 ## 未改动的部分（服务端约定）
 
 服务端路由表（按匹配顺序，见 `cmd/pi-moon/webpage_server.mbt` 的 `web_handle`）：
@@ -55,8 +75,8 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 |---|---|
 | `GET/HEAD /chat`、`/chat/`、`/chat/<file>` | 页面静态文件（`webpage.mbt`）：`/chat` 302 到 `/chat/`，产物 200 + 严格 CSP，`static/` 下 immutable 缓存；`/chat/` 下查不到的文件 404 |
 | `GET/HEAD /`、`/?...` | 302 → `/chat/`（产物 index.html 用相对路径引资源，不能在根路径直服） |
-| `GET /models` | 模型清单（配置里的全部 provider/model + 当前默认） |
-| `POST /anthropic/v1/messages` | SSE 流式对话（`x-pi-moon-session` 绑定的内核会话是真相，页面历史不进内核；同会话忙时新消息排队） |
+| `GET /models` | 模型清单：`{data:[{id,display_name,owned_by,reasoning,thinking_levels}],default,default_thinking}`；`default`/`default_thinking` 按 `x-pi-moon-session` 取该内核会话当前模型 / 档位（没绑过 → 0 号） |
+| `POST /anthropic/v1/messages` | SSE 流式对话（`x-pi-moon-session` 绑定的内核会话是真相，页面历史不进内核；同会话忙时新消息排队）。请求头：`x-pi-moon-model` 空值 = 跟随默认，命中清单才切（issue #49）；`x-pi-moon-provider` 同名 id 消歧（优先 provider 头 > 当前 provider > 第一个）；`x-pi-moon-thinking` 接受档位名 `off|minimal|low|medium|high|xhigh|max`（大小写 / 空白宽容，兼容老值 `true`→high、`false`/`off`→off），按目标模型公布的档位校验，不在档位里则 stderr 一行忽略日志并保持当前档位（不 400）；`x-pi-moon-search` 暂忽略 |
 | `POST /anthropic/v1/files` | 附件上传（multipart，字段 `file`） |
 | `DELETE /anthropic/v1/files/{id}` | 删附件 |
 | `POST/GET /v1/tools/asr`、`/v1/tools/tts` | 501（语音未接） |

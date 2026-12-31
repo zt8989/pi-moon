@@ -12,6 +12,7 @@ import {
   useUploads,
 } from '../attachments.js'
 import { useSettings } from '../settings.js'
+import { takePendingSelection } from '../models.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
 import {
@@ -39,7 +40,7 @@ import {
   type UserMessage,
 } from './types.js'
 
-/** deepseek-flash 同时支持深度思考与图片输入 */
+/** 深度思考与图片输入的支持已随服务端 /models 元数据下发；此 id 仅作请求体兑底 */
 const MODEL: ChatModel = 'deepseek-flash'
 /** 所有生成请求统一携带的助手身份说明 */
 const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
@@ -260,15 +261,20 @@ export const bindChatPersistence = () => {
   }
 }
 
-/** 按当前开关创建回复：深度思考对应 thinking，智能搜索控制 deepseek_web_search。 */
-const createReply = (): AssistantMessage => {
+/**
+ * 按会话的选择创建回复快照：模型 / 思考档位取会话上的选择（issue #51），
+ * 未选时回落旧的全局深度思考开关与服务端默认模型。thinking 布尔供历史展示
+ * 与上下文过滤用（档位非 off 即视为开启）。
+ */
+const createReply = (session: Session): AssistantMessage => {
   const { thinking, search } = useSettings.getState()
   return {
     id: createId(),
     role: 'assistant',
     createdAt: Date.now(),
-    model: MODEL,
-    thinking,
+    model: session.model ?? MODEL,
+    thinkingLevel: session.thinkingLevel,
+    thinking: session.thinkingLevel !== undefined ? session.thinkingLevel !== 'off' : thinking,
     search,
     prefix: true,
     status: 'pending',
@@ -551,6 +557,35 @@ const removeSessionData = async (id: string): Promise<boolean> => {
 
 export const stopReply = (sessionId: string) => getStreamController(sessionId)?.abort()
 
+/** 模型选择的部分更新：只落出现的键；清空用显式 null / undefined */
+export type SessionModelSelection = {
+  model?: string | null
+  provider?: string | null
+  thinkingLevel?: string
+}
+
+/**
+ * 把模型 / provider / 思考档位选择写进会话（随 IndexedDB 持久化，刷新后保持）。
+ * 下一轮发送生效：streamReply 每轮从会话现读这些字段组装请求头。
+ */
+export const setSessionModel = (sessionId: string, selection: SessionModelSelection) => {
+  if (get().importingHistory || deletingSessions.has(sessionId)) {
+    return
+  }
+  if (!getSession(sessionId)) {
+    return
+  }
+  updateSession(sessionId, (session) => ({
+    ...session,
+    ...('model' in selection ? { model: selection.model } : {}),
+    ...('provider' in selection ? { provider: selection.provider } : {}),
+    ...('thinkingLevel' in selection
+      ? { thinkingLevel: selection.thinkingLevel }
+      : {}),
+  }))
+  persist(sessionId)
+}
+
 /**
  * 提交指定会话的最新草稿；null 表示新建会话。
  * 同步接收成功才清空草稿，附件原件由会话接管；保存失败仍通过保存入口重试。
@@ -581,6 +616,15 @@ export const sendMessage = (targetSessionId: string | null) => {
       messages: [],
       rootMessageId: null,
     }
+    // 欢迎页先选的模型 / 档位落到新会话上（ModelPicker 写入的待定选择）。
+    const pending = takePendingSelection()
+    if (pending) {
+      session.model = pending.model
+      session.provider = pending.provider
+      if (pending.thinkingLevel !== undefined) {
+        session.thinkingLevel = pending.thinkingLevel
+      }
+    }
     sessionId = session.id
     touchSession(session.id)
     set((state) => ({
@@ -610,7 +654,7 @@ export const sendMessage = (targetSessionId: string | null) => {
     })),
     createdAt: now,
   }
-  const reply = createReply()
+  const reply = createReply(current)
   updateSession(sessionId, (session) => ({
     ...appendBranch(session, history.at(-1)?.id ?? null, [question, reply]),
     updatedAt: now,
@@ -644,7 +688,7 @@ export const regenerateReply = (sessionId: string, messageId?: string) => {
     return
   }
   const history = path.slice(0, index - 1)
-  const reply = createReply()
+  const reply = createReply(session)
   updateSession(sessionId, (s) => ({
     ...appendBranch(s, question.id, [reply]),
     updatedAt: Date.now(),
@@ -676,7 +720,7 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
     files: previous.files,
     createdAt: Date.now(),
   }
-  const reply = createReply()
+  const reply = createReply(session)
   updateSession(sessionId, (s) => ({
     ...appendBranch(s, path[index - 1]?.id ?? null, [question, reply]),
     updatedAt: Date.now(),
@@ -992,12 +1036,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   if (!getSession(sessionId)?.title) {
     titleRequests.add(controller)
   }
-  // pi-moon：请求发出前把模型与开关同步给服务端（请求头），
-  // 服务端据其切换内核模型 / 思考级别 / 工具开关；x-pi-moon-session 是页面会话 id，
-  // 服务端据此把请求绑到对应的内核会话（每个页面会话一个内核 Agent，见 issue #38）。
+  // pi-moon：请求发出前把会话上的模型选择同步给服务端（请求头，issue #51）。
+  // 选择存在会话上并随会话持久化；未选（undefined）发空值，由服务端保持默认。
+  // x-pi-moon-session 是页面会话 id，服务端据此把请求绑到对应的内核会话（issue #38）。
+  const session = getSession(sessionId)
+  const { thinking } = useSettings.getState()
   setStreamReplyHeaders({
-    'x-pi-moon-model': initial.model ?? MODEL,
-    'x-pi-moon-thinking': String(initial.thinking ?? false),
+    'x-pi-moon-model': session?.model ?? '',
+    'x-pi-moon-provider': session?.provider ?? '',
+    'x-pi-moon-thinking': session?.thinkingLevel ?? (thinking ? 'high' : 'off'),
     'x-pi-moon-search': String(initial.search ?? false),
     'x-pi-moon-session': sessionId,
   })

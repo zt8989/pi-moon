@@ -1,6 +1,5 @@
 import type {
   AssistantBlockParam,
-  ChatModel,
   FileBlockParam,
   MessageParam,
   MessageStreamEvent,
@@ -81,10 +80,9 @@ export const applyEvent = (
   switch (event.type) {
     case 'message_start':
       // pi-moon：保留服务端实际回答的模型，回复下方展示。
-      // ChatModel 是页面的两档字面量，服务端可回任意模型 id：只在能对上时更新。
       return {
         ...next,
-        model: (event.message.model as ChatModel) || next.model,
+        model: event.message.model || next.model,
         usage: event.message.usage ?? next.usage,
       }
     case 'content_block_start': {

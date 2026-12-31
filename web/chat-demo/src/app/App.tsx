@@ -9,6 +9,7 @@ import {
   selectSession,
   useChatStore,
 } from '../services/chat/store.js'
+import { initModels } from '../services/models.js'
 import { SearchPanel } from '../components/search/SearchPanel.js'
 import { closeSearchPanel } from '../components/search/searchPanelState.js'
 import { SessionView } from '../components/session/SessionView.js'
@@ -69,6 +70,8 @@ export const App = () => {
 
   useEffect(() => {
     void initChat()
+    // 模型清单（GET /models）与本地会话并行加载（issue #51）。
+    initModels()
     // 首次打开先在设置里输入 API Key
     ensureApiKey()
   }, [])
