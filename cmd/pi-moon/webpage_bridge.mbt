@@ -13,9 +13,10 @@
 //   - user 输入的附件块（file_id 引用）还原成本地附件（图片 → Image data URL，
 //     文本 → 拼进正文；PDF 暂以文本占位提示）。
 //   - agent 的 action 流（observe 回调）实时翻译成 Anthropic SSE 事件写回连接。
-//   - x-pi-moon-model / x-pi-moon-thinking / x-pi-moon-search 请求头切换内核模型、
-//     思考级别与工具开关（页面 UI 恒发 deepseek-flash，真实选择走头）。
+//   - x-pi-moon-model / x-pi-moon-provider / x-pi-moon-thinking / x-pi-moon-search
+//     请求头切换内核模型（同名 id 可用 provider 头消歧）、思考档位与工具开关。
 //     模型头只在内核清单（GET /models 同源）里命中才切，否则忽略（issue #49）；
+//     思考头按目标模型公布的档位校验，不在档位里则忽略并打一行 stderr；
 //     search 头暂忽略。
 //   - x-pi-moon-session 请求头把页面会话绑到对应的内核会话（每个页面会话一个
 //     内核 Agent，issue #38；首现新建即 #37）；连接只是日志读者，断开不影响
@@ -83,14 +84,93 @@ async fn bridge_fail(
 }
 
 ///|
-/// GET /models —— 页面启动校验与模型清单。列出配置里的全部 provider/model，
-/// 附带 default（该页面会话绑定的内核会话当前模型；没绑过 → 0 号的）。
-async fn bridge_models(
-  conn : @http.ServerConnection,
-  shared : WebShared,
+/// 思考档位全集（内核 CLI --thinking 的取值域；web_thinking_levels 的推导顺序）。
+let web_all_thinking_levels : Array[String] = [
+  "off", "minimal", "low", "medium", "high", "xhigh", "max",
+]
+
+///|
+/// 一个模型对外公布的思考档位（GET /models 的 thinking_levels；页面据此显示
+/// 二级菜单）。
+///
+/// reasoning=false → 空列表（内核 apply_thinking 对这类模型整体无效，无档可言）；
+/// thinking_level_map 非空 → 只列映射里值非 null 的档位（显式 null = 该档不支持），
+/// 顺序按全集过滤；映射为空 → 全档位（内核「无键原样发」的口径）。
+fn web_thinking_levels(model : @provider.PiModelInfo) -> Array[String] {
+  if !model.reasoning {
+    return []
+  }
+  if model.thinking_level_map.is_empty() {
+    return web_all_thinking_levels
+  }
+  let out : Array[String] = []
+  for level in web_all_thinking_levels {
+    match model.thinking_level_map.get(level) {
+      Some(Some(_)) => out.push(level)
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// (provider, model_id) → 该条目的思考档位；清单里找不到（自定义网关的 synthetic
+/// 回落）时按「reasoning + 空映射」处理 → 全档位（与内核清单外原样发的宽容口径一致）。
+fn web_thinking_levels_of(
   config : @provider.PiConfig,
-  session_header : String?,
-) -> Unit raise {
+  provider_name : String,
+  model_id : String,
+) -> Array[String] {
+  for provider in config.providers {
+    if provider.name == provider_name {
+      for model in provider.models {
+        if model.id == model_id {
+          return web_thinking_levels(model)
+        }
+      }
+    }
+  }
+  web_all_thinking_levels
+}
+
+///|
+/// GET /models 的 default_thinking：该页面会话绑定的内核会话当前思考档位；
+/// 没绑过 → 0 号的（与 web_default_model 同构，见 webpage_session.mbt）。
+fn web_default_thinking(shared : WebShared, session_header : String?) -> String {
+  match web_session_key(session_header) {
+    Some(pid) =>
+      match web_registry_find(shared, pid) {
+        Some(entry) => entry.agent.state.thinking_level
+        None => shared.sessions.val[0].agent.state.thinking_level
+      }
+    None => shared.sessions.val[0].agent.state.thinking_level
+  }
+}
+
+///|
+/// 字符串数组的 JSON 形式（档位清单用）。
+fn web_json_string_array(items : Array[String]) -> String {
+  let buf = StringBuilder()
+  buf.write_string("[")
+  for i, item in items {
+    if i > 0 {
+      buf.write_string(",")
+    }
+    buf.write_string(bridge_q(item))
+  }
+  buf.write_string("]")
+  buf.to_string()
+}
+
+///|
+/// GET /models 的 JSON 体（纯函数，wbtest 直测；bridge_models 负责头与写响应）。
+/// default / default_thinking 由调用方按会话头解析（web_default_model /
+/// web_default_thinking）。
+fn bridge_models_json(
+  config : @provider.PiConfig,
+  default_model : String,
+  default_thinking : String,
+) -> String {
   let buf = StringBuilder()
   buf.write_string("{\"object\":\"list\",\"data\":[")
   let mut first = true
@@ -107,22 +187,52 @@ async fn bridge_models(
         bridge_q(model.name) +
         ",\"owned_by\":" +
         bridge_q(provider.name) +
+        ",\"reasoning\":" +
+        (if model.reasoning { "true" } else { "false" }) +
+        ",\"thinking_levels\":" +
+        web_json_string_array(web_thinking_levels(model)) +
         "}",
       )
     }
   }
-  // 页面 ChatModel 是字面量两档；把内核当前模型也放进去兜底（没配 provider 时清单非空）。
+  // 页面旧版按字面量两档写死；把内核当前模型也放进去兜底（没配 provider 时清单非空）。
   if first {
     buf.write_string(
-      "{\"id\":\"deepseek-flash\",\"object\":\"model\",\"display_name\":\"pi-moon default\",\"owned_by\":\"pi-moon\"}",
+      "{\"id\":\"deepseek-flash\",\"object\":\"model\",\"display_name\":\"pi-moon default\",\"owned_by\":\"pi-moon\",\"reasoning\":true,\"thinking_levels\":" +
+      web_json_string_array(web_all_thinking_levels) +
+      "}",
     )
   }
-  buf.write_string("],\"default\":" + bridge_q(web_default_model(shared, session_header)) + "}")
+  buf.write_string(
+    "],\"default\":" +
+    bridge_q(default_model) +
+    ",\"default_thinking\":" +
+    bridge_q(default_thinking) +
+    "}",
+  )
+  buf.to_string()
+}
+
+///|
+/// GET /models —— 页面启动校验与模型清单。列出配置里的全部 provider/model
+/// （附 reasoning / thinking_levels），附带 default / default_thinking（该页面
+/// 会话绑定的内核会话当前模型 / 思考档位；没绑过 → 0 号的）。
+async fn bridge_models(
+  conn : @http.ServerConnection,
+  shared : WebShared,
+  config : @provider.PiConfig,
+  session_header : String?,
+) -> Unit raise {
+  let json = bridge_models_json(
+    config,
+    web_default_model(shared, session_header),
+    web_default_thinking(shared, session_header),
+  )
   conn.send_response(200, "OK", extra_headers={
     "Content-Type": "application/json",
     "Cache-Control": "no-store",
   })
-  conn.write_string(buf.to_string())
+  conn.write_string(json)
   conn.end_response()
 }
 
@@ -133,29 +243,55 @@ async fn bridge_models(
 /// 内核本身允许清单外的模型（自定义网关的 synthetic 回落），这道门只能在桥上把：
 /// 页面恒发的占位 id 一旦放进去，内核会原样发给 provider 换来 404，且到重启才复位
 /// （issue #49）。切换后的能力字段取**目标模型**的清单条目（与启动时同一形状）。
-/// 同名 id 多个 provider 都有时：优先当前 provider，否则取清单里的第一个。
+/// 同名 id 多个 provider 都有时按优先级取：provider_hint（x-pi-moon-provider 头，
+/// 页面对同名 id 消歧）> 当前 provider > 清单里的第一个。
 async fn bridge_model_spec(
   config : @provider.PiConfig,
   current_provider : String,
   current_model : String,
   current_thinking : String,
   requested : String,
+  provider_hint : String?,
 ) -> @action.ModelSpec? {
   let wanted = requested.trim(chars=" \t").to_owned()
   if wanted.is_empty() || wanted == current_model {
     return None
   }
+  let hint : String? = match provider_hint {
+    Some(raw) => {
+      let trimmed = raw.trim(chars=" \t").to_owned()
+      if trimmed.is_empty() {
+        None
+      } else {
+        Some(trimmed)
+      }
+    }
+    None => None
+  }
   let mut owner : @provider.PiProviderInfo? = None
+  let mut hinted : @provider.PiProviderInfo? = None
   for provider in config.providers {
     for model in provider.models {
       if model.id == wanted {
         if owner is None || provider.name == current_provider {
           owner = Some(provider)
         }
+        if hinted is None {
+          match hint {
+            Some(name) => if provider.name == name {
+              hinted = Some(provider)
+            }
+            None => ()
+          }
+        }
       }
     }
   }
-  match owner {
+  let chosen = match hinted {
+    Some(provider) => Some(provider)
+    None => owner
+  }
+  match chosen {
     None => {
       eprintln(
         "[pi-moon] 忽略 x-pi-moon-model=\{wanted}：不在内核模型清单里，保持 \{current_model}",

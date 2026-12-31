@@ -328,13 +328,18 @@ async fn bridge_messages(
   // enqueue/spawn 同步），认领出的 running 在 spawn 后归驱动任务所有，
   // 这里无需额外复位。
   defer web_reader_release(entry, reader_id)
-  // ── 请求头：模型 / 思考 / 搜索（读本条目 Agent 的 state；不得引入挂起点）──
+  // ── 请求头：模型 / provider / 思考 / 搜索（读本条目 Agent 的 state；不得引入挂起点）──
   let agent = entry.agent
   let model_header = header_get(headers, "x-pi-moon-model")
+  let provider_header = header_get(headers, "x-pi-moon-provider")
   let thinking_header = header_get(headers, "x-pi-moon-thinking")
   let search_header = header_get(headers, "x-pi-moon-search")
-  // 页面 UI 恒发占位 id（deepseek-flash）：头值在内核清单里才切，否则保持当前模型。
-  // message_start 要回本轮生效的模型：enqueue 不会立刻归约，不能等去读 agent.state。
+  // 页面旧版恒发占位 id：头值在内核清单里才切，否则保持当前模型；空值 = 页面未选，
+  // 跟随服务端默认。message_start 要回本轮生效的模型：enqueue 不会立刻归约，
+  // 不能等去读 agent.state。
+  // 思考档位按**切换后的目标模型**校验（清单条目公布 reasoning/thinking_levels）；
+  // 没切模型就是当前模型。
+  let mut target_provider = agent.state.provider_name
   let mut effective_model = agent.state.model_id
   if model_header is Some(model) {
     match
@@ -344,8 +349,10 @@ async fn bridge_messages(
         agent.state.model_id,
         agent.state.thinking_level,
         model,
+        provider_header,
       ) {
       Some(spec) => {
+        target_provider = spec.provider
         effective_model = spec.model_id
         agent.enqueue(@action.ModelChanged(spec))
       }
@@ -353,9 +360,14 @@ async fn bridge_messages(
     }
   }
   if thinking_header is Some(flag) {
-    let level = if flag == "true" { "high" } else { "off" }
-    if level != agent.state.thinking_level {
-      agent.enqueue(@action.ThinkingChanged(level))
+    let levels = web_thinking_levels_of(config, target_provider, effective_model)
+    match web_thinking_level(flag, levels) {
+      Some(level) => {
+        if level != agent.state.thinking_level {
+          agent.enqueue(@action.ThinkingChanged(level))
+        }
+      }
+      None => () // web_thinking_level 已打忽略日志；保持当前档位
     }
   }
   if search_header is Some(_) {
@@ -529,6 +541,36 @@ async fn web_finish_stream(self : Bridge) -> Unit raise {
   )
   bridge_send(self, "message_stop", "{\"type\":\"message_stop\"}")
   self.conn.end_response()
+}
+
+///|
+/// `x-pi-moon-thinking` 头的值 → 档位名；None 表示忽略该头、保持当前档位。
+///
+/// trim + 小写后命中 levels → 该档；老页面兼容："true"→high、"false"/"off"→off
+/// （仅当目标档位确实在 levels 里）。其余一律 None + 一行 stderr 忽略日志
+/// （不 400：回复照常，保持当前档位）。
+async fn web_thinking_level(header : String, levels : Array[String]) -> String? {
+  let wanted = header.trim(chars=" \t").to_owned().to_lower()
+  // 空值 = 页面未选（发空头）：保持服务端默认，静默不记日志。
+  if wanted.is_empty() {
+    return None
+  }
+  if levels.contains(wanted) {
+    return Some(wanted)
+  }
+  match wanted {
+    "true" => if levels.contains("high") {
+      return Some("high")
+    }
+    "false" | "off" => if levels.contains("off") {
+      return Some("off")
+    }
+    _ => ()
+  }
+  eprintln(
+    "[pi-moon] 忽略 x-pi-moon-thinking=\{wanted}：不在目标模型的思考档位里，保持当前档位",
+  )
+  None
 }
 
 ///|

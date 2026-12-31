@@ -221,19 +221,25 @@ async test "webpage/桥：模型头不在清单 → 忽略" {
   let cur_provider = "magpie"
   let cur_model = "auto/glm-5.3-flash"
   let cur_thinking = "high"
-  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "deepseek-flash"), None)
-  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "deepseek-v4-pro"), None)
-  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, ""), None)
-  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "  "), None)
-  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "Auto/Glm-5.3-Flash"), None)
-  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "glm-5.3-flash"), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "deepseek-flash", None), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "deepseek-v4-pro", None), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "", None), None)
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "  ", None), None)
+  assert_eq(
+    bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "Auto/Glm-5.3-Flash", None),
+    None,
+  )
+  assert_eq(bridge_model_spec(config, cur_provider, cur_model, cur_thinking, "glm-5.3-flash", None), None)
 }
 
 ///|
 /// 头值等于当前模型：不下发冗余 ModelChanged（否则会多补一个 model.changed 轨迹节点）。
 async test "webpage/桥：模型头等于当前 → 不切" {
   let config = web_test_config()
-  assert_eq(bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "auto/glm-5.3-flash"), None)
+  assert_eq(
+    bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "auto/glm-5.3-flash", None),
+    None,
+  )
 }
 
 ///|
@@ -241,7 +247,7 @@ async test "webpage/桥：模型头等于当前 → 不切" {
 async test "webpage/桥：模型头在清单 → 切换（同 provider）" {
   let config = web_test_config()
   // 当前模型故意设成清单外的（模拟自定义网关的 synthetic 模型）。
-  match bridge_model_spec(config, "magpie", "some-custom-model", "low", " auto/glm-5.3-flash ") {
+  match bridge_model_spec(config, "magpie", "some-custom-model", "low", " auto/glm-5.3-flash ", None) {
     Some(spec) => {
       assert_eq(spec.provider, "magpie")
       assert_eq(spec.model_id, "auto/glm-5.3-flash")
@@ -257,7 +263,7 @@ async test "webpage/桥：模型头在清单 → 切换（同 provider）" {
 /// 头值在清单但属于另一个 provider：provider 跟着切，上下文窗口是目标模型的。
 async test "webpage/桥：模型头在清单 → 切换（跨 provider）" {
   let config = web_test_config()
-  match bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "group/deepseek-v4-flash") {
+  match bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "group/deepseek-v4-flash", None) {
     Some(spec) => {
       assert_eq(spec.provider, "deepseek")
       assert_eq(spec.model_id, "group/deepseek-v4-flash")
@@ -268,15 +274,55 @@ async test "webpage/桥：模型头在清单 → 切换（跨 provider）" {
 }
 
 ///|
-/// 同名 id 多个 provider 都有：优先当前 provider。
+/// 同名 id 多个 provider 都有：优先当前 provider；x-pi-moon-provider 头命中则优先头，
+/// 头没命中同名清单则忽略回落当前 provider。
 async test "webpage/桥：模型头同名 id → 优先当前 provider" {
   let config = web_test_config()
   config.providers[1].models.push(web_test_model("auto/glm-5.3-flash", 4096))
-  match bridge_model_spec(config, "deepseek", "group/deepseek-v4-flash", "off", "auto/glm-5.3-flash") {
+  match bridge_model_spec(config, "deepseek", "group/deepseek-v4-flash", "off", "auto/glm-5.3-flash", None) {
     Some(spec) => {
       assert_eq(spec.provider, "deepseek")
       assert_eq(spec.context_window, 4096)
     }
+    None => assert_true(false)
+  }
+  // provider 头指向另一个有同名 id 的 provider：优先头。
+  match bridge_model_spec(
+    config,
+    "deepseek",
+    "group/deepseek-v4-flash",
+    "off",
+    "auto/glm-5.3-flash",
+    Some("magpie"),
+  ) {
+    Some(spec) => {
+      assert_eq(spec.provider, "magpie")
+      assert_eq(spec.context_window, 1000000)
+    }
+    None => assert_true(false)
+  }
+  // 头值不是清单里的 provider 名：忽略，仍按当前 provider 优先。
+  match bridge_model_spec(
+    config,
+    "deepseek",
+    "group/deepseek-v4-flash",
+    "off",
+    "auto/glm-5.3-flash",
+    Some("nope"),
+  ) {
+    Some(spec) => assert_eq(spec.provider, "deepseek")
+    None => assert_true(false)
+  }
+  // 头值空白等同没给头：仍按当前 provider 优先。
+  match bridge_model_spec(
+    config,
+    "deepseek",
+    "group/deepseek-v4-flash",
+    "off",
+    "auto/glm-5.3-flash",
+    Some("  "),
+  ) {
+    Some(spec) => assert_eq(spec.provider, "deepseek")
     None => assert_true(false)
   }
 }
@@ -287,7 +333,88 @@ async test "webpage/桥：模型头命中但 provider 缺 baseUrl → 忽略" {
   let config = web_test_config()
   let p = config.providers[0]
   config.providers[0] = { ..p, base_url: "" }
-  assert_eq(bridge_model_spec(config, "deepseek", "group/deepseek-v4-flash", "off", "auto/glm-5.3-flash"), None)
+  assert_eq(
+    bridge_model_spec(config, "deepseek", "group/deepseek-v4-flash", "off", "auto/glm-5.3-flash", None),
+    None,
+  )
+}
+
+// ── 思考档位（issue #51 + #40 的 thinking 项）──
+
+///|
+/// 头值解析：档位名（大小写/空白宽容）、老值 true/false、非法值与不在档位里的值。
+async test "webpage/桥：思考档位解析" {
+  let all = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+  assert_eq(web_thinking_level("high", all), Some("high"))
+  assert_eq(web_thinking_level("XHigh", all), Some("xhigh"))
+  assert_eq(web_thinking_level("  MAX  ", all), Some("max"))
+  assert_eq(web_thinking_level("off", all), Some("off"))
+  // 老页面兼容：true/false 两档。
+  assert_eq(web_thinking_level("true", all), Some("high"))
+  assert_eq(web_thinking_level("false", all), Some("off"))
+  // 非法档位：None（stderr 忽略日志在 web_thinking_level 里打，这里只验返回值）。
+  assert_eq(web_thinking_level("banana", all), None)
+  assert_eq(web_thinking_level("", all), None)
+  // 目标模型不含该档：老值也不兼容。
+  assert_eq(web_thinking_level("true", ["off", "low"]), None)
+  assert_eq(web_thinking_level("high", ["off", "low"]), None)
+  assert_eq(web_thinking_level("false", ["high"]), None)
+  // reasoning=false（levels 空）：一律忽略。
+  assert_eq(web_thinking_level("off", []), None)
+}
+
+///|
+/// 档位清单推导：映射非空（只列值非 null 的档）、映射为空（全档位）、reasoning=false（空）。
+test "webpage/桥：thinking_levels 推导" {
+  // 映射非空：off/low 支持，high 显式 null 不支持，unknown 键丢弃。
+  let mapped : @provider.PiModelInfo = {
+    ..web_test_model("m", 1000),
+    thinking_level_map: Map([
+      ("off", Some("0")),
+      ("low", Some("low")),
+      ("high", None),
+      ("ultra", Some("ultra")),
+    ]),
+  }
+  assert_eq(web_thinking_levels(mapped), ["off", "low"])
+  // 映射为空：全档位（内核「无键原样发」）。
+  let plain = web_test_model("m2", 1000)
+  assert_eq(web_thinking_levels(plain), ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+  // reasoning=false：无档位可言。
+  let non_reasoning : @provider.PiModelInfo = { ..web_test_model("m3", 1000), reasoning: false }
+  assert_eq(web_thinking_levels(non_reasoning), [])
+  // (provider, model_id) 查找：命中取条目，未命中（synthetic）回全档位。
+  let config = web_test_config()
+  config.providers[1].models[0] = {
+    ..web_test_model("group/deepseek-v4-flash", 256000),
+    reasoning: false,
+  }
+  assert_eq(web_thinking_levels_of(config, "deepseek", "group/deepseek-v4-flash"), [])
+  assert_eq(
+    web_thinking_levels_of(config, "deepseek", "not-in-list"),
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+  )
+}
+
+///|
+/// GET /models 形状：新字段 reasoning/thinking_levels/default_thinking 在，
+/// 旧字段 id/display_name/owned_by/default 不变（老页面与新页面同用一份清单）。
+async test "webpage/桥：/models 形状" {
+  let config = web_test_config()
+  // reasoning=false 的模型也放进去，验证两种形状都完整。
+  config.providers[1].models[0] = { ..web_test_model("group/deepseek-v4-flash", 256000), reasoning: false }
+  let json = bridge_models_json(config, "auto/glm-5.3-flash", "off")
+  assert_true(json.contains("\"object\":\"list\""))
+  assert_true(json.contains("\"id\":\"auto/glm-5.3-flash\""))
+  assert_true(json.contains("\"display_name\":\"auto/glm-5.3-flash\""))
+  assert_true(json.contains("\"owned_by\":\"magpie\""))
+  assert_true(json.contains("\"owned_by\":\"deepseek\""))
+  assert_true(json.contains("\"reasoning\":true"))
+  assert_true(json.contains("\"reasoning\":false"))
+  assert_true(json.contains("\"thinking_levels\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]"))
+  assert_true(json.contains("\"thinking_levels\":[]"))
+  assert_true(json.contains("\"default\":\"auto/glm-5.3-flash\""))
+  assert_true(json.contains("\"default_thinking\":\"off\""))
 }
 
 // ── 多会话绑定（issue #37 / #38）──
