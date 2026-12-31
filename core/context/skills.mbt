@@ -211,6 +211,12 @@ async fn scan_skills_dir(
   let entries = @sys.readdir(directory, include_hidden=true) catch {
     _ => return
   }
+  // 排序保证跨平台顺序一致（ext/discover.mbt 同款）：readdir 的返回顺序是
+  // 文件系统实现细节，NTFS 恰好近似字典序，APFS 不是 —— 不排序的话技能
+  // 注册表顺序随平台漂移。
+  let sorted = entries.copy()
+  sorted.sort()
+  let entries = sorted
   // 目录里有 SKILL.md → 它是技能根，收下就走，不再递归。
   for entry in entries {
     if entry == "SKILL.md" {
