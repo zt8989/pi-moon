@@ -30,6 +30,9 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "  -t, --tools <list>       替换默认工具选择（逗号分隔，例如 read,grep,ls）\n" +
   "  -xt, --exclude-tools <list>  从选择里去掉几个工具（逗号分隔）\n" +
   "      --no-tools           关闭全部工具（内置 + 扩展）\n" +
+  "      --ext <all|none|名单>  装载扩展（默认不装载）：all = 全部；a,b = 只装这几个\n" +
+  "                           （名字 = 文件去后缀 / 目录名 / 包名:相对路径；\n" +
+  "                           --no-tools 只是不向模型声明工具，已装载扩展的钩子照常）\n" +
   "      --remote-tools <host:port>\n" +
   "                           远程工具宿主：注册表声明的内置工具交给它执行\n" +
   "                           （路由链：扩展 → 远程 → 本地；等价环境变量\n" +
@@ -42,7 +45,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "  -c, --continue           恢复 sessions 目录里最新的会话\n" +
   "      --no-session         不落盘 / 不恢复\n" +
   "  -i, --interactive        Web UI（默认交互模式；浏览器打开提示的地址）\n" +
-  "                             工具开关用启动参数 -t / -xt / --no-tools\n" +  "      --no-trace           不打印轨迹树\n" +
+  "                             工具与扩展开关用启动参数 -t / -xt / --no-tools / --ext\n" +  "      --no-trace           不打印轨迹树\n" +
   "  -h, --help               显示这段文字"
 
 ///|
@@ -51,6 +54,8 @@ pub suberror CliError {
   MissingValue(flag~ : String)
   UnknownFlag(flag~ : String)
   BadNumber(value~ : String)
+  /// `--ext` 的值不是 all / none / 非空名单。
+  BadExt(value~ : String)
 }
 
 ///|
@@ -59,6 +64,7 @@ pub fn CliError::to_string(self : CliError) -> String {
     MissingValue(flag~) => "missing value for " + flag
     UnknownFlag(flag~) => "unknown flag: " + flag
     BadNumber(value~) => "not a number: " + value
+    BadExt(value~) => "--ext 的值不对：" + value + "（写 all、none 或逗号分隔的扩展名）"
   }
 }
 
@@ -78,6 +84,8 @@ struct CliArgs {
   /// `--skill` 给的额外技能文件 / 目录（可重复）。
   skill_paths : Array[String]
   mut no_tools : Bool
+  /// `--ext`：装载哪些扩展。缺省 None = 不装载（不发现、不起宿主）。
+  mut ext : @ext.ExtSelection
   /// `--remote-tools <host:port>`：内置工具交给远程宿主执行。
   mut remote_tools : String?
   mut show_tool_progress : Bool
@@ -107,6 +115,7 @@ fn default_args() -> CliArgs {
     exclude_tools: None,
     skill_paths: [],
     no_tools: false,
+    ext: @ext.ExtSelection::None,
     remote_tools: None,
     show_tool_progress: false,
     session: None,
@@ -239,6 +248,14 @@ fn parse_args(argv : Array[String]) -> CliArgs raise CliError {
         index = next
       }
       "--no-tools" => args.no_tools = true
+      "--ext" => {
+        let (value, next) = option_value(argv, index, inline, flag)
+        args.ext = match @ext.ExtSelection::parse(value) {
+          Ok(selection) => selection
+          Err(_) => raise BadExt(value~)
+        }
+        index = next
+      }
       "--remote-tools" => {
         let (value, next) = option_value(argv, index, inline, flag)
         args.remote_tools = Some(value)
@@ -344,9 +361,9 @@ fn build_system_prompt(
 ///|
 /// 内置定义 + 扩展工具。
 ///
-/// 扩展工具是**常开**的（pi 里也是扩展自己把工具挂上去）：只有启动时的
-/// `--no-tools` / `--exclude-tools` 能把它们去掉；`/tools <list>` 换的是内置
-/// 那一份，扩展工具照旧在。
+/// **已装载**的扩展工具默认进声明（与 pi 一致，扩展自己把工具挂上去）：
+/// 只有启动时的 `--no-tools` / `--exclude-tools` 能把它们去掉；`/tools <list>`
+/// 换的是内置那一份，扩展工具照旧在。扩展本身默认不装载，见 `--ext`。
 fn with_ext_tools(
   definitions : Array[@action.PromptToolDefinition],
   ext_tools : Array[@action.PromptToolDefinition],
@@ -973,15 +990,31 @@ async fn run(args : CliArgs) -> Unit {
       package_extensions.push({ package: pkg.name, dir: pkg.dir, entry: rel })
     }
   }
-  // 扩展：发现 → 起常驻宿主（bun）。这一步同时也是一次装载，命中产物缓存时
-  // 宿主只是 import 一下已有的产物。所以这段放在会话 / prompt 之前。
+  // 扩展：默认不装载 —— 不发现、不起宿主、不写缓存（进程与资源零开销）。
+  // --ext all 全量；--ext a,b 只装名单里的。名单对不上就报错列出可用项；
+  // 这一步校验在任何宿主起来之前完成（见 core/ext 的 prepare_at_startup）。
+  // 装载这一下同时也是起常驻宿主，所以仍放在会话 / prompt 之前。
   let ext_startup = @ext.prepare_at_startup(
     cwd,
     config.agent_dir,
+    select=args.ext,
     packages=package_extensions,
   )
   for diagnostic in ext_startup.diagnostics {
     eprintln("[ext] " + diagnostic)
+  }
+  if !ext_startup.unmatched.is_empty() {
+    runtime_failure(
+      "[ext] 没有这些扩展：" +
+      ext_startup.unmatched.join(", ") +
+      "；可用：" +
+      (if ext_startup.discovered.is_empty() {
+        "（无；扩展放在 <agent dir>/extensions、<cwd>/.pi/extensions 或 settings.json 的 packages 里）"
+      } else {
+        ext_startup.discovered.join(", ") + "（或 --ext all）"
+      }),
+    )
+    return
   }
   if !ext_startup.names.is_empty() {
     eprintln("[ext] 已装载：" + ext_startup.names.join(", "))
@@ -992,8 +1025,9 @@ async fn run(args : CliArgs) -> Unit {
   // 包括后面那些 `runtime_failure` 的早退。
   defer ext_runtime.close()
   let ext_tools : Array[@action.PromptToolDefinition] = []
-  // 扩展工具默认开（与 pi 一致：扩展自己把工具挂上去）；`--no-tools` 与
-  // `--exclude-tools` 对它们同样生效 —— 「关工具」不该只关一半。
+  // 已装载的扩展工具默认进声明（与 pi 一致：扩展自己把工具挂上去）；
+  // `--no-tools` 与 `--exclude-tools` 对它们同样生效 —— 「关工具」不该只关
+  // 一半。扩展本身默认不装载，见 `--ext`。
   if !args.no_tools {
     let excluded = match args.exclude_tools {
       Some(list) => split_tool_list(list)
@@ -1711,6 +1745,7 @@ fn cli_error_text(err : CliError) -> String {
     MissingValue(flag~) => "missing value for " + flag
     UnknownFlag(flag~) => "unknown flag: " + flag
     BadNumber(value~) => "not a number: " + value
+    BadExt(value~) => "--ext 的值不对：" + value + "（写 all、none 或逗号分隔的扩展名）"
   }
 }
 
