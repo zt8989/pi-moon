@@ -85,6 +85,35 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 - i18n：`plusMenu / plusInsertSkill / plusPickModel / plusNewChat / plusNoSkills /
   plusSkillsLoadFailed`（中英；「上传文件」沿用既有 `uploadFile`）。
 
+## 12. 工具卡片（issue #41）
+
+内核工具活动（`ToolStart` / `ToolProgress` / `ToolResult`）不再织成正文文本行
+（旧格式 `🔧 name …` / `✓ …`），改为独立内容块 `pi_tool`（区别于 deepseek 专属的
+`server_tool_use` 搜索卡片）：
+
+- `services/api/types.ts`：新增 `PiToolBlock`（`name / args / status / text`）与
+  `PiToolStatus`；`OutputBlockStart` 纳入 `PiToolBlock`；`ContentBlockDelta` 新增
+  `pi_tool_delta`（`status?` + 整段替换的 `text?`）。
+- `services/api/parseEvent.ts`：`readBlock` 认 `pi_tool`（缺失字段回落默认值），
+  `readDelta` 认 `pi_tool_delta`（两字段全缺时丢弃该 delta）。
+- `services/chat/types.ts`：`ReplyBlock` 新增 `PiToolPart`；`services/chat/reply.ts`
+  的 `toReplyBlock` / `applyEvent` 收 `pi_tool` 块与 delta。
+- 历史回传：`toAssistantParam` 不传 `pi_tool`（同 `tool_use` 口径，只用于展示）；
+  `history/toArchive.ts` 导出时同样忽略该块。
+- `services/chat/view.ts`：`buildReplyView` 把 `pi_tool` 块推成 `PiToolStep`
+  （流结束时仍是 `wip` 的块按 `failed` 展示，与搜索卡片同口径）；
+  `getAreaTitle` 在最后一个步骤是执行中工具时给「正在执行工具」。
+- `components/tools/PiToolCard.tsx` + `.module.css`（新）：卡片渲染——执行中
+  spinner、成功 ✓、失败 ⚠ 与结果摘录（单行折叠），点击展开参数原文与摘录全文；
+  `components/messages/ReplyArea.tsx` 的 `StepItem` 加 `pi_tool` 分支。
+- `i18n/{zh,en}.ts`：`groupTitleToolRun / piToolFailed / piToolStopped /
+  piToolArgs / piToolResult`。
+- 桥侧（`cmd/pi-moon/webpage_stream.mbt`，服务端改动）：`ToolStart` 发
+  `content_block_start(pi_tool)`（`name` + `args` 摘录 ≤500 字符，`status=wip`），
+  `ToolProgress` 发 `content_block_delta(pi_tool_delta, wip)`，`ToolResult` 发
+  `pi_tool_delta(ok|error)` + `content_block_stop`；摘录上限 2000 字符。没有
+  `ToolStart` 的结果（中断时剩余调用被补失败结果）也补开一张卡片。
+
 ## 未改动的部分（服务端约定）
 
 服务端路由表（按匹配顺序，见 `cmd/pi-moon/webpage_server.mbt` 的 `web_handle`）：

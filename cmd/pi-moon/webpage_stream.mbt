@@ -12,8 +12,10 @@
 //   LlmThinking(delta)   → content_block_delta(thinking_delta)
 //   LlmStarted           → （正文块开始）content_block_start(text) + thinking 块关闭
 //   LlmDelta(text)       → content_block_delta(text_delta)
-//   ToolStart/Progress/Result → 正文流里插一行工具活动（chat-demo 页面没有
-//                          工具卡片 UI，工具过程以简短文本行呈现）
+//   ToolStart            → content_block_start(pi_tool)：name / args 摘要，status=wip
+//   ToolProgress         → content_block_delta(pi_tool_delta)：status=wip + 输出摘录
+//   ToolResult           → content_block_delta(pi_tool_delta)：status=ok|error + 结果摘录
+//                          + content_block_stop（工具卡片块独立于正文，不再拼正文文本行）
 //   LlmDone              → （一段结束的收口，见 stream_one）
 //   LlmFailed/Giveup     → error 帧 + message_stop（页面按错误提示处理）
 //   TurnEnd              → message_delta(stop_reason=end_turn) + message_stop
@@ -32,8 +34,55 @@ struct Bridge {
   mut thinking_open : Bool
   /// 正文块是否已开。
   mut text_open : Bool
+  /// 工具卡片块是否已开。
+  mut tool_open : Bool
+  /// 当前工具卡片对应的 tool_call_id：进度 / 结果按它认领，别的调用的不串卡。
+  mut tool_call_id : String
   /// 出错收尾时给页面的错误文案。
   mut error_text : String?
+}
+
+///|
+/// 工具卡片里参数原文的摘录上限（字符数）。
+let pi_tool_args_limit : Int = 500
+
+///|
+/// 工具卡片里进度 / 结果摘录的上限（字符数）。
+let pi_tool_text_limit : Int = 2000
+
+///|
+/// 按上限截断摘录；超长加省略号。
+fn pi_tool_excerpt(text : String, limit : Int) -> String {
+  if text.length() > limit {
+    text[:limit].to_owned() + "…"
+  } else {
+    text
+  }
+}
+
+///|
+/// 工具卡片块的 content_block_start 载荷（原子下发 name / args，status=wip）。
+fn bridge_tool_start_json(index : Int, name : String, args : String) -> String {
+  "{\"type\":\"content_block_start\",\"index\":" +
+  index.to_string() +
+  ",\"content_block\":{\"type\":\"pi_tool\",\"name\":" +
+  bridge_q(name) +
+  ",\"args\":" +
+  bridge_q(args) +
+  ",\"status\":\"wip\",\"text\":\"\"}}"
+}
+
+///|
+/// 工具卡片的 content_block_delta 载荷：text 是「到目前为止的全部摘录」（整段替换，
+/// 不是增量），status 是 wip / ok / error。
+fn bridge_tool_delta_json(index : Int, status : String, text : String) -> String {
+  "{\"type\":\"content_block_delta\",\"index\":" +
+  index.to_string() +
+  ",\"delta\":{\"type\":\"pi_tool_delta\",\"status\":" +
+  bridge_q(status) +
+  ",\"text\":" +
+  bridge_q(text) +
+  "}}"
 }
 
 ///|
@@ -49,6 +98,8 @@ async fn bridge_open_thinking(self : Bridge) -> Unit raise {
   if self.thinking_open {
     return
   }
+  // 工具卡片开着先关掉（块按 index 顺序开闭，不叠着开）。
+  bridge_close_tool(self)
   self.block_index = self.block_index + 1
   self.thinking_open = true
   bridge_send(
@@ -82,6 +133,7 @@ async fn bridge_open_text(self : Bridge) -> Unit raise {
   }
   // thinking 开着先关掉（Anthropic 顺序：thinking → text）。
   bridge_close_thinking(self)
+  bridge_close_tool(self)
   self.block_index = self.block_index + 1
   self.text_open = true
   bridge_send(
@@ -123,12 +175,39 @@ async fn bridge_text_delta(self : Bridge, text : String) -> Unit raise {
 }
 
 ///|
-/// 工具活动行：在正文流里补一行状态（页面无工具卡片 UI）。
-async fn bridge_tool_line(self : Bridge, line : String) -> Unit raise {
-  // 先收掉上一个正文块：工具行独立成块，页面上各自成段。
+/// 关工具卡片块。
+async fn bridge_close_tool(self : Bridge) -> Unit raise {
+  if !self.tool_open {
+    return
+  }
+  self.tool_open = false
+  self.tool_call_id = ""
+  bridge_send(
+    self,
+    "content_block_stop",
+    "{\"type\":\"content_block_stop\",\"index\":" + self.block_index.to_string() + "}",
+  )
+}
+
+///|
+/// 开一个工具卡片块（status=wip）：先收掉 thinking / 正文块，工具卡片独立成块，
+/// 不再往正文里拼工具文本行。
+async fn bridge_open_tool(self : Bridge, call : @message.ToolCall) -> Unit raise {
+  bridge_close_thinking(self)
   bridge_close_text(self)
-  bridge_text_delta(self, line + "\n\n")
-  bridge_close_text(self)
+  bridge_close_tool(self)
+  self.block_index = self.block_index + 1
+  self.tool_open = true
+  self.tool_call_id = call.id
+  bridge_send(
+    self,
+    "content_block_start",
+    bridge_tool_start_json(
+      self.block_index,
+      call.name,
+      pi_tool_excerpt(call.arguments, pi_tool_args_limit),
+    ),
+  )
 }
 
 ///|
@@ -154,31 +233,50 @@ async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool rais
       false
     }
     @action.ToolStart(call) => {
-      bridge_tool_line(self, "🔧 " + call.name + " …")
+      bridge_open_tool(self, call)
       false
     }
     @action.ToolProgress(data) => {
-      let text = @message.contents_text(data.content)
-      if !text.is_empty() {
-        bridge_tool_line(self, "  " + text)
+      // 只更新本卡片对应的调用；没开卡（工具不存在或已被收掉）静默忽略。
+      if self.tool_open && data.tool_call_id == self.tool_call_id {
+        let text = @message.contents_text(data.content)
+        if !text.is_empty() {
+          bridge_send(
+            self,
+            "content_block_delta",
+            bridge_tool_delta_json(
+              self.block_index,
+              "wip",
+              pi_tool_excerpt(text, pi_tool_text_limit),
+            ),
+          )
+        }
       }
       false
     }
     @action.ToolResult(result) => {
-      let text = @message.contents_text(result.content)
-      let head = if text.length() > 200 {
-        text[:200].to_owned() + "…"
-      } else {
-        text
+      // 没有对应 ToolStart 的结果（中断时剩余调用被补失败结果）也补一张卡片。
+      if !(self.tool_open && result.tool_call_id == self.tool_call_id) {
+        bridge_open_tool(self, {
+          id: result.tool_call_id,
+          name: result.tool_name,
+          arguments: "",
+        })
       }
-      bridge_tool_line(
+      bridge_send(
         self,
-        if result.is_error {
-          "⚠ " + head
-        } else {
-          "✓ " + head
-        },
+        "content_block_delta",
+        bridge_tool_delta_json(
+          self.block_index,
+          if result.is_error {
+            "error"
+          } else {
+            "ok"
+          },
+          pi_tool_excerpt(@message.contents_text(result.content), pi_tool_text_limit),
+        ),
       )
+      bridge_close_tool(self)
       false
     }
     @action.LlmFailed(data) => {
@@ -190,7 +288,8 @@ async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool rais
       false
     }
     @action.TurnEnd => {
-      // thinking/正文块在这里统一收口。
+      // thinking / 正文 / 工具卡片块在这里统一收口。
+      bridge_close_tool(self)
       bridge_close_thinking(self)
       bridge_close_text(self)
       true
@@ -410,6 +509,8 @@ async fn bridge_messages(
     block_index: -1,
     thinking_open: false,
     text_open: false,
+    tool_open: false,
+    tool_call_id: "",
     error_text: None,
   }
   // message_start：本条目的内核会话 id + 当前（可能已被头切换）模型。
@@ -524,6 +625,7 @@ async fn bridge_consume(self : Bridge, queued : Bool) -> Unit raise {
 async fn web_finish_stream(self : Bridge) -> Unit raise {
   match self.error_text {
     Some(error) => {
+      bridge_close_tool(self)
       bridge_close_thinking(self)
       bridge_close_text(self)
       bridge_send(

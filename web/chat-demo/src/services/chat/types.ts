@@ -2,6 +2,7 @@ import type { TranslationMessage } from '../../i18n/index.js'
 import type { ApiErrorKind } from '../api/client.js'
 import type {
   MessageUsage,
+  PiToolStatus,
   ServerToolBlock,
   StopDetails,
   StopReason,
@@ -64,7 +65,22 @@ export type TextPart = {
 }
 
 /** 服务端工具调用与结果块按协议原样保存；历史请求只回传 read_link 调用与结果 */
-export type ReplyBlock = ThinkingPart | TextPart | ServerToolBlock
+export type ReplyBlock = ThinkingPart | TextPart | ServerToolBlock | PiToolPart
+
+/**
+ * pi-moon 工具卡片：内核工具执行的活动块（区别于 deepseek 专属的 server_tool_use）。
+ * 只用于展示，历史回传时不进请求上下文（同 tool_use 口径）。
+ */
+export type PiToolPart = {
+  type: 'pi_tool'
+  name: string
+  /** 调用参数原文（JSON 字符串，服务端截断摘录） */
+  args: string
+  /** wip 执行中；ok 成功；error 失败 */
+  status: PiToolStatus
+  /** 进度 / 结果摘录 */
+  text: string
+}
 
 /**
  * pending：已发出请求，还没收到事件；streaming：正在接收；

@@ -122,6 +122,23 @@ export type ServerToolBlock =
 /** 用于识别客户端工具调用的内容块类型 */
 export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: unknown }
 
+/** pi-moon 工具卡片（内核工具，非 deepseek 联网能力）的状态：执行中 / 成功 / 失败 */
+export type PiToolStatus = 'wip' | 'ok' | 'error'
+
+/**
+ * pi-moon 工具卡片块：content_block_start 原子下发工具名与参数原文，status=wip；
+ * 进度与结果随后续 pi_tool_delta 更新。区别于 deepseek 专属的 server_tool_use 搜索块。
+ */
+export type PiToolBlock = {
+  type: 'pi_tool'
+  name: string
+  /** 调用参数原文（JSON 字符串，服务端截断摘录） */
+  args: string
+  status: PiToolStatus
+  /** 进度 / 结果摘录 */
+  text: string
+}
+
 // ---------- 请求 ----------
 
 export type TextBlockParam = { type: 'text'; text: string }
@@ -201,7 +218,12 @@ export type MessageUsage = {
 }
 
 /** content_block_start 携带的初始内容块；工具块已是完整内容 */
-export type OutputBlockStart = TextBlock | ThinkingBlock | ServerToolBlock | ToolUseBlock
+export type OutputBlockStart =
+  | TextBlock
+  | ThinkingBlock
+  | ServerToolBlock
+  | ToolUseBlock
+  | PiToolBlock
 
 export type ContentBlockDelta =
   | { type: 'text_delta'; text: string }
@@ -209,6 +231,8 @@ export type ContentBlockDelta =
   | { type: 'signature_delta'; signature: string }
   | { type: 'citations_delta'; citation: TextCitation }
   | { type: 'input_json_delta'; partial_json: string }
+  /** pi-moon 工具卡片：text 是当前完整的摘录（整段替换，不是增量），status 缺省时保持原状态 */
+  | { type: 'pi_tool_delta'; status?: PiToolStatus; text?: string }
 
 /** 流式事件：SSE 的 event 名与 JSON 的 type 相同，以 message_stop 结束，不发送 [DONE] */
 export type MessageStreamEvent =

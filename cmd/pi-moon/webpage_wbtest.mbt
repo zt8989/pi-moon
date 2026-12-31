@@ -96,6 +96,27 @@ test "webpage/桥：SSE 帧" {
 }
 
 ///|
+/// 工具卡片：pi_tool 块的 start / delta 载荷（字段、转义、截图上限）。
+test "webpage/桥：工具卡片 SSE 载荷" {
+  let start = bridge_tool_start_json(3, "bash", "{\"command\":\"echo hi\"}")
+  assert_eq(
+    start,
+    "{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"pi_tool\",\"name\":\"bash\",\"args\":\"{\\\"command\\\":\\\"echo hi\\\"}\",\"status\":\"wip\",\"text\":\"\"}}",
+  )
+  // 名字里的引号 / 换行按 JSON 转义。
+  let escaped = bridge_tool_start_json(1, "a\"b\nc", "")
+  assert_true(escaped.contains("\"name\":\"a\\\"b\\nc\""))
+  assert_true(escaped.contains("\"status\":\"wip\""))
+  assert_eq(
+    bridge_tool_delta_json(3, "ok", "line1\nline2"),
+    "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"pi_tool_delta\",\"status\":\"ok\",\"text\":\"line1\\nline2\"}}",
+  )
+  // 摘录：不超限原样返回，超限截断并加省略号。
+  assert_eq(pi_tool_excerpt("abc", 3), "abc")
+  assert_eq(pi_tool_excerpt("abcd", 3), "abc…")
+}
+
+///|
 /// 附件 → 内核块：图片变 data URL，文本带文件名前缀。
 test "webpage/桥：附件还原" {
   let image : WebFile = {

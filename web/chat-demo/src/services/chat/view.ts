@@ -62,12 +62,29 @@ export type FindStep = {
 
 export type ReadLinkStep = { type: 'read_link'; links: PageItem[] }
 
+/** pi-moon 工具卡片：内核工具调用的独立步骤（区别于 deepseek 的搜索卡片） */
+export type PiToolStep = {
+  type: 'pi_tool'
+  key: string
+  name: string
+  args: string
+  status: ToolStatus
+  text: string
+}
+
 export type ThinkingStep = { type: 'thinking'; key: string; blocks: ThinkingPart[] }
 
 /** 工具调用前输出的说明文字 */
 export type PreambleStep = { type: 'text'; key: string; markdown: string }
 
-export type Step = SearchStep | OpenStep | FindStep | ReadLinkStep | ThinkingStep | PreambleStep
+export type Step =
+  | SearchStep
+  | OpenStep
+  | FindStep
+  | ReadLinkStep
+  | PiToolStep
+  | ThinkingStep
+  | PreambleStep
 
 export type ReplyView = {
   steps: Step[]
@@ -253,6 +270,25 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
       }
       return
     }
+    if (block.type === 'pi_tool') {
+      flushPreamble()
+      // 未收到结果流就结束（停止 / 刷新）：执行中块按失败显示，与搜索卡片同口径。
+      const status: ToolStatus =
+        block.status === 'ok'
+          ? 'done'
+          : block.status === 'wip' && streaming
+            ? 'wip'
+            : 'failed'
+      steps.push({
+        type: 'pi_tool',
+        key: `pi-tool-${index}`,
+        name: block.name,
+        args: block.args,
+        status,
+        text: block.text,
+      })
+      return
+    }
     if (block.type !== 'server_tool_use') {
       return
     }
@@ -403,6 +439,9 @@ export const getAreaTitle = (
   }
   if (last?.type === 'read_link' && last.links.some((link) => link.status === 'wip')) {
     return translate('readingLink')
+  }
+  if (last?.type === 'pi_tool' && last.status === 'wip') {
+    return translate('groupTitleToolRun')
   }
   return translate('messageThinking')
 }

@@ -141,6 +141,19 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
     case 'tool_use':
       // 不展示客户端工具内容；交给回复归并层关闭这条回复的续写能力。
       break
+    case 'pi_tool': {
+      if (!isString(value.name)) {
+        return null
+      }
+      return {
+        ...value,
+        type: 'pi_tool',
+        name: value.name,
+        args: isString(value.args) ? value.args : '',
+        status: value.status === 'ok' || value.status === 'error' ? value.status : 'wip',
+        text: isString(value.text) ? value.text : '',
+      } as OutputBlockStart
+    }
     default:
       return null
   }
@@ -160,6 +173,20 @@ const readDelta = (value: unknown): ContentBlockDelta | null => {
       return isString(value.signature) ? (value as ContentBlockDelta) : null
     case 'citations_delta':
       return isCitation(value.citation) ? (value as ContentBlockDelta) : null
+    case 'pi_tool_delta': {
+      const status =
+        value.status === 'wip' || value.status === 'ok' || value.status === 'error'
+          ? value.status
+          : undefined
+      if (!isOptionalString(value.text) || (status === undefined && value.text === undefined)) {
+        return null
+      }
+      return {
+        type: 'pi_tool_delta',
+        ...(status === undefined ? {} : { status }),
+        ...(isString(value.text) ? { text: value.text } : {}),
+      }
+    }
     default:
       return null
   }
