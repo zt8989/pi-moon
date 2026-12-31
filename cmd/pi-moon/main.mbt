@@ -27,7 +27,8 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "                             PI_CODING_AGENT_DIR 或 ~/.pi-moon）\n" +
   "      --max-tokens <n>     请求里的 max_tokens（默认取模型目录里的 maxTokens）\n" +
   "      --temperature <f>    采样温度\n" +
-  "      --idle-timeout <ms>  流上多久没数据算超时（默认 120000）\n" +
+  "      --idle-timeout <ms>  流上多久没有任何模型事件算超时（默认 120000；心跳/空包不续命）\n" +
+  "      --max-call-time <ms> 单次 LLM 调用总时长硬顶（0 = 不限，默认 0）\n" +
   "      --show-thinking      把思考增量打到 stderr\n" +
   "  -t, --tools <list>       替换默认工具选择（逗号分隔，例如 read,grep,ls）\n" +
   "  -xt, --exclude-tools <list>  从选择里去掉几个工具（逗号分隔）\n" +
@@ -81,6 +82,8 @@ struct CliArgs {
   mut max_tokens : Int32?
   mut temperature : Double?
   mut idle_timeout_ms : Int32
+  /// `--max-call-time`：单次调用总时长硬顶，0 = 不限（#59）。
+  mut max_call_time_ms : Int32
   mut tools : String?
   mut exclude_tools : String?
   /// `--skill` 给的额外技能文件 / 目录（可重复）。
@@ -113,6 +116,7 @@ fn default_args() -> CliArgs {
     max_tokens: None,
     temperature: None,
     idle_timeout_ms: 120000,
+    max_call_time_ms: 0,
     tools: None,
     exclude_tools: None,
     skill_paths: [],
@@ -237,6 +241,11 @@ fn parse_args(argv : Array[String]) -> CliArgs raise CliError {
       "--idle-timeout" => {
         let (value, next) = option_value(argv, index, inline, flag)
         args.idle_timeout_ms = parse_int(value)
+        index = next
+      }
+      "--max-call-time" => {
+        let (value, next) = option_value(argv, index, inline, flag)
+        args.max_call_time_ms = parse_int(value)
         index = next
       }
       "-t" | "--tools" => {
@@ -992,6 +1001,7 @@ async fn run(args : CliArgs) -> Unit {
     temperature: args.temperature,
     max_tokens: args.max_tokens,
     idle_timeout_ms: args.idle_timeout_ms,
+    max_call_time_ms: args.max_call_time_ms,
   }
   let cwd = match @env.current_dir() {
     Some(cwd) => cwd

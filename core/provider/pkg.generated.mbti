@@ -58,6 +58,7 @@ pub(all) struct ChatOptions {
   temperature : Double?
   max_tokens : Int32?
   idle_timeout_ms : Int32
+  max_call_time_ms : Int32
 }
 pub fn ChatOptions::defaults() -> Self
 

@@ -25,7 +25,8 @@ reducer ──► Cmd::RunAgent ──► Agent 的 deferred 队列
 `ask` / `stream_parts` / 自带 CLI 都不用（agent 的请求天然是「一整段 messages +
 工具定义」，而库的公开 API 是「一句话进、一段话出」）。
 
-传输仍然走 `moonbitlang/async` 的 `@http.post_stream`，每读一行套一个**空闲**超时。
+传输仍然走 `moonbitlang/async` 的 `@http.post_stream`，读取受两道上限约束：
+「无模型事件的空闲」超时与可选的总时长硬顶（`--max-call-time`，默认关）。
 native 走 socket + TLS，js 走 `fetch`（`@http` 自己按目标选了实现）。
 
 ## 配置：与 pi 同形状、异址
@@ -158,9 +159,10 @@ system prompt（state.prompt.system_prompt，放在最前）
 
 ```
 @http.post_stream
-  → write(body) + end_request()
+  → write(body) + end_request_guarded()：等响应头（TTFT）与中断轮询并跑，
+    且受空闲上限约束 —— 网关收下请求不回头（上游排队/挂起）不再无限等（#62）
   → 非 2xx：读 body → LlmFailed(kind 由状态码分类)
-  → 逐行 read_sse_line_or_abort：读行（套 idle_timeout_ms 空闲超时）与
+  → 逐行 read_line_guarded：读行（受无进度空闲上限约束）与
     中断轮询（每 100ms 查 should_abort）并跑，谁先完成谁赢
       → parse_sse_line：content / reasoning / usage / finish / done
       → 额外解析 delta.tool_calls（本地解析把它归进 Ignore）
@@ -174,10 +176,14 @@ system prompt（state.prompt.system_prompt，放在最前）
 工具调用分片按 `index` 拼：第一片带 `id` + `name`，后面的片只带 `arguments`
 增量；拼完的 `arguments` 是 JSON 文本，直接进 `ToolCall`。
 
-**超时是空闲语义**：`idle_timeout_ms` 卡的是「多久没收到一行」，不是总时长。
-长生成跑多久都不受限（原项目踩过总时长闸把合法长回复砍成死循环的坑）。
-空闲超时只决定「多久没数据报错」；中断不走这条闸，见 `read_sse_line_or_abort`
-的并行轮询（`core/provider/effect.mbt`）。
+**空闲是「无模型事件」语义**（#62）：`idle_timeout_ms` 卡的不是「多久没收到
+一行」，而是「多久没有模型事件」。SSE 注释（`: ping` 这类 keepalive）、空行、
+非 data 行、空载荷与无 choices 载荷也无 usage 的空包 chunk 都**不算**事件，
+不会续命 —— 网关在上游死后靠这类字节保活时，idle 照常到点（修前「每读到
+一行就重置 idle」，回合循环无限挂起）。真实增量（文本 / 思考 / usage /
+finish / tool_calls / role 片）照常续命，长生成跑多久都不受限；真被持续
+增量拖长又想要硬顶时，用 `--max-call-time <毫秒>`（0 = 不限，默认）。
+中断不走这些闸，见 `read_line_guarded` 的并行轮询（`core/provider/effect.mbt`）。
 
 ## 错误分类
 

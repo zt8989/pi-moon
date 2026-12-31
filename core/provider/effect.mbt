@@ -5,7 +5,9 @@
 //   - `parse_sse_line` 负责 SSE 协议（文本 / 思考 / usage / finish / done）；
 //   - 本文件补上 agent 需要的两样：**messages 历史**（`request.mbt`）与
 //     **delta.tool_calls**（`sse.mbt`）；
-//   - 传输走 `@http.post_stream`，每一行读取套一个空闲超时。
+//   - 传输走 `@http.post_stream`；读取受两道上限约束（#62）：
+//     「无模型事件的空闲」（心跳/空行/空包不续命）与可选的总时长硬顶；
+//     等响应头（TTFT）与读行同一套守卫，网关收下请求不回头也不再见无限等。
 
 ///|
 /// 渲染钩子：provider 在**流还在跑的时候**把增量交出去。
@@ -69,11 +71,23 @@ async fn stream_completion(
   if !resolved.api_key.is_empty() {
     headers["Authorization"] = "Bearer " + resolved.api_key
   }
+  // 两张截止表从请求发出起算（#62）：TTFT 与读行共用，报错文案也用它算耗时。
+  let clock : CallClock = {
+    started_at: @async.now(),
+    idle_ms: options.idle_timeout_ms,
+    total_ms: options.max_call_time_ms,
+  }
   let client = @http.post_stream(url, headers~) catch {
     err => {
       dispatch.send(
         @action.LlmFailed({
-          error: "transport error: " + err.to_string(),
+          error: llm_error_context(
+            resolved,
+            clock.started_at,
+            attempts=state_attempts(state),
+          ) +
+          "transport error: " +
+          err.to_string(),
           kind: @common.Network,
           node_id: None,
           cause: None,
@@ -85,12 +99,46 @@ async fn stream_completion(
   defer client.close()
   let response = try {
     client.write(body)
-    client.end_request()
+    // 等响应头也在守卫内（#62）：网关收下请求不回头（上游排队/挂起）时，
+    // 这里就报超时走重试，而不是无限等；中断同样生效（与压缩路径同源）。
+    match end_request_guarded(client, clock, hooks.should_abort) {
+      GotHead(response) => response
+      HeadAborted => {
+        dispatch.send(abort_failure())
+        return
+      }
+      HeadIdleTimeout => {
+        dispatch.send(
+          @action.LlmFailed({
+            error: llm_timeout_error(
+              resolved,
+              clock,
+              attempts=state_attempts(state),
+              kind="响应头超时（TTFT）：\{options.idle_timeout_ms}ms 内未收到首字节",
+            ),
+            kind: @common.Timeout,
+            node_id: None,
+            cause: Some(@common.CauseTimeout),
+          }),
+        )
+        return
+      }
+      HeadTotalTimeout => {
+        dispatch.send(total_timeout_failure(resolved, clock, state))
+        return
+      }
+    }
   } catch {
     err => {
       dispatch.send(
         @action.LlmFailed({
-          error: "transport error: " + err.to_string(),
+          error: llm_error_context(
+            resolved,
+            clock.started_at,
+            attempts=state_attempts(state),
+          ) +
+          "transport error: " +
+          err.to_string(),
           kind: @common.Network,
           node_id: None,
           cause: None,
@@ -114,6 +162,8 @@ async fn stream_completion(
     return
   }
   let accumulator = StreamAccumulator::new()
+  // 「无进度空闲」截止点：只有模型事件才续命（#62 的核心修法）。
+  let mut progress_deadline = clock.initial_progress_deadline()
   while !accumulator.done {
     // 先给界面一个安全点：生成中敲的话在这里入队，下一步 / 批次结束时投递。
     (hooks.on_tick)(dispatch)
@@ -128,29 +178,23 @@ async fn stream_completion(
       }
       return
     }
-    let outcome = read_sse_line_or_abort(
+    let outcome = read_line_guarded(
       client,
-      options.idle_timeout_ms,
+      clock,
+      progress_deadline,
       hooks.should_abort,
     ) catch {
-      @async.TimeoutError => {
-        dispatch.send(
-          @action.LlmFailed({
-            error: "llm idle timeout after " +
-            options.idle_timeout_ms.to_string() +
-            "ms",
-            kind: @common.Timeout,
-            node_id: None,
-            cause: Some(@common.CauseTimeout),
-          }),
-        )
-        return
-      }
       err => {
         let message = err.to_string()
         dispatch.send(
           @action.LlmFailed({
-            error: "stream error: " + message,
+            error: llm_error_context(
+              resolved,
+              clock.started_at,
+              attempts=state_attempts(state),
+            ) +
+            "stream error: " +
+            message,
             kind: classify_transport(message),
             node_id: None,
             cause: None,
@@ -160,7 +204,9 @@ async fn stream_completion(
       }
     }
     let line = match outcome {
-      Err(_abort) => {
+      GotLine(line) => line
+      StreamEof => break
+      GuardAborted => {
         // 轮询查到中断：与分片边界同一套收工 —— 半截回复保留，一个字都没
         // 收到才报 aborted 失败。
         match aborted_part(accumulator, resolved.model) {
@@ -170,13 +216,35 @@ async fn stream_completion(
         }
         return
       }
-      Ok(line) => line
+      GuardIdleTimeout => {
+        dispatch.send(
+          @action.LlmFailed({
+            error: llm_timeout_error(
+              resolved,
+              clock,
+              attempts=state_attempts(state),
+              kind="空闲超时：\{options.idle_timeout_ms}ms 内没有任何模型事件（心跳/空行/空包不续命）",
+            ),
+            kind: @common.Timeout,
+            node_id: None,
+            cause: Some(@common.CauseTimeout),
+          }),
+        )
+        return
+      }
+      GuardTotalTimeout => {
+        dispatch.send(total_timeout_failure(resolved, clock, state))
+        return
+      }
     }
-    let line = match line {
-      Some(line) => line
-      None => break
+    let delta = accumulator.apply_line(line)
+    // 只有模型事件给 idle 截止点续命：心跳注释、空行、无载荷 chunk 照样
+    // 到达（连接活着），但不推进进度 —— 网关上游死后靠这类字节保活时，
+    // 截止点照样到点（#62 的根因修法）。
+    if line_is_progress(line, delta) {
+      progress_deadline = @async.now() + options.idle_timeout_ms.to_int64()
     }
-    match accumulator.apply_line(line) {
+    match delta {
       DeltaContent(fragment) => {
         (hooks.on_content)(fragment)
         dispatch.send(@action.LlmDelta(fragment))
@@ -191,7 +259,12 @@ async fn stream_completion(
   if accumulator.is_truncated() {
     dispatch.send(
       @action.LlmFailed({
-        error: "stream ended before finish/[DONE]",
+        error: llm_error_context(
+          resolved,
+          clock.started_at,
+          attempts=state_attempts(state),
+        ) +
+        "stream ended before finish/[DONE]",
         kind: @common.Network,
         node_id: None,
         cause: None,
@@ -212,6 +285,138 @@ fn abort_failure() -> @action.AgentAction {
     node_id: None,
     cause: Some(@common.CauseUser),
   })
+}
+
+///|
+/// 当前尝试序号（第 N 次尝试 / 上限 M）：重试由内核计（`llm_attempts`，
+/// 1 起步），effect 只读不写。
+fn state_attempts(state : @state.AgentState) -> (Int32, Int32) {
+  let n = if state.llm_attempts < 1 { 1 } else { state.llm_attempts.to_int() }
+  (n, state.max_llm_attempts.to_int())
+}
+
+///|
+/// 报错公共上下文（#59 口径）：provider/model、第几次尝试、已等多久。
+fn llm_error_context(
+  resolved : ResolvedProvider,
+  started_at : Int64,
+  attempts? : (Int32, Int32),
+) -> String {
+  let elapsed_s = (@async.now() - started_at).to_double() / 1000.0
+  let tail = match attempts {
+    Some((n, m)) =>
+      "（\{resolved.provider_name}/\{resolved.model.id} 第 \{n}/\{m} 次尝试，已等 \{elapsed_s}s）："
+    None =>
+      "（\{resolved.provider_name}/\{resolved.model.id}，已等 \{elapsed_s}s）："
+  }
+  tail
+}
+
+///|
+/// 超时类报错：kind 一律 Timeout（可重试，内核按原口径重试 2 次），
+/// 文案带 provider/model/尝试/耗时 + 调参提示（#59 口径，#62 验收）。
+fn llm_timeout_error(
+  resolved : ResolvedProvider,
+  clock : CallClock,
+  attempts? : (Int32, Int32),
+  kind~ : String,
+) -> String {
+  let hint = match clock.total_deadline() {
+    Some(_) => "可调 --idle-timeout <毫秒> 或 --max-call-time <毫秒>"
+    None =>
+      "可调 --idle-timeout <毫秒>；需要硬顶再加 --max-call-time <毫秒>"
+  }
+  llm_error_context(resolved, clock.started_at, attempts?) + kind + "；" + hint
+}
+
+///|
+/// 总时长超限的 LlmFailed：`--max-call-time` 的硬顶到了。
+fn total_timeout_failure(
+  resolved : ResolvedProvider,
+  clock : CallClock,
+  state : @state.AgentState,
+) -> @action.AgentAction {
+  @action.LlmFailed({
+    error: llm_timeout_error(
+      resolved,
+      clock,
+      attempts=state_attempts(state),
+      kind="总时长超限：--max-call-time \{clock.total_ms}ms 已到（真实增量持续到达也会被硬顶）",
+    ),
+    kind: @common.Timeout,
+    node_id: None,
+    cause: Some(@common.CauseTimeout),
+  })
+}
+
+///|
+/// 这一行算不算「模型事件」—— 只有模型事件才给 idle 截止点续命（#62）。
+///
+/// 算进度的：可见文本 / 思考增量（`delta` 非 None）、`[DONE]`、usage 块、
+/// finish_reason、工具调用分片、role 片（provider 真实输出的第一个事件）。
+/// 不算的：空行、SSE 注释（`: ping` 这类 keepalive）、非 data 行、空载荷
+/// `data:` 行、以及没有 choices 载荷也没有 usage 的 JSON 空包 —— 网关在上游
+/// 死后靠这类字节保活，若算进度，idle 截止点就永远不到（#62 复现路径）。
+fn line_is_progress(line : String, delta : StreamDelta) -> Bool {
+  match delta {
+    DeltaContent(_) | DeltaReasoning(_) => return true
+    DeltaNone => ()
+  }
+  let payload = match sse_payload(line) {
+    Some(payload) => payload
+    None => return false
+  }
+  if payload.is_empty() {
+    return false
+  }
+  if payload == "[DONE]" {
+    return true
+  }
+  let json = @json.parse(payload) catch { _ => return false }
+  let obj = match json {
+    Object(obj) => obj
+    _ => return false
+  }
+  match obj.get("choices") {
+    Some(Array(choices)) =>
+      if choices.is_empty() {
+        // choices 空的 chunk：带 usage 才是事件（OpenAI 收尾 chunk）。
+        obj.get("usage") is Some(_)
+      } else {
+        choice_has_payload(choices)
+      }
+    _ => obj.get("usage") is Some(_)
+  }
+}
+
+///|
+/// 第一个 choice 里有没有真实载荷（role 片 / finish_reason / tool_calls /
+/// 非空 reasoning）。content / reasoning 已由 `delta` 判过，这里补
+/// 「看不见但真实」的片。
+fn choice_has_payload(choices : Array[Json]) -> Bool {
+  let choice = match choices {
+    [Object(choice), ..] => choice
+    _ => return false
+  }
+  match choice.get("finish_reason") {
+    Some(String(reason)) => if !reason.is_empty() { return true }
+    _ => ()
+  }
+  match choice.get("delta") {
+    Some(Object(delta)) => {
+      if delta.get("role") is Some(_) {
+        return true
+      }
+      if delta.get("tool_calls") is Some(_) {
+        return true
+      }
+      match delta.get("reasoning_content") {
+        Some(String(text)) => text.length() > 0
+        _ => false
+      }
+    }
+    _ => false
+  }
 }
 
 ///|
@@ -243,6 +448,157 @@ fn aborted_part(
 /// 读一行，套**空闲**超时（不是总时长）：长生成跑多久都不受限，卡的是「多久没数据」。
 async fn read_sse_line(client : @http.Client, timeout_ms : Int32) -> String? {
   @async.with_timeout(timeout_ms, async fn() { client.read_until("\n") })
+}
+
+///|
+/// 一次 LLM 调用的两张截止表：请求发出时刻 + 空闲上限 + 可选总时长上限（#62）。
+priv struct CallClock {
+  started_at : Int64
+  idle_ms : Int32
+  /// 0 = 不限总时长（默认）。
+  total_ms : Int32
+}
+
+///|
+/// 下一个「无进度空闲」截止点。进度会把它推到「当下 + idle_ms」。
+fn CallClock::initial_progress_deadline(self : CallClock) -> Int64 {
+  self.started_at + self.idle_ms.to_int64()
+}
+
+///|
+/// 总时长截止点；未启用（`total_ms == 0`）返回 None。
+fn CallClock::total_deadline(self : CallClock) -> Int64? {
+  if self.total_ms > 0 {
+    Some(self.started_at + self.total_ms.to_int64())
+  } else {
+    None
+  }
+}
+
+///|
+/// 守卫后的读行结果：超时不再是异常，与「读到行 / EOF / 中断」同列，
+/// 调用方才能各给各的报错文案（#62）。
+priv enum LineOutcome {
+  GotLine(String)
+  StreamEof
+  GuardAborted
+  GuardIdleTimeout
+  GuardTotalTimeout
+}
+
+///|
+/// 守卫后的等响应头（TTFT）结果。
+priv enum HeadOutcome {
+  GotHead(@http.Response)
+  HeadAborted
+  HeadIdleTimeout
+  HeadTotalTimeout
+}
+
+///|
+/// 两个截止点里更近的那个，换算成 `with_timeout` 的毫秒数。
+/// 调用前已排除「已过期」：这里结果恒为正，且不超 Int32 范围
+/// （两张截止点都从 `started_at + 上限` 起算，上限是 Int32）。
+fn guard_bound_ms(clock : CallClock, progress_deadline : Int64) -> Int32 {
+  let now = @async.now()
+  let mut bound = progress_deadline - now
+  match clock.total_deadline() {
+    Some(deadline) => {
+      let total_remaining = deadline - now
+      if total_remaining < bound {
+        bound = total_remaining
+      }
+    }
+    None => ()
+  }
+  bound.to_int()
+}
+
+///|
+/// 超时定性：界到点时看越过的是哪张截止点（总时长优先，两个同时越过的
+/// 场景报总时长 —— 那是更硬的那条）。返回 LineOutcome 的超时两个变体。
+fn guard_decide_timeout(clock : CallClock) -> LineOutcome {
+  let at = @async.now()
+  match clock.total_deadline() {
+    Some(deadline) => if at >= deadline { return GuardTotalTimeout }
+    None => ()
+  }
+  GuardIdleTimeout
+}
+
+///|
+/// 读一行 SSE，受两道上限约束（#62）：
+///
+/// - **无进度空闲**：`idle_ms` 内没有任何模型事件就掐 —— 心跳注释、空行、
+///   无载荷 chunk 不算事件（`line_is_progress`），不会续命。修前是「每读到
+///   一行就重置一次 idle」，网关在上游死后靠 keepalive 字节保活，idle 就
+///   永远不触发，回合循环无限挂起（#62 的复现路径）。
+/// - **总时长**（可选，`--max-call-time`）：防「真实增量持续到来但永不收尾」
+///   的合法却无限拖长的流（#59 的兜底）。
+///
+/// 中断照旧在等待中生效（轮询在 `read_sse_line_or_abort` 里）。
+/// transport 错误原样向上抛，调用方按网络错误分类。
+async fn read_line_guarded(
+  client : @http.Client,
+  clock : CallClock,
+  progress_deadline : Int64,
+  should_abort : () -> Bool,
+) -> LineOutcome {
+  let now = @async.now()
+  match clock.total_deadline() {
+    Some(deadline) => if now >= deadline { return GuardTotalTimeout }
+    None => ()
+  }
+  if now >= progress_deadline {
+    return GuardIdleTimeout
+  }
+  let outcome = read_sse_line_or_abort(
+    client,
+    guard_bound_ms(clock, progress_deadline),
+    should_abort,
+  ) catch {
+    @async.TimeoutError => return guard_decide_timeout(clock)
+    err => raise err
+  }
+  match outcome {
+    Ok(Some(line)) => GotLine(line)
+    Ok(None) => StreamEof
+    Err(_aborted) => GuardAborted
+  }
+}
+
+///|
+/// 等响应头（TTFT），受与读行相同的两道上限约束（#62 / #59）：网关收下
+/// 请求却不回头（上游排队、挂起）时，回合循环不再无限等。中断照旧生效
+/// （轮询在 `end_request_or_abort` 里，R8-m2）；transport 错误原样向上抛。
+async fn end_request_guarded(
+  client : @http.Client,
+  clock : CallClock,
+  should_abort : () -> Bool,
+) -> HeadOutcome {
+  let now = @async.now()
+  match clock.total_deadline() {
+    Some(deadline) => if now >= deadline { return HeadTotalTimeout }
+    None => ()
+  }
+  if now >= clock.initial_progress_deadline() {
+    return HeadIdleTimeout
+  }
+  let outcome = @async.with_timeout(
+    guard_bound_ms(clock, clock.initial_progress_deadline()),
+    async fn() { end_request_or_abort(client, should_abort) },
+  ) catch {
+    @async.TimeoutError =>
+      match guard_decide_timeout(clock) {
+        GuardTotalTimeout => return HeadTotalTimeout
+        _ => return HeadIdleTimeout
+      }
+    err => raise err
+  }
+  match outcome {
+    Ok(response) => GotHead(response)
+    Err(_aborted) => HeadAborted
+  }
 }
 
 ///|
@@ -577,11 +933,11 @@ pub async fn run_tools_with_hooks(
     // 路由链：按名册顺序找第一个认领这个名字的执行位置；谁都不认领就本地执行。
     let targets : Array[RouteTarget] = []
     match external {
-      Some(runner) => targets.push({ owns: runner.owns, run: runner.run })
+      Some(runner) => targets.push({ owns: runner.owns, run: runner.run, })
       None => ()
     }
     match remote {
-      Some(remote) => targets.push({ owns: remote.owns, run: remote.run })
+      Some(remote) => targets.push({ owns: remote.owns, run: remote.run, })
       None => ()
     }
     let mut owner : RouteTarget? = None
@@ -741,50 +1097,97 @@ async fn summarization_call(
   if !resolved.api_key.is_empty() {
     headers["Authorization"] = "Bearer " + resolved.api_key
   }
+  let clock : CallClock = {
+    started_at: @async.now(),
+    idle_ms: options.idle_timeout_ms,
+    total_ms: options.max_call_time_ms,
+  }
   let client = @http.post_stream(url, headers~) catch {
-    err => return Err("transport error: " + err.to_string())
+    err =>
+      return Err(
+        llm_error_context(resolved, clock.started_at) +
+        "transport error: " +
+        err.to_string(),
+      )
   }
   defer client.close()
   let response = try {
     client.write(body)
-    // 等响应头也在检查点内（R8-m2）：网关在首个 token 就绪时才回头，历史
-    // 越大 TTFT 越长 —— 不纳入的话压缩中点「新会话」要干等完整 TTFT。
-    match end_request_or_abort(client, should_abort) {
-      Ok(response) => response
-      Err(_) => return Err("用户中断了压缩")
+    // 等响应头也在检查点内（R8-m2；#62 起再加超时守卫）：网关在首个 token
+    // 就绪时才回头，历史越大 TTFT 越长 —— 不纳入的话压缩中点「新会话」
+    // 要干等完整 TTFT；网关不回头时也不再无限等。
+    match end_request_guarded(client, clock, should_abort) {
+      GotHead(response) => response
+      HeadAborted => return Err("用户中断了压缩")
+      HeadIdleTimeout =>
+        return Err(
+          llm_timeout_error(
+            resolved,
+            clock,
+            kind="响应头超时（TTFT）：\{options.idle_timeout_ms}ms 内未收到首字节",
+          ),
+        )
+      HeadTotalTimeout =>
+        return Err(
+          llm_timeout_error(
+            resolved,
+            clock,
+            kind="总时长超限：--max-call-time \{clock.total_ms}ms 已到",
+          ),
+        )
     }
   } catch {
-    err => return Err("transport error: " + err.to_string())
+    err =>
+      return Err(
+        llm_error_context(resolved, clock.started_at) +
+        "transport error: " +
+        err.to_string(),
+      )
   }
   if response.code < 200 || response.code >= 300 {
     let text = client.read_all().text() catch { _ => "" }
     return Err("http " + response.code.to_string() + ": " + truncate(text, 400))
   }
   let accumulator = StreamAccumulator::new()
+  let mut progress_deadline = clock.initial_progress_deadline()
   while !accumulator.done {
-    let outcome = read_sse_line_or_abort(
-      client,
-      options.idle_timeout_ms,
-      should_abort,
+    let outcome = read_line_guarded(
+      client, clock, progress_deadline, should_abort,
     ) catch {
-      @async.TimeoutError =>
+      err =>
         return Err(
-          "summary idle timeout after " +
-          options.idle_timeout_ms.to_string() +
-          "ms",
+          llm_error_context(resolved, clock.started_at) +
+          "stream error: " +
+          err.to_string(),
         )
-      err => return Err("stream error: " + err.to_string())
     }
-    // 中断：放弃半截摘要（半截摘要本就不许进 messages）。
     let line = match outcome {
-      Err(_abort) => return Err("用户中断了压缩")
-      Ok(line) => line
+      GotLine(line) => line
+      StreamEof => break
+      // 中断：放弃半截摘要（半截摘要本就不许进 messages）。
+      GuardAborted => return Err("用户中断了压缩")
+      GuardIdleTimeout =>
+        return Err(
+          llm_timeout_error(
+            resolved,
+            clock,
+            kind="空闲超时：\{options.idle_timeout_ms}ms 内没有任何模型事件（心跳/空行/空包不续命）",
+          ),
+        )
+      GuardTotalTimeout =>
+        return Err(
+          llm_timeout_error(
+            resolved,
+            clock,
+            kind="总时长超限：--max-call-time \{clock.total_ms}ms 已到",
+          ),
+        )
     }
-    let line = match line {
-      Some(line) => line
-      None => break
+    // 与主调用同一套口径：只有模型事件给 idle 截止点续命（#62）。
+    let delta = accumulator.apply_line(line)
+    if line_is_progress(line, delta) {
+      progress_deadline = @async.now() + options.idle_timeout_ms.to_int64()
     }
-    let _ = accumulator.apply_line(line)
   }
   if accumulator.is_truncated() {
     return Err("stream ended before finish/[DONE]")
@@ -849,9 +1252,7 @@ async fn run_compact_effect(
   // 连接/写请求/等响应头由 end_request_or_abort 的轮询查（R8-m2），响应头
   // 之后由 summarization_call 的行边界轮询查。
   if should_abort() {
-    dispatch.send(
-      @action.CompactFailed({ error: compact_aborted_text(), }),
-    )
+    dispatch.send(@action.CompactFailed({ error: compact_aborted_text(), }))
     return
   }
   let plan = match state.compact_plan {
