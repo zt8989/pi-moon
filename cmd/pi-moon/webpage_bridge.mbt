@@ -245,6 +245,11 @@ async fn bridge_models(
 /// （issue #49）。切换后的能力字段取**目标模型**的清单条目（与启动时同一形状）。
 /// 同名 id 多个 provider 都有时按优先级取：provider_hint（x-pi-moon-provider 头，
 /// 页面对同名 id 消歧）> 当前 provider > 清单里的第一个。
+///
+/// 早退条件：模型头为空，或「wanted == 当前模型且没有要求换 provider」（hint 未给
+/// 或就是当前 provider）——同名 id + 指向另一个 provider 的 hint 是真实切换，
+/// 必须继续走清单解析（档位也按新 provider 的条目校验）；hint 给了但未命中同名
+/// 清单时维持原语义（wanted == 当前模型 → 不切）。
 async fn bridge_model_spec(
   config : @provider.PiConfig,
   current_provider : String,
@@ -254,9 +259,6 @@ async fn bridge_model_spec(
   provider_hint : String?,
 ) -> @action.ModelSpec? {
   let wanted = requested.trim(chars=" \t").to_owned()
-  if wanted.is_empty() || wanted == current_model {
-    return None
-  }
   let hint : String? = match provider_hint {
     Some(raw) => {
       let trimmed = raw.trim(chars=" \t").to_owned()
@@ -267,6 +269,17 @@ async fn bridge_model_spec(
       }
     }
     None => None
+  }
+  if wanted.is_empty() {
+    return None
+  }
+  // 早退：同 id 且没有指向另一个 provider 的 hint = 无变化。
+  let hint_switches = match hint {
+    Some(name) => name != current_provider
+    None => false
+  }
+  if wanted == current_model && !hint_switches {
+    return None
   }
   let mut owner : @provider.PiProviderInfo? = None
   let mut hinted : @provider.PiProviderInfo? = None
@@ -287,15 +300,26 @@ async fn bridge_model_spec(
       }
     }
   }
-  let chosen = match hinted {
+  let chosen : @provider.PiProviderInfo? = match hinted {
     Some(provider) => Some(provider)
-    None => owner
+    None => {
+      // hint 未命中（未给或没指向清单里的同名 provider）：维持原语义——
+      // 同 id = 当前模型不切；异 id 按 当前 provider 优先 > 第一个。
+      if wanted == current_model {
+        None
+      } else {
+        owner
+      }
+    }
   }
   match chosen {
     None => {
-      eprintln(
-        "[pi-moon] 忽略 x-pi-moon-model=\{wanted}：不在内核模型清单里，保持 \{current_model}",
-      )
+      // 同 id 无变化是静默早退；只有清单里根本找不到才打忽略日志。
+      if wanted != current_model {
+        eprintln(
+          "[pi-moon] 忽略 x-pi-moon-model=\{wanted}：不在内核模型清单里，保持 \{current_model}",
+        )
+      }
       None
     }
     Some(provider) => {

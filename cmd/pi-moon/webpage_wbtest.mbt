@@ -328,6 +328,47 @@ async test "webpage/桥：模型头同名 id → 优先当前 provider" {
 }
 
 ///|
+/// 同名 id + provider 头指向另一个同名 provider：早退条件必须让 hint 参与判定，
+/// 同 id 换 provider 是真实切换；切完后档位按新 provider 的清单条目校验。
+async test "webpage/桥：同名 id 换 provider → 切换并按新 provider 校验档位" {
+  let config = web_test_config()
+  config.providers[1].models.push(web_test_model("auto/glm-5.3-flash", 4096))
+  // wanted == 当前模型，但 hint 指向另一个 provider：仍要切 provider。
+  match bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "auto/glm-5.3-flash", Some("deepseek")) {
+    Some(spec) => {
+      assert_eq(spec.provider, "deepseek")
+      assert_eq(spec.model_id, "auto/glm-5.3-flash")
+      assert_eq(spec.context_window, 4096)
+    }
+    None => assert_true(false)
+  }
+  // hint 就是当前 provider：无变化，不切。
+  assert_eq(
+    bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "auto/glm-5.3-flash", Some("magpie")),
+    None,
+  )
+  // 无 hint：维持原语义（同 id 等于当前 → 不切）。
+  assert_eq(bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "auto/glm-5.3-flash", None), None)
+  // hint 给了但未命中同名清单（deepseek 没有这个 id）：维持原语义，不切。
+  assert_eq(
+    bridge_model_spec(config, "magpie", "auto/glm-5.3-flash", "high", "auto/glm-5.3-flash", Some("nope")),
+    None,
+  )
+  // 切完后档位按新 provider 的条目校验：同名 id 在 magpie 全档位、在 deepseek 无档位
+  // （reasoning=false），同一次请求里档位判定的目标模型跟随切换结果。
+  config.providers[1].models[1] = {
+    ..web_test_model("auto/glm-5.3-flash", 4096),
+    reasoning: false,
+  }
+  let all : Array[String] = [
+    "off", "minimal", "low", "medium", "high", "xhigh", "max",
+  ]
+  assert_eq(web_thinking_levels_of(config, "magpie", "auto/glm-5.3-flash"), all)
+  let empty : Array[String] = []
+  assert_eq(web_thinking_levels_of(config, "deepseek", "auto/glm-5.3-flash"), empty)
+}
+
+///|
 /// 清单条目配置不全（没有 baseUrl）：resolve 抛错被吞成 None，不把异常漏到 handler。
 async test "webpage/桥：模型头命中但 provider 缺 baseUrl → 忽略" {
   let config = web_test_config()
