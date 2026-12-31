@@ -11,7 +11,7 @@ pi 的会话兼容布局（sessions/ + traces/ 两份同构文件）已删：同
 trace JSONL 的格式直接作为 session 文件格式，独立的 trace 层级已消失
 
 ```text
-<agent dir>/                                    （默认 ~/.pi-moon，pi-moon 自己的配置根）
+<agent dir>/                                    （默认 ~/.pi-moon/agent，pi-moon 自己的配置根）
   sessions/
     --<cwd 编码>--/                             C:\Users\me\proj → --C--Users-me-proj--
       2026-10-25T05-42-16-901Z_<UUIDv7>.jsonl   header + 装载段 + 轨迹 + 消息 + 压缩 + 投影
@@ -239,7 +239,7 @@ Web UI 的侧栏列 cwd 对应目录下的会话（`/api/sessions`，修改时�
 stderr 会打出这一次用的是哪个文件、恢复了多少：
 
 ```text
-[session] 恢复 ~/.pi-moon/sessions/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
+[session] 恢复 ~/.pi-moon/agent/sessions/--C--...--/2026-10-25T...jsonl（4 条消息 / 15 个节点）
 [workbuddy/cn:deepseek-v4.1-flash (thinking=high)]  tools=read,bash,...  session=...  按 Ctrl-C 中断
 ```
 

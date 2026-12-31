@@ -740,13 +740,13 @@ async test "外部工具：按名字路由，事件两头都发，内置工具�
 }
 
 ///|
-test "resolve_agent_dir：默认 ~/.pi-moon；PI_MOON_AGENT_DIR > PI_CODING_AGENT_DIR" {
+test "resolve_agent_dir：默认 ~/.pi-moon/agent；PI_MOON_AGENT_DIR > PI_CODING_AGENT_DIR" {
   let base : Map[String, String] = Map([
     ("HOME", "/home/u"),
     ("USERPROFILE", "/home/u"),
   ])
-  // 不再默认读 pi 的 ~/.pi/agent（R3 M-B 根因）。
-  assert_eq(resolve_agent_dir(base), "/home/u/.pi-moon")
+  // 默认对齐 pi 的层级：~/.pi-moon/agent（#70）。
+  assert_eq(resolve_agent_dir(base), "/home/u/.pi-moon/agent")
   // PI_CODING_AGENT_DIR 兼容保留。
   let pi_dir : Map[String, String] = Map([
     ("HOME", "/home/u"),
@@ -767,6 +767,37 @@ test "resolve_agent_dir：默认 ~/.pi-moon；PI_MOON_AGENT_DIR > PI_CODING_AGEN
     ("PI_CODING_AGENT_DIR", "/old/pi"),
   ])
   assert_eq(resolve_agent_dir(empty_moon), "/old/pi")
+}
+
+///|
+async test "默认目录语义等价：无环境变量时读 <HOME>/.pi-moon/agent/models.json（#70）" {
+  // fixture 代替真目录：把 HOME 指进 _build，用 resolve_agent_dir 的默认分支
+  // 推出目录，再验证 load_pi_config 确实读的是 <fixture>/.pi-moon/agent 下的
+  // models.json（PI_MOON_AGENT_DIR / PI_CODING_AGENT_DIR 均不设）。
+  let home = "_build/config-test/default-home"
+  let env : Map[String, String] = Map([
+    ("HOME", home),
+    ("USERPROFILE", home),
+  ])
+  let dir = resolve_agent_dir(env)
+  assert_eq(dir, home + "/.pi-moon/agent")
+  @sys.mkdir_p(dir) catch {
+    err => abort(err.to_string())
+  }
+  @sys.write_text(
+    dir + "/models.json",
+    "{\"providers\":{\"def-prov\":{\"baseUrl\":\"http://gw:1/v1\",\"models\":[{\"id\":\"def-model\",\"name\":\"Def\"}]}}}",
+    append=false,
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let config = load_pi_config(agent_dir=dir)
+  assert_eq(config.providers.length(), 1)
+  assert_eq(config.providers[0].name, "def-prov")
+  assert_eq(config.providers[0].models[0].id, "def-model")
+  @fs.remove(dir + "/models.json") catch {
+    _ => ()
+  }
 }
 
 ///|

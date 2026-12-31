@@ -321,7 +321,7 @@ async fn add_skill_path(
 ///|
 /// 全部技能。发现位置与顺序照 pi 的 package-manager（先装载的赢家）：
 ///
-/// 1. `<agent dir>/skills`（`~/.pi-moon/skills`，pi-moon 层 user）
+/// 1. `<agent dir>/skills`（`~/.pi-moon/agent/skills`，pi-moon 层 user）
 /// 2. `~/.pi/agent/skills`（pi 层 user，兼容保留 —— 配置根已分开，技能共享）
 /// 3. `<家>/.agents/skills`（agents 层 user —— Claude Code 风格的技能都在这）
 /// 4. `<cwd>/.pi/skills`（pi 层 project）
@@ -376,7 +376,7 @@ pub async fn load_skill_registry(
   }
   let normalized_cwd = cwd.replace_all(old="\\", new="/")
   collect(agent_dir + "/skills", "user", true)
-  // pi 兼容：pi-moon 配置根已迁到 ~/.pi-moon，pi 的用户技能目录继续扫
+  // pi 兼容：pi-moon 配置根在 ~/.pi-moon/agent（#70），pi 的用户技能目录继续扫
   //（先装载的赢家 —— pi-moon 自己的 skills 目录排在前面，重名时赢）。
   match home_dir {
     Some(home) =>

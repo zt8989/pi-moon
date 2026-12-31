@@ -106,7 +106,7 @@ dispatch 一条 `compact.failed`：树上 `compact` 节点标 error、下面挂�
 
 ## 配置
 
-`~/.pi-moon/settings.json` 的 `compaction` 段（键名与 pi 相同）：
+`~/.pi-moon/agent/settings.json` 的 `compaction` 段（键名与 pi 相同）：
 
 ```json
 {
