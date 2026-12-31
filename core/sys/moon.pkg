@@ -24,6 +24,12 @@ import {
   "moonbitlang/core/json",
 }
 
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/async/pipe",
+  "moonbitlang/core/encoding/utf8",
+} for "wbtest"
+
 supported_targets = "js+native"
 
 // 临时关 27/33（0027 弃用语法、0033 字面量段超长）：全仓统一压制渲染，B2 derive 迁移后移除本行
@@ -45,5 +51,7 @@ options(
     "tcp_wbtest.mbt": [ "native" ],
     "fs_wbtest.mbt": [ "native" ],
     "proc_wbtest.mbt": [ "native" ],
+    // #68 的 FFI 回归只在 js 有意义（native spawn 走 posix 无此问题）。
+    "proc_js_wbtest.mbt": [ "js" ],
   },
 )

@@ -23,15 +23,20 @@ extern "js" fn js_spawn(
   pipe : JsPipe,
   stdin_slot : JsPipe,
   program : String,
-  args : Array[String],
+  args_json : String,
   extra_env : String,
   cwd : String,
 ) -> String =
-  #| (pipe, stdinSlot, program, args, extra_env, cwd) => {
+  #| (pipe, stdinSlot, program, argsJson, extraEnv, cwd) => {
   #|   try {
+  #|     // MoonBit 的 Array 在 js 后端是 { buf, len } 包装对象，不能直接给 node 的
+  #|     // spawn（会被当成空参数列表 → bash 交互模式等 stdin → 工具无限挂死，
+  #|     // #68）。args 跨 FFI 用 JSON 字符串，在这里还原成真数组。
+  #|     const args = JSON.parse(argsJson)
+  #|     if (!Array.isArray(args)) { throw new Error('args_json is not an array') }
   #|     const { spawn } = require('node:child_process')
   #|     const env = Object.assign({}, process.env,
-  #|       extra_env ? JSON.parse(extra_env) : {})
+  #|       extraEnv ? JSON.parse(extraEnv) : {})
   #|     const child = spawn(program, args, {
   #|       cwd: cwd && cwd.length > 0 ? cwd : process.cwd(),
   #|       env,
@@ -99,17 +104,20 @@ extern "js" fn js_kill(pipe : JsPipe) -> Unit =
 ///|
 extern "js" fn js_capture(
   program : String,
-  args : Array[String],
+  args_json : String,
   extra_env : String,
   cwd : String,
   timeout_ms : Int,
 ) -> @js_async.Promise[Array[String]] =
-  #| (program, args, extra_env, cwd, timeout_ms) => new Promise((resolve) => {
+  #| (program, argsJson, extraEnv, cwd, timeout_ms) => new Promise((resolve) => {
   #|   const done = (code, out, err) => resolve([String(code), out, err])
   #|   try {
+  #|     // 同 js_spawn：args 跨 FFI 用 JSON 字符串（#68）。
+  #|     const args = JSON.parse(argsJson)
+  #|     if (!Array.isArray(args)) { throw new Error('args_json is not an array') }
   #|     const { spawn } = require('node:child_process')
   #|     const env = Object.assign({}, process.env,
-  #|       extra_env ? JSON.parse(extra_env) : {})
+  #|       extraEnv ? JSON.parse(extraEnv) : {})
   #|     const child = spawn(program, args, {
   #|       cwd: cwd && cwd.length > 0 ? cwd : process.cwd(),
   #|       env,
@@ -151,6 +159,19 @@ fn env_json(extra_env : Map[String, String]) -> String {
     object[key] = Json::string(value)
   }
   Json::object(object).stringify()
+}
+
+///|
+/// 子进程参数跨 FFI 的口径：MoonBit 的 Array 在 js 后端是 `{ buf, len }`
+/// 包装对象，直接给 node 的 `spawn` 会被当成空参数列表（bash 交互模式等
+/// stdin → 工具无限挂死，#68）。所以与 `env_json` 同一套口径：跨 FFI 传
+/// JSON 字符串，js 侧 `JSON.parse` 还原成真数组。
+fn args_json(args : Array[String]) -> String {
+  let items : Array[Json] = []
+  for arg in args {
+    items.push(Json::string(arg))
+  }
+  Json::array(items).stringify()
 }
 
 ///|
@@ -270,7 +291,14 @@ pub async fn[X] spawn(
     Some(stdin) => stdin.pipe
     None => js_pipe_new()
   }
-  let error = js_spawn(pipe.pipe, stdin_slot, program, args, env_json(extra_env), cwd)
+  let error = js_spawn(
+    pipe.pipe,
+    stdin_slot,
+    program,
+    args_json(args),
+    env_json(extra_env),
+    cwd,
+  )
   if !error.is_empty() {
     raise SysError(error)
   }
@@ -298,7 +326,14 @@ pub async fn spawn_session(
 ) -> Session raise SysError {
   let output : OutputPipe = { pipe: js_pipe_new() }
   let stdin : InputPipe = { pipe: js_pipe_new() }
-  let error = js_spawn(output.pipe, stdin.pipe, program, args, env_json(extra_env), cwd)
+  let error = js_spawn(
+    output.pipe,
+    stdin.pipe,
+    program,
+    args_json(args),
+    env_json(extra_env),
+    cwd,
+  )
   if !error.is_empty() {
     raise SysError(error)
   }
@@ -339,7 +374,7 @@ pub async fn run_capture(
     None => 0
   }
   let result = @js_async.Promise::wait(
-    js_capture(program, args, env_json(Map([])), cwd, timeout),
+    js_capture(program, args_json(args), env_json(Map([])), cwd, timeout),
   ) catch {
     err => raise SysError(err.to_string())
   }
