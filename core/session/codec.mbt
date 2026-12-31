@@ -642,7 +642,43 @@ pub fn decode_model_init(json : Json) -> @action.ModelSpec? {
 // 未知 content type、空 content、非字符串 arguments、空 tool_call_id 都要拒。
 
 ///|
-/// content 数组的严格版：任何块无法识别返回 None（宽松版会静默跳过 —— m-3）。
+/// content 数组里每个 text / thinking 块的 text、image 块的 url 是否都是
+/// 非空字符串（按**位置**逐块查，与 json_tool_calls_valid 同形）。宽松
+/// 解码把它们静默置空串 —— 缺字段的块是坏块：`delete /content/0/text`
+/// 会成功并留下空文本块，与「严格解码」的承诺相悖（规划 §4.6.3）。
+fn json_blocks_fields_valid(items : Array[Json]) -> Bool {
+  for item in items {
+    match item {
+      Object(block) => {
+        let kind = field_string_or(block, "type", "")
+        if kind == "text" || kind == "thinking" {
+          let text_ok = match field_string(block, "text") {
+            Some(text) => !text.is_empty()
+            None => false
+          }
+          if !text_ok {
+            return false
+          }
+        } else if kind == "image" {
+          let url_ok = match field_string(block, "url") {
+            Some(url) => !url.is_empty()
+            None => false
+          }
+          if !url_ok {
+            return false
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+///|
+/// content 数组的严格版：任何块无法识别返回 None（宽松版会静默跳过 —— m-3）；
+/// text / thinking 块的 text、image 块的 url 缺失或为空串也返回 None
+/// （宽松版把它们静默解成空串 —— 规划 §4.6.3 补的既有缺口）。
 fn decode_contents_strict(
   obj : Map[String, Json],
   key : String,
@@ -655,6 +691,9 @@ fn decode_contents_strict(
           Some(content) => out.push(content)
           None => return None
         }
+      }
+      if !json_blocks_fields_valid(items) {
+        return None
       }
       Some(out)
     }

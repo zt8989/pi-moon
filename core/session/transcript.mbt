@@ -381,7 +381,7 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
           None => {
             errors.push(
               where_op +
-              "message 缺失或无法严格解码（未知 content type / 空 content / tool_call 的 id、name、arguments 必须是非空字符串 / toolResult 的 tool_call_id 不能为空）",
+              "message 缺失或无法严格解码（未知 content type / 空 content / tool_call 的 id、name、arguments 必须是非空字符串 / text、thinking 块的 text 与 image 块的 url 必须是非空字符串 / toolResult 的 tool_call_id 不能为空）",
             )
             continue
           }

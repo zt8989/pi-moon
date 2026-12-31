@@ -1235,3 +1235,60 @@ async test "R6-m3：system 严格解码拒绝非字符串 content 与非文本�
   // 空 content 数组与缺失一致：空串放行。
   assert_true(decode_message_strict(sys_with("[]")) is Some(_))
 }
+
+///|
+/// 严格解码补块字段检查（规划 §4.6.3 既有缺口）：text / thinking 块的
+/// text、image 块的 url 必须是非空字符串 —— 宽松解码会静默解成空串，
+/// 否则 `delete /content/0/text` 会成功并留下空文本块，与「严格解码」的
+/// 承诺相悖（修前红 / 修后绿的关键用例）。
+async test "m-块字段：严格解码拒绝缺 text/url 的块，整条 replace 同拒" {
+  let path = session_test_path("strict-block-field")
+  remove_file(path)
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"L2\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  // 单元：decode_message_strict 直接拒绝四类坏块。
+  let cases = [
+    // text 块缺 text
+    "{\"role\":\"user\",\"content\":[{\"type\":\"text\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}",
+    // text 块 text 空串
+    "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}",
+    // thinking 块缺 text（同 id/位置无关，按位置逐块查）
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"thinking\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}",
+    // image 块缺 url
+    "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"看图\"},{\"type\":\"image\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}",
+    // image 块 url 空串
+    "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"url\":\"\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}",
+  ]
+  for bad in cases {
+    let json = @json.parse(bad) catch { _ => abort("json") }
+    if decode_message_strict(json) is Some(_) {
+      abort("应当拒绝：" + bad)
+    }
+  }
+  // 好形状照常通过（text / thinking / image 全字段）。
+  let good = @json.parse(
+    "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"thinking\",\"text\":\"嗯\"},{\"type\":\"image\",\"url\":\"https://x/y.png\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(decode_message_strict(good) is Some(_))
+  // 端到端：整条 replace 携带缺 text 的块 → 拒，文件不动，文案指向块字段。
+  let patch = @json.parse(
+    "{\"target\":{\"line\":2},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\"}],\"timestamp\":3,\"compaction_summary\":false,\"tokens_before\":0},\"by\":\"agent\",\"reason\":\"测试\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  let outcome = apply_patch(path, patch)
+  assert_false(outcome.ok)
+  assert_eq(outcome.written, false)
+  let points_to_cause = outcome.errors.any(fn(e) {
+    e.contains("text") && e.contains("非空字符串")
+  })
+  if !points_to_cause {
+    abort("文案不指向真因：" + outcome.errors.join(" ; "))
+  }
+  remove_file(path)
+}
