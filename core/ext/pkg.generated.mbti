@@ -54,7 +54,7 @@ pub async fn plan_source(ExtSource, String) -> ExtEntry
 
 pub let prelude_version : String
 
-pub async fn prepare_at_startup(String, String, explicit? : Array[String], packages? : Array[PackageExtension]) -> StartupExt
+pub async fn prepare_at_startup(String, String, select? : ExtSelection, explicit? : Array[String], packages? : Array[PackageExtension]) -> StartupExt
 
 pub async fn prepare_host_paths(String, String, String) -> HostPaths raise HostError
 
@@ -208,6 +208,8 @@ pub(all) struct StartupExt {
   artifacts : Array[(String, String)]
   runtime : ExtRuntime
   available : Bool
+  unmatched : Array[String]
+  discovered : Array[String]
 }
 
 // Type aliases
