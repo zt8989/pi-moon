@@ -1,4 +1,4 @@
-# Provider：读 pi 的配置，走 OpenAI 兼容线格式
+# Provider：读 pi 的配置，走多协议上游（OpenAI 兼容 / Anthropic Messages）
 
 v0.2 把 `RunAgent` 接到了真实模型上。形状仍然是「effect 表注入」：
 
@@ -8,9 +8,28 @@ reducer ──► Cmd::RunAgent ──► Agent 的 deferred 队列
                                       ▼
                          core/provider 的 effect 表
                           ├─ 读 pi 配置（models/auth/settings）
-                          ├─ 组 /chat/completions 请求（messages + tools）
-                          └─ 读 SSE → dispatch LlmStarted/Delta/Done/Failed
+                          ├─ 组请求体（按协议：/chat/completions 或 /v1/messages）
+                          └─ 读 SSE（按协议解码）→ dispatch LlmStarted/Delta/Done/Failed
 ```
+
+## 协议分派：一个枚举 + 五个接缝
+
+上游协议由模型级 `api` 判别键决定（provider 级是缺省，与 pi 同口径）：
+
+| `api` | 协议 | 线格式 |
+| --- | --- | --- |
+| `openai-completions`（缺省） | `Protocol::OpenaiCompletions` | `/chat/completions` + choices/delta |
+| `anthropic-messages` | `Protocol::AnthropicMessages` | `/v1/messages` + message/content_block 事件 |
+
+抽象层很小：`core/provider/protocol.mbt` 里一个 `enum Protocol` 加五个纯函数接缝
+—— ① URL（`Protocol::url`）、② 请求头（`request_headers`）、③ 请求体
+（`build_request_body` 顶层分派）、④ 流事件解码（`decode_*_line` 产出协议无关的
+`SseEvent`，`apply_event` 累积）、⑤ HTTP 错误信封（`http_failure`）。传输环、
+空闲超时、中断轮询、累积器、usage→cost、错误分类→kind、hooks **全部共用**；
+再加一个协议 = 加一个 variant 与五处 match 臂（#61 的 OpenAI Responses 就这么加）。
+
+模型级 `headers` 对象会原样合并进每次请求的 HTTP 头（同名覆盖协议默认头）；
+网关要 `anthropic-beta` 之类时用得上。
 
 ## 端点设置与 SSE 解析（本地的一份）
 
@@ -110,13 +129,15 @@ CLI 打到 stderr）：
 
 `<ID>_API_KEY` 的 id 会大写、非字母数字换成 `_`：`my-gateway` → `MY_GATEWAY_API_KEY`。
 
-**内置 provider**（没有 `models.json` 也能用）：`openai` / `deepseek` /
-`openrouter` / `groq` / `mistral` / `xai` / `together` / `moonshot` / `zhipu` /
-`dashscope`（别名 `qwen`）/ `ollama`。都只支持 OpenAI 兼容线格式。
+**内置 provider**（没有 `models.json` 也能用）：`openai` / `anthropic` /
+`deepseek` / `openrouter` / `groq` / `mistral` / `xai` / `together` / `moonshot` /
+`zhipu` / `dashscope`（别名 `qwen`）/ `ollama`。`anthropic` 指向
+`https://api.anthropic.com`、走 `anthropic-messages` 协议、凭证环境变量是
+`ANTHROPIC_API_KEY`；其余都是 OpenAI 兼容线格式。
 
-显式给了 `--model` 但模型不在目录里：不报错，按 OpenAI 兼容的默认参数发（不知道
-窗口与价格就不假装知道）。`api` 不是 `openai-completions` 前缀的（如
-`openai-responses` / `anthropic-messages`）会明确报错。
+显式给了 `--model` 但模型不在目录里：不报错，按 provider 的协议以默认参数发
+（不知道窗口与价格就不假装知道）。`api` 不是已支持前缀的（如
+`openai-responses` / `google-gemini`）会明确报错，文案列出已支持的两个协议。
 
 ## 请求体
 
@@ -156,6 +177,104 @@ system prompt（state.prompt.system_prompt，放在最前）
 
 `thinkingLevelMap[level]` 显式为 `null` 表示「这一档不支持」，此时什么都不发
 —— 不把「不支持」伪装成「关掉」。映射缺失时按原级别字符串发。
+
+## anthropic-messages 协议
+
+`core/provider/anthropic_request.mbt` / `anthropic_sse.mbt` 是 `api:
+"anthropic-messages"` 的线格式实现。配置示例（多协议网关的常见形状：provider 级
+OpenAI 兼容，个别模型走 anthropic）：
+
+```json
+{
+  "providers": {
+    "magpie": {
+      "baseUrl": "http://gw:3425/v1",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "kongming/deepseek-flash-official",
+          "api": "anthropic-messages",
+          "baseUrl": "http://gw:3425",
+          "reasoning": true,
+          "maxTokens": 128000,
+          "headers": { "anthropic-beta": "…" }
+        },
+        {
+          "id": "kongming/glm-5.3-flash",
+          "api": "anthropic-messages",
+          "compat": { "forceAdaptiveThinking": true }
+        }
+      ]
+    }
+  }
+}
+```
+
+- **URL**：baseUrl 归一尾斜杠后，以 `/v1` 结尾 → +`/messages`，否则 →
+  +`/v1/messages`（模型级 baseUrl 通常不带 `/v1`，与 pi 的 SDK 同口径）。
+- **请求头**：`x-api-key` + 钉死的 `anthropic-version: 2023-06-01`（pi / SDK
+  现行口径）；key 空不发认证头；**不发** `Authorization`。
+- **请求体**：`{model, max_tokens, messages, system?, stream, tools?,
+  thinking?, output_config?, temperature?}`。不发 `stream_options` /
+  `metadata` / `tool_choice`；tools 空省略字段（openai 路径发 `[]` 是 LiteLLM
+  chat/completions 的变通，这里不需要）；`max_tokens` 必填，缺省 8192。
+- **消息映射**：system 独立字段（单块字符串；中途 system 消息折进 text 块数组，
+  Anthropic 无中途 system 角色）；纯文本 user 用字符串 content；**并行工具结果
+  合并进同一条 user 消息**（Anthropic 要求 tool_result 紧跟其 tool_use），紧随
+  其后的 user 消息并入尾部 text 块；assistant 空 text 块省略、空消息整条跳过、
+  连续同角色合并；`tool_use.input` / `input_schema` 是对象（参数文本解析失败
+  给 `{}`）。
+- **thinking 块不回传（P1）**：内核 `Content::Thinking` 不带服务端签名，而伪造
+  签名恒 400。回传点收敛在 `thinking_blocks(part)` 一个函数里，signature 入内核
+  后只改那一处（另立 issue）。
+
+### thinking：自适应与预算式两套
+
+按 `compat.forceAdaptiveThinking` 分流（模型目录没标 → 预算式）：
+
+| 条件 | 发什么 |
+| --- | --- |
+| level == `off` | 不发 `thinking`（`disabled` 在 Fable / Mythos / Opus 5.5 / Sonnet 5.5 上是 400，省略即官方建议） |
+| `forceAdaptiveThinking: true` | `thinking: {type:"adaptive"}` + `output_config.effort`（`thinkingLevelMap` 字符串且 ∈ low/medium/high/xhigh/max → 用之；显式 null → 不发；无映射 → 兜底表 minimal·low→low、medium→medium、其余→high） |
+| 预算式（缺省） | `thinking: {type:"enabled", budget_tokens}`；预算表 minimal 1024 / low 2048 / medium 8192 / high·xhigh·max 16384（pi 同口径，`thinkingLevelMap` 不参与） |
+| 预算式 + 工具循环 | 末条 assistant 带 tool_use 且无 thinking 块 → **本次不发 thinking**，并向 stderr 打一条一次性提示（LiteLLM 同款降级，官方端点不再 400） |
+
+预算式还会动 `max_tokens`（pi 的 `adjustMaxTokensForThinking`）：`--max-tokens`
+是答案预算，总帽 = 答案 + 预算再按模型帽夹紧；夹到不够时先砍预算（至少留 1024
+答案），还不够就把总帽抬到 2048 —— 保住官方 `budget_tokens ≥ 1024` 且
+`< max_tokens` 的硬约束。`temperature` 与 thinking 互斥，只在本次不发 thinking
+时才带上。
+
+### 流事件
+
+`message_start` / `content_block_start` / `content_block_delta`（text_delta /
+input_json_delta / thinking_delta）/ `content_block_stop` / `message_delta` /
+`message_stop` / `ping` / `error`。解码只看 data JSON 的 `type`（不依赖
+`event:` 行，兼容省略 event 行的网关）；`redacted_thinking` / `server_tool_use` /
+`signature_delta` 忽略（signature 无处放）。`stop_reason` 映射：`end_turn` /
+`stop_sequence` / `pause_turn` → `stop`；`max_tokens` → `length`；`tool_use` →
+`toolUse`；`refusal` / `model_context_window_exceeded` → 不可重试的 Model 错误
+（后者的文案带 "prompt is too long"，会触发压缩）。
+
+### usage
+
+`input_tokens + cache_creation + cache_read` 全算进 prompt（Anthropic 的
+`input_tokens` 不含缓存命中，而压缩阈值靠 input 正确）；`output_tokens`（含
+thinking）进 completion；`output_tokens_details.thinking_tokens` 进 reasoning
+（用于 `reasoning_ratio`）。usage 分两拍：`message_start` 记初值、`message_delta`
+记终值，非零字段覆盖。
+
+### 错误信封
+
+非 2xx 文案 `"http <code>: <error.type>: <error.message>"`（截 400 字）；magpie
+一类信封没有 `type` 就只带 message；非 JSON 体原文截断（与 openai 同）。
+**`error.message` 必须原样进文案**：上下文超长靠 "prompt is too long" 触发压缩。
+`error.type` 细化可重试口径：`overloaded_error` / `rate_limit_error` 无论码都按
+Network 重试。
+
+本地起一个假上游做冒烟：`node scripts/mock-anthropic-messages.mjs --port 18471`
+（支持 `--split` 分片 / `--ping` / `--crlf` / `--no-stop` / `--status 529`，
+请求体记录到 `--log` 文件）。
 
 ## 流
 
@@ -199,10 +318,14 @@ usage / finish / tool_calls / role 片）照常续命，长生成跑多久都不
 | 来源 | kind | 可重试 |
 | --- | --- | --- |
 | 守卫到点（TTFT / 流上空闲 / 总时长） | `Timeout` | ✓ |
-| 连接 / TLS / 流中断 / 流中 `error` 事件 | `Network` | ✓ |
-| HTTP 429 / 5xx | `Network` | ✓ |
-| HTTP 401 / 403 | `Auth` | ✗ |
-| HTTP 404 / 400 / 422 | `Model` | ✗ |
+| 连接 / TLS / 流中断 | `Network` | ✓ |
+| HTTP 429 / 5xx（含 anthropic 529） | `Network` | ✓ |
+| HTTP 408 | `Timeout` | ✓ |
+| HTTP 401 / 403 / 402 | `Auth` | ✗ |
+| HTTP 404 / 400 / 413 / 422 | `Model` | ✗ |
+| anthropic 信封 `overloaded_error` / `rate_limit_error` | `Network`（无论码） | ✓ |
+| 流中 `data: {"error":{…}}`（openai 形态） | `classify_upstream_error`：Timeout 或 Network | ✓（立即收工，不等 idle） |
+| 流中 `error` 事件（anthropic） | 按类型映射，见 anthropic 错误信封节 | 同左 |
 | 其它 | `Unknown` | ✗ |
 
 重试由 reducer 决定（`llm_attempts < max_llm_attempts`，默认失败后重试一次），
@@ -254,8 +377,14 @@ Elm 架构是一种把界面程序拆成 Model、View、Update 三部分、以�
 
 ## 已知边界
 
-- **只支持 OpenAI 兼容线格式。** 没有 Anthropic / Gemini / Responses 的转换；
-  遇到这些 `api` 会明确报错而不是发一个必然失败的请求。
+- **支持 `openai-completions` 与 `anthropic-messages` 两条线格式。** 其余 `api`
+  （如 `openai-responses` / `google-gemini`）会明确报错而不是发一个必然失败的
+  请求；#61 再加 Responses。
+- **anthropic 的 thinking 块不回传（P1）。** 官方端点上预算式模型在工具循环里
+  靠降级规则（不发 thinking）绕过 "must start with a thinking block" 的 400，
+  该轮等于没思考；自适应模型不受影响。signature 入内核是后续 issue。
+- **SSE 多行 data 不支持**（按行读的帧框架）。Anthropic 官方与常见网关都是
+  单行 data；遇到拆行网关要改帧框架（openai 路径同限）。
 - **工具执行已接。** 请求里带 `state.prompt.tools` 的声明；`run_tools`、工具实现
   与开关语义见 [tools](tools.md)。工具失败是**错误结果**（消息序列仍然合法），
   不掐回合。

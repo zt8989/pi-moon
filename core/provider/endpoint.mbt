@@ -81,7 +81,13 @@ pub(all) enum SseEvent {
   Finish(String)
   /// `[DONE]` 哨兵。
   Done
-  /// 看懂了但不需要追踪的行（只有 role 的片、工具调用增量、注释 ...）。
+  /// 工具调用的首片：index、id、名字、已有的初始参数（通常空）。
+  ToolStart(Int32, String, String, String)
+  /// 工具调用的后续分片：index、id?（非空才替换）、名字增量?、参数增量。
+  ToolDelta(Int32, String?, String?, String)
+  /// 流中失败（anthropic 的 `error` 事件；openai 路径不产）。
+  Error(String, @common.LlmErrorKind)
+  /// 看懂了但不需要追踪的行（只有 role 的片、注释 ...）。
   Ignore
 } derive(Eq, Debug)
 

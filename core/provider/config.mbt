@@ -1,7 +1,8 @@
 // pi 配置的读取与解析。
 //
-// 只认 OpenAI 兼容的线格式（`openai-completions`）；遇到 `openai-responses` /
-// `anthropic-messages` 之类会给出明确的错误，而不是发出一个必然失败的请求。
+// `api` 判别键收 `openai-completions` 与 `anthropic-messages` 两个前缀
+// （`Protocol::from_api` 分派）；其余（`openai-responses` / `google-gemini` 之类）
+// 给出明确错误，而不是发出一个必然失败的请求。
 
 ///|
 pub(all) struct ModelCompat {
@@ -20,6 +21,9 @@ pub(all) struct ModelCompat {
   supports_developer_role : Bool
   /// 一些网关要求 tool 消息带 `name`。
   requires_tool_result_name : Bool
+  /// Anthropic 新模型（4.7+ / Opus 5 / Fable / Mythos / Sonnet 5.5+）拒绝预算式
+  /// thinking：`{type:"adaptive"}` + `output_config.effort` 才是它们的开关。
+  force_adaptive_thinking : Bool
 } derive(Eq, Debug)
 
 ///|
@@ -31,6 +35,7 @@ pub let default_compat : ModelCompat = {
   requires_reasoning_content: false,
   supports_developer_role: false,
   requires_tool_result_name: false,
+  force_adaptive_thinking: false,
 }
 
 ///|
@@ -48,6 +53,9 @@ pub(all) struct PiModelInfo {
   cost_input : Double
   cost_output : Double
   compat : ModelCompat
+  /// 模型级 `headers`：原样合并进每次请求的 HTTP 头（网关要
+  /// `anthropic-beta` 之类时用得上；同名覆盖协议默认头）。
+  headers : Map[String, String]
 }
 
 ///|
@@ -108,7 +116,7 @@ pub fn ProviderError::to_string(self : ProviderError) -> String {
       provider +
       "` uses api `" +
       api +
-      "`; this port only speaks OpenAI-compatible `openai-completions`"
+      "`; this port speaks `openai-completions` and `anthropic-messages`"
     MissingBaseUrl(provider~) =>
       "provider `" + provider + "` has no baseUrl (set it in models.json)"
     Config(message~) => "config error: " + message
@@ -276,6 +284,7 @@ fn parse_compat(
     requires_tool_result_name: field_bool(
       compat, "requiresToolResultName", false,
     ),
+    force_adaptive_thinking: field_bool(compat, "forceAdaptiveThinking", false),
   }
 }
 
@@ -289,6 +298,23 @@ fn parse_thinking_level_map(obj : Map[String, Json]) -> Map[String, String?] {
           String(text) => Some(text)
           Null => None
           _ => None
+        }
+      }
+    None => ()
+  }
+  out
+}
+
+///|
+/// 模型级 `headers` 对象：字符串值原样收下，其余忽略。
+fn parse_headers(obj : Map[String, Json]) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  match jobject(obj.get("headers")) {
+    Some(headers) =>
+      for key, value in headers {
+        match value {
+          String(text) => out[key] = text
+          _ => ()
         }
       }
     None => ()
@@ -335,6 +361,7 @@ fn parse_model(
     cost_input: field_double(cost, "input", 0.0),
     cost_output: field_double(cost, "output", 0.0),
     compat: parse_compat(provider, base_url, obj),
+    headers: parse_headers(obj),
   }
 }
 
@@ -572,6 +599,7 @@ pub async fn load_pi_config(agent_dir? : String) -> PiConfig {
 fn builtin_base_url(name : String) -> String? {
   match name {
     "openai" => Some("https://api.openai.com/v1")
+    "anthropic" => Some("https://api.anthropic.com")
     "deepseek" => Some("https://api.deepseek.com/v1")
     "openrouter" => Some("https://openrouter.ai/api/v1")
     "groq" => Some("https://api.groq.com/openai/v1")
@@ -587,6 +615,16 @@ fn builtin_base_url(name : String) -> String? {
       Some("https://dashscope.aliyuncs.com/compatible-mode/v1")
     "ollama" => Some("http://127.0.0.1:11434/v1")
     _ => None
+  }
+}
+
+///|
+/// 内置 provider 的缺省协议：anthropic 说 anthropic-messages，其余
+/// OpenAI 兼容。
+fn builtin_api(name : String) -> String {
+  match name {
+    "anthropic" => "anthropic-messages"
+    _ => "openai-completions"
   }
 }
 
@@ -648,6 +686,7 @@ fn synthetic_model(
     cost_input: 0.0,
     cost_output: 0.0,
     compat,
+    headers: Map([]),
   }
 }
 
@@ -709,7 +748,7 @@ pub fn PiConfig::resolve(
     match builtin_base_url(provider_name) {
       Some(base_url) =>
         provider_info = Some(
-          synthetic_provider(provider_name, base_url, "openai-completions"),
+          synthetic_provider(provider_name, base_url, builtin_api(provider_name)),
         )
       None => ()
     }
@@ -759,8 +798,9 @@ pub fn PiConfig::resolve(
     Some(info) => info
     None => raise UnknownModel(provider=provider_info.name, model=model_id)
   }
-  if !model_info.api.has_prefix("openai-completions") {
-    raise UnsupportedApi(api=model_info.api, provider=provider_info.name)
+  let protocol = match Protocol::from_api(model_info.api) {
+    Ok(protocol) => protocol
+    Err(api) => raise UnsupportedApi(api~, provider=provider_info.name)
   }
   // provider 没写 baseUrl 时允许回落到内置表（pi 里覆盖内置 provider 的
   // models.json 条目常常只写 apiKey + models）。
@@ -792,6 +832,7 @@ pub fn PiConfig::resolve(
     provider_name: provider_info.name,
     base_url,
     api: model_info.api,
+    protocol,
     model: model_info,
     api_key: resolve_api_key(self, provider_info, api_key),
     thinking_level,
@@ -804,6 +845,8 @@ pub(all) struct ResolvedProvider {
   provider_name : String
   base_url : String
   api : String
+  /// 解析后的协议（URL / 头 / 请求体 / 流解码 / 错误信封按它分派）。
+  protocol : Protocol
   model : PiModelInfo
   api_key : String
   thinking_level : String
