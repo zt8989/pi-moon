@@ -71,7 +71,13 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
   可选模型与思考档位（按 provider 分组、按会话持久化，issue #51，服务端按目标模型
   公布的档位校验请求头）；composer 左下角的「+」菜单（取代回形针）可上传文件、
   插入技能（列 `GET /api/skills`，插入后草稿以 `/skill:<名字> ` 开头）、选择模型、
-  开新会话；拖放/粘贴附件不变；产物内嵌在二进制里。
+  开新会话；拖放/粘贴附件不变；会话头部有「对话 / 轨迹」标签页（移动端在顶栏下方
+  是分段控件）：轨迹页按轮次组织执行记录（user → turn → step → llm / tool → …），
+  行可展开看 detail 摘要（llm 文本走 Markdown、工具输出走 pre，超 200 字的行展开时
+  经 `GET /api/sessions/{id}/trace/node/{nid}` 拉全文），带 Overview 时间轴
+  （每轮一条，按时间归一化）与搜索（label / detail 子串，含已折叠项）；流式期间
+  停留在轨迹页时每秒轮询跟随，回合结束再拉一次，重启服务后历史轨迹照常可看
+  （索引盘装兑底）；产物内嵌在二进制里。
   重建页面：`pnpm install --frozen-lockfile` → `rspack build` → `node scripts/embed-chatpage.mjs`。
   **已知缺口**（旧手写页面退役，issue #45）：「停止生成」只断开页面侧请求，内核会把本轮
   跑完（脚本可用 `POST /api/abort` 兜底，页面按钮接内核中断另开 issue）；手动压缩、

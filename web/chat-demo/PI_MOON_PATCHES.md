@@ -85,6 +85,35 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 - i18n：`plusMenu / plusInsertSkill / plusPickModel / plusNewChat / plusNoSkills /
   plusSkillsLoadFailed`（中英；「上传文件」沿用既有 `uploadFile`）。
 
+## 12. src/components/session/*、src/components/trace/*、src/services/trace.ts — 会话页「对话 / 轨迹」标签页 + 轨迹记录表（阶段 3）
+
+- `services/trace.ts`（新）：`TraceNode / TraceTree / TraceStats` 类型、`refreshTrace()`
+  解析 `GET /api/sessions/{id}/trace`（按会话缓存，同会话并发拉取合并）
+  `fetchTraceNodeDetail()` 解析 `…/trace/node/{nid}` 全文（行展开时对
+  `has_more` 行按需拉）。
+- `components/session/sessionViewState.ts`（新）：`tab : 'chat' | 'trace'` 按
+  会话 id 记忆（仅内存；切走再切回停留原标签）。
+- `SessionTabs`（新）：桌面在标题右侧的 tab 行、移动端在顶栏下方的分段控件，
+  同一组件两副面孔，`role="tablist"`。
+- `SessionView`：composer（ChatInput + caveat）从 MessageList 的 footer 提升到
+  SessionView 自持 —— 切标签不重挂、草稿不丢；`MessageList.footer` 变为可选。
+- `components/trace/TraceView.tsx`（新）：按内核 `trace_rows` 的四条收口规则
+  （闭合关作用域 / `turn.start` 清栈 / `step.start` 先关旧 step / 非 steer 的
+  `user` 清整栈）单遍建组（回合 → 步 → 事件，深度≤2）；行 = 状态图标
+  + label + kind 片 + 耗时，有 detail 的行展开看摘要：llm 文本走 Markdown、
+  其余走 `<pre>`；pending 行转圈图标、无耗时；空态 / 加载失败重试；滚动区
+  `role="log"`。展开时若 `has_more` 自动拉全文接口并替换正文。
+- `TraceTimeline`（3b）：Overview 时间轴，每轮一行 CSS 条形，按 `created_at`
+  归一化到本会话首尾；助手条简化为单条 + 刻度（每个 `llm.result` 的起点）
+  pending 只画开始刻度。
+- 搜索（3b）：label / detail / message_head / meta 子串（不分大小写），含已
+  折叠项 —— body 命中的行自动展开。
+- 轮询：TraceView 挂载（= tab=trace）且流式期间每秒 `refreshTrace`；回合收尾
+  由 `store.ts streamReply` 的 finally 再拉一次（不挂在 tab 上，提前预热缓存）。
+- i18n：`tabChat / tabTrace / traceTabs / traceEmpty / traceSearchPlaceholder /
+  traceShowFull / traceLoadingFull / tracePending / traceContext / traceTimeline /
+  traceLoadFailed`（中英）。
+
 ## 未改动的部分（服务端约定）
 
 服务端路由表（按匹配顺序，见 `cmd/pi-moon/webpage_server.mbt` 的 `web_handle`）：
@@ -100,6 +129,8 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 | `POST/GET /v1/tools/asr`、`/v1/tools/tts` | 501（语音未接） |
 | `POST /api/abort` | 中断：带 `x-pi-moon-session` 只中断该会话在跑的回合；无头中断全部（脚本兜底） |
 | `GET /api/skills` | 技能清单：`[{name,description,disable_model_invocation}]`（启动时装载的那份，不暴露路径；`Cache-Control: no-store`）。页面「+」菜单「插入技能」的列表源 |
+| `GET /api/sessions/{id}/trace` | 轨迹 JSON：`{session_id,tip_id,next_seq,stats:{turns,steps,tool_calls,errors,duration_ms},nodes:[…]}`，nodes 按发生顺序（`id,parent_id,kind,kind_name,status,label,meta:{},created_at,ended_at,duration_ms,has_message,message_head?`，有 detail 的行另带 `detail/has_more`）。`?detail=<n>` 截断字数，默认 200、`0` = 不下发 detail 字段；只查不建：注册表未命中时按绑定索引盘装兑底（重启后历史轨迹可看），都没有 → 404 `{error:{type,message}}`；`Cache-Control: no-store` |
+| `GET /api/sessions/{id}/trace/node/{nid}` | 单节点全文：同上节点形状但 `detail` 不截断（`has_more:false`）；会话或节点不存在 → 404；`Cache-Control: no-store` |
 | `DELETE /api/sessions/{id}` | 解绑页面会话（issue #38）：移出注册表 + 索引墓碑，内核文件保留；忙时 409 |
 | 其他 | 404 |
 

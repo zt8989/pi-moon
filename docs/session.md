@@ -222,19 +222,33 @@ pi-moon session patch --json '{...}'
 # 恢复 sessions 目录里最新的那份
 moon run cmd/pi-moon -- -c -p "刚才说到哪了？"
 
-# 多轮 Web UI（浏览器打开提示的地址；页面里 /new 新会话、/tools 换工具、/compact 压缩）
+# 多轮 Web UI（浏览器打开提示的地址；页面侧栏可开新会话）
 moon run cmd/pi-moon -- -i
 
 # 不读不写
 moon run cmd/pi-moon -- --no-session -p "..."
 ```
 
-Web UI 的侧栏列 cwd 对应目录下的会话（`/api/sessions`，修改时间倒序，条目显示
-文件名里的 id 与时间）。`-i` 启动时按 `-c` / `--session` 装载，装载走
-`SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体装回，落盘器换成
-`SessionWriter::restored` 的游标 —— 接着同一份文件写，不往旧文件追加当前会话的
-历史。页面里点「＋ 新会话」走 `/api/new`：旧会话先落盘，再开一个新文件
-（文件名 id = header id = 响应 id），新 writer 在 `ConversationReset` 归约之后换上。
+Web UI（chat-demo 页面）的会话历史存在浏览器 IndexedDB 里，服务端没有列会话的
+侧栏接口；页面每个会话经 `x-pi-moon-session` 头绑定一个内核会话（首次出现时
+三选一：收养启动会话 / 按绑定索引盘装 / 新建，见 `webpage_session.mbt`），删页面
+会话走 `DELETE /api/sessions/{id}` 解绑（内核文件保留）。`-i` 启动时按 `-c` /
+`--session` 装载，装载走 `SessionRestored` 把 messages / 轨迹 / 装载段 / 模型整体
+装回，落盘器换成 `SessionWriter::restored` 的游标 —— 接着同一份文件写，不往旧
+文件追加当前会话的历史。页面里开新会话不换内核文件：新页面会话首次发言时
+新建一对文件，旧会话照常落盘。
+
+页面按会话记忆模型与思考档位（composer 模型位，issue #51）：选择存在浏览器侧
+的会话上，每轮经 `x-pi-moon-model` / `x-pi-moon-provider` / `x-pi-moon-thinking`
+头发给服务端，服务端切的是**该页面会话绑定的那条内核会话**的模型/档位，并随
+内核会话文件落盘（`model.init` / `model.changed` 行）；`GET /models` 的
+`default` / `default_thinking` 也按会话头取该内核会话的当前值。
+
+会话页的「轨迹」标签页走两个只读接口（阶段 3，详见
+`web/chat-demo/PI_MOON_PATCHES.md` §12）：`GET /api/sessions/{id}/trace?detail=<n>`
+下发整棵轨迹 JSON（detail 默认截 200 字），`GET /api/sessions/{id}/trace/node/{nid}`
+下发单节点全文。接口只查不建：注册表未命中（LRU 淘汰 / 重启后）时按绑定索引
+盘装兑底，所以重启服务后历史轨迹照常可看。
 
 stderr 会打出这一次用的是哪个文件、恢复了多少：
 
