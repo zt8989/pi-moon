@@ -1317,7 +1317,7 @@ fn user_record(text : String, ts : Int) -> String {
   text +
   "\"}],\"timestamp\":" +
   ts.to_string() +
-  ",\"compaction_summary\":false,\"tokens_before\":0}"
+  ",\"compaction_summary\":false,\"tokens_before\":0}}"
 }
 
 ///|
@@ -1522,6 +1522,7 @@ async test "field replace：类型不符精确文案；旧值 null 放任意类�
   write_session_file(path, [
     user_record("问题", 1),
     "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"答\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}",
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"答二\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":3}}",
   ])
   let file = match read_transcript(path) {
     Some(file) => file
@@ -1536,11 +1537,14 @@ async test "field replace：类型不符精确文案；旧值 null 放任意类�
     "/content/0/text 值类型不符（现值 string，给了 number）",
   )
   // 旧值 null（error_message）：任意类型放行（给 string / number 都行）。
+  // 两条助手消息的 error_message 都为 null：replace 后旧值不再悬空，
+  // 所以第二条换一条消息（replace_type_ok：非 null 旧值须新旧同型）。
   assert_true(
     apply_patch(path, field_patch(a_line, "replace", "/error_message", "\"出错了\"")).ok,
   )
+  let a2_line = file.entries[2].ref.line
   assert_true(
-    apply_patch(path, field_patch(a_line, "replace", "/error_message", "7")).ok,
+    apply_patch(path, field_patch(a2_line, "replace", "/error_message", "7")).ok,
   )
   // number 字段给 string：拒。
   let ts_bad = apply_patch(path, field_patch(a_line, "replace", "/timestamp", "\"昨天\""))
@@ -1611,7 +1615,11 @@ async test "field 约束：/role 拒；空 path / 无斜杠 / 非法转义拒；
 async test "field ops 叠加：同条目两条 field op 累计；与整条 delete 的顺序预检" {
   let path = session_test_path("field-ops-stacking")
   remove_file(path)
-  write_session_file(path, [user_record("初版", 1)])
+  write_session_file(path, [
+    user_record("初版", 1),
+    // 第二条消息是为了让后面的「整条 delete」有可存活目标：全部删空会校验拒。
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"回\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}",
+  ])
   let file = match read_transcript(path) {
     Some(file) => file
     None => abort("transcript missing")
@@ -1637,7 +1645,8 @@ async test "field ops 叠加：同条目两条 field op 累计；与整条 delet
   }
   assert_eq(
     @message.contents_text(file2.entries[0].message.content()),
-    "第二版附注",
+    // contents_text 把多块文本以空格相连（replace 改首块 + insert 追加尾块）。
+    "第二版 附注",
   )
   assert_eq(file2.entries[0].projected_by.length(), 2)
   // [整条 delete L, field-* L]：field 落盘是 replace，顺序错误。
@@ -1675,6 +1684,8 @@ async test "field ops 叠加：同条目两条 field op 累计；与整条 delet
     None => abort("transcript missing")
   }
   assert_true(file3.entries[0].deleted)
+  // 第二条消息存活（「全部被删」校验拒的前提就是留有可存活目标）。
+  assert_false(file3.entries[1].deleted)
   remove_file(path)
 }
 

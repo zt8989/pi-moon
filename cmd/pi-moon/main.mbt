@@ -1767,8 +1767,11 @@ async fn session_get(argv : Array[String]) -> Unit raise {
 /// `pi-moon session patch --session <file|id> --json '<patch>'`
 ///
 /// patch 形状：{"target":{"line":N},"action":"replace|delete|insert_after",
-/// "message":{…},"by":"agent","reason":"…"}。追加投影前先校验完整性，
-/// 校验不过文件不动，错误清单打到 stderr、退出码非零。
+/// "message":{…},"by":"agent","reason":"…"}。字段级：op 带 "path"（JSON
+/// Pointer，RFC 6901）打消息内部字段，replace/insert_after 必带 "value"、
+/// delete 禁带；落盘动作恒为整条 replace + field:{action,path,value?} 审计。
+/// 追加投影前先校验完整性，校验不过文件不动，错误清单打到 stderr、
+/// 退出码非零。
 async fn session_patch(argv : Array[String]) -> Unit raise {
   let target = session_target(argv, @env.get_env_vars()) catch {
     _ => {

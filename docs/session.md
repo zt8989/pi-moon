@@ -104,6 +104,31 @@ target 按 `{line, op, index}` 三元组定位：line 必填；op / index 可选
 不要盲目重试，先 `session get` 看现状。历史行永不改写 —— 覆盖在回放时由
 投影生效，原始记录始终保留在文件里。
 
+### 字段级寻址：path / value 打消息内部字段
+
+op 带 `path`（JSON Pointer，RFC 6901）时是**字段级**操作：`replace` /
+`delete` / `insert_after` 打到消息内部，不再动整条：
+
+```json
+{"target":{"line":12}, "action":"replace",
+ "path":"/content/0/text", "value":"改后的文本", "by":"agent"}
+```
+
+- `replace` / `insert_after` 必带 `value`（JSON 值），`delete` 禁带；
+  `path` 与 `message` 互斥 —— 不带 `path` 就是前文的整条消息操作；
+- 指针三语义：replace 覆盖既有键/元素（目标必须存在）、delete 删除
+  （数组右则左移）、insert_after 插到目标之后（`/content/-` 追加末尾、
+  对象新键落盘、已存在键拒 —— 覆盖请用 replace）；
+- 类型检查：replace 的旧值为 null（可选字段缺省）时任意类型放行，否则
+  新旧 JSON 类型必须一致；
+- `/role` 拒 —— role 是消息判别字段，换消息种类是整条 replace 的事；
+- 改写后的**整条消息**必须能严格解码（未知 content type / 空 content /
+  块必需字段缺失都拒），否则文件不动；
+- 落盘动作恒为整条 `replace`（规划 §4.3 关键决策），另带
+  `field:{action, path, value?}` 审计字段：回放忽略它，旧二进制读新文件
+  只见 replace + message，前向兼容；同一 ops[] 里多条 field op 按
+  overlay 逐条叠加，每条记录的 message 都是当时的累计结果。
+
 ### patch 的生效时机与压缩边界
 
 - patch 落盘即持久，但**运行中的本回合内存消息不变**：本回合的 LLM 仍看
