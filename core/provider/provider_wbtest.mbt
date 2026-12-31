@@ -1629,6 +1629,9 @@ fn last_llm_failure(
 /// 喂入（首段 4096B 正好切在 tool_calls JSON 的 `\"in` 处，其后按 13B 碎片
 /// 喂），读侧走与真实路径同一套 `read_until(\"\\n\")` + `apply_line`——
 /// 断言撕裂行被正确重组、全部事件被应用。
+/// 注意：本用例在 native 验证 `read_until` 的「字节累积到整行」性质
+/// （wbtest 入口 native-only）；js/undici 不撕裂的结论来自 #68 的抓包
+/// 实证而非本用例。
 async test "撕裂字节序列重组重放：分段落在行/JSON 中间也能正确应用（#68）" {
   // 首行 4000 字符正文（头部 + 行 ≈ 4048B），第二行 tool_calls 分片会在
   // 4096 边界被切开 —— 复刻抓包的「TCP 分段尺寸跳到 4KB」。

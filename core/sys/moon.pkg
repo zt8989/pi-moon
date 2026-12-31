@@ -53,5 +53,6 @@ options(
     "proc_wbtest.mbt": [ "native" ],
     // #68 的 FFI 回归只在 js 有意义（native spawn 走 posix 无此问题）。
     "proc_js_wbtest.mbt": [ "js" ],
+    "fs_js_wbtest.mbt": [ "js" ],
   },
 )

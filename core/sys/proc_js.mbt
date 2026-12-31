@@ -108,9 +108,13 @@ extern "js" fn js_capture(
   extra_env : String,
   cwd : String,
   timeout_ms : Int,
-) -> @js_async.Promise[Array[String]] =
+) -> @js_async.Promise[String] =
   #| (program, argsJson, extraEnv, cwd, timeout_ms) => new Promise((resolve) => {
-  #|   const done = (code, out, err) => resolve([String(code), out, err])
+  #|   // 结果跨 FFI 也是 JSON 字符串：MoonBit 的 Array 在 js 后端是 { buf, len }
+  #|   // 包装，裸 JS 数组 resolve 回去会让 run_capture 直接 panic（#68 同类
+  #|   // 第三处，评审 d1d3232 M-A）。三元组 [code, out, err] 按 JSON 往返。
+  #|   const done = (code, out, err) =>
+  #|     resolve(JSON.stringify([String(code), out, err]))
   #|   try {
   #|     // 同 js_spawn：args 跨 FFI 用 JSON 字符串（#68）。
   #|     const args = JSON.parse(argsJson)
@@ -373,15 +377,29 @@ pub async fn run_capture(
     Some(value) => value
     None => 0
   }
-  let result = @js_async.Promise::wait(
+  let raw = @js_async.Promise::wait(
     js_capture(program, args_json(args), env_json(Map([])), cwd, timeout),
   ) catch {
     err => raise SysError(err.to_string())
   }
-  let error = if result.length() > 2 { result[2] } else { "" }
+  // 结果是 JSON 三元组 [code, out, err]（见 js_capture 的注释：裸数组不能
+  // 跨 FFI，#68）。
+  let parsed : Json = @json.parse(raw) catch {
+    _ => raise SysError("run_capture: invalid result payload")
+  }
+  let triple = match parsed {
+    Array(items) => items
+    _ => raise SysError("run_capture: result is not an array")
+  }
+  fn text_at(index : Int) -> String {
+    match triple.get(index) {
+      Some(Json::String(text)) => text
+      _ => ""
+    }
+  }
   {
-    code: parse_int(result[0]),
-    out: if result.length() > 1 { result[1] } else { "" },
-    err: error,
+    code: parse_int(text_at(0)),
+    out: text_at(1),
+    err: text_at(2),
   }
 }

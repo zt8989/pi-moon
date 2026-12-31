@@ -89,6 +89,14 @@ moon check --target js        # 只编不跑，最快
 4. **`require` 可用**：moon 产出的 js 是单文件脚本（没有顶层 `import`/`export`），
    node 按 CJS 执行，同步 extern 里可以直接 `require('node:fs')`。需要 `await
    import()` 的写法只用在 async extern 里（vendored tui 的 `io_js.mbt` 就是这么写的）。
+5. **`Array[T]` 在 js 后端是 `{ buf, len }` 包装对象，不能直接跨 extern 边界。**
+   参数、返回值、`Promise` 里 resolve 的值（`js_capture` 这种「经 Promise 回
+   来」的形态也算）都不能直接用 `Array`：给 node API 会变成空参数列表（#68
+   的挂死本体），从 js 返回裸数组会让 MoonBit 侧读到 undefined / panic。
+   口径：跨界传 JSON 字符串（`args_json` / `env_json`、js 侧
+   `JSON.parse`/`JSON.stringify`），或返回 `{ buf, len }` 包装（`js_readdir`）；
+   `Promise[Array[T]]` 同样禁止。另：**`T?` 的 `None` 在 js 后端是 `undefined`
+   不是 `null`** —— extern 里表示「无」必须 `return undefined`（`js_stdin_until`）。
 
 ## 与 native 的行为差异（有意为之）
 
@@ -111,8 +119,9 @@ moon check --target js        # 只编不跑，最快
 
 ## 已知缺口
 
-- js 端的 `rg` / `where` / `pwsh` 仍然靠 PATH 里真有的可执行文件；找不到就走
-  glob 退路（与 native 同一条逻辑）。
+- js 端的 `rg` / `where` / `pwsh` / bun 探测（`--ext`）都经 `run_capture` 跨
+  FFI（`proc_js.mbt` 的 `js_capture`，结果三元组走 JSON 字符串）；js 端没
+  有真 PATH 搜索，找不到就走 glob 退路（与 native 同一条逻辑）。
 - js 端没有实现 `--show-tool-progress` 之外的进度差异 —— 流式进度两端都有
   （`read_some` 逐块给）。
 - 平台层不做代理：`@http` 在两端都不读 `HTTPS_PROXY`（见 [provider](provider.md)）。
