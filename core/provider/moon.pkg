@@ -19,7 +19,8 @@ warnings = "-79-67-27-33"
 
 supported_targets = "js+native"
 
-// 提供方按 OpenAI 兼容线格式工作，配置格式直接读 pi 的那三份文件：
+// 提供方按 `api` 判别键走多协议上游（openai-completions | anthropic-messages，
+// 见 protocol.mbt），配置格式直接读 pi 的那三份文件：
 //   <agent dir>/models.json   provider / baseUrl / api / 模型目录 / 可选 apiKey
 //   <agent dir>/auth.json     provider → { type: "api_key", key }
 //   <agent dir>/settings.json defaultProvider / defaultModel / defaultThinkingLevel

@@ -1,7 +1,8 @@
 // pi 配置的读取与解析。
 //
-// 只认 OpenAI 兼容的线格式（`openai-completions`）；遇到 `openai-responses` /
-// `anthropic-messages` 之类会给出明确的错误，而不是发出一个必然失败的请求。
+// `api` 判别键收 `openai-completions` 与 `anthropic-messages` 两个前缀
+// （`Protocol::from_api` 分派）；其余（`openai-responses` / `google-gemini` 之类）
+// 给出明确错误，而不是发出一个必然失败的请求。
 
 ///|
 pub(all) struct ModelCompat {

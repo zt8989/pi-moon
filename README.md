@@ -36,7 +36,9 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 - 轨迹渲染：lazygit 风格的轨道树；
 - **真实 provider**：读 `~/.pi-moon/agent/` 下自己的 `models.json` / `auth.json` / `settings.json`
   （与 pi 同形状、异址 —— pi 在 `~/.pi/agent`；`PI_MOON_AGENT_DIR` / `PI_CODING_AGENT_DIR` 可改），
-  走 OpenAI 兼容的流式接口，token 增量逐字到达（见 [docs/provider.md](docs/provider.md)）；
+  走 OpenAI 兼容（`openai-completions`）与 Anthropic Messages（`anthropic-messages`，
+  含 adaptive / 预算式两套 thinking）两条上游协议的流式接口，token 增量逐字到达
+  （见 [docs/provider.md](docs/provider.md)）；
 - **真实工具**：read / write / edit / bash / powershell / grep / find / ls 八个内置工具，
   工具面只有 shell：默认开 `bash`，Windows 下再加 `powershell`；共享 settings.json 里的 `defaultTools` 会过滤到暴露面并提示（见 docs/tools.md）。会话的查看与修改用注入的 `PI_MOON_SESSION` + `PI_MOON_BIN` 路径跑 `pi-moon session get` / `session patch`（prompt 已带指引），
   `settings.json` 的 `defaultTools` 支持 `+name` / `-name`（见 [docs/tools.md](docs/tools.md)）；
@@ -223,7 +225,7 @@ alias 或脚本。
 | `core/state` | `AgentState` 与初始状态。状态只能由 action 改 |
 | `core/loop` | 两张表：`transition`（迁移）与 `wiring`（接线）；`Cmd` 数据；`reduce` |
 | `core/runtime` | 环的驱动者：即时归约 + 延迟 effect（`async`） |
-| `core/provider` | pi 配置解析 + OpenAI 兼容请求 / SSE + 真实 effect 表 |
+| `core/provider` | pi 配置解析 + 多协议请求 / SSE（openai-completions、anthropic-messages）+ 真实 effect 表 |
 | `core/sys` | 平台层：文件 / 子进程 / 标准流 / 终端，按目标分流（native ↔ js，见 [docs/platform.md](docs/platform.md)） |
 | `core/tools` | 八个内置工具：定义 / 执行 / 与 pi 一致的启用状态 |
 | `core/session` | JSONL 会话：增量落盘、回放成 messages / trace / 装载段 |
