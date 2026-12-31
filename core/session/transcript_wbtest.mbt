@@ -1888,3 +1888,49 @@ async test "field R7-m2：同条目两次 field replace → compact 合并不误
   assert_false(texts.contains("你好呀"))
   remove_file(path)
 }
+
+///|
+async test "§5.9 轻量回放：轨迹行 / 装载段跳过，transcript 与完整回放同果" {
+  let path = session_test_path("light-replay-mixed")
+  remove_file(path)
+  write_session_file(path, [
+    // 轨迹行（自产键序，行首 {"op":"add"}）——前缀预判整行跳过。
+    "{\"op\":\"add\",\"seq\":1,\"node\":{\"id\":\"n1\",\"kind\":\"turn_start\",\"status\":\"ok\"}}",
+    // 前导空格变体：前缀预判接不住，靠 op 判断兜底。
+    " {\"op\":\"close\",\"id\":\"n1\",\"status\":\"ok\",\"ended_at\":9}",
+    // 装载段：transcript 不消费。
+    "{\"op\":\"prompt.init\",\"system_prompt\":\"你是助手\",\"cwd\":\".\"}",
+    "{\"op\":\"tools.changed\",\"tools\":[]}",
+    user_record("问题", 1),
+    "{\"op\":\"model.init\",\"provider\":\"demo\",\"model_id\":\"demo-1\",\"thinking_level\":\"high\",\"reasoning\":true,\"context_window\":1000}",
+    "{\"op\":\"project\",\"target\":{\"line\":6},\"action\":\"replace\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"改\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0},\"ts\":1,\"by\":\"agent\",\"reason\":\"测试\"}",
+  ])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  // 轨迹 / 装载段行没有产生条目；message 与投影照常生效。
+  assert_eq(file.entries.length(), 1)
+  assert_eq(file.entries[0].ref.line, 6)
+  assert_eq(file.entries[0].projected_by, [8])
+  assert_eq(@message.contents_text(file.entries[0].message.content()), "改")
+  match file.model {
+    Some(model) => assert_eq(model.model_id, "demo-1")
+    None => abort("model.init 丢了")
+  }
+  // 与完整回放做果比对：消息 / ref / 投影一致；prompt 只有完整回放有。
+  let light = replay_for_transcript(file.text, "s")
+  let full = replay_file(file.text, "s")
+  assert_eq(light.messages, full.messages)
+  assert_eq(light.refs, full.refs)
+  assert_eq(light.projects.length(), full.projects.length())
+  match (light.model, full.model) {
+    (Some(a), Some(b)) => assert_eq(a.model_id, b.model_id)
+    _ => abort("model 不一致")
+  }
+  match (light.prompt, full.prompt) {
+    (None, Some(_)) => ()
+    _ => abort("轻量回放不该解码 prompt.init；完整回放该有")
+  }
+  remove_file(path)
+}

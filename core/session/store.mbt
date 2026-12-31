@@ -820,6 +820,92 @@ fn replay_acc_new(session_id : String) -> ReplayAcc {
 }
 
 ///|
+/// header 行（"type":"session"）：记录 id / cwd，不作为任何 op 处理。
+fn replay_header(obj : Map[String, Json], acc : ReplayAcc) -> Unit {
+  if field_string_or(obj, "type", "") == "session" {
+    let id = field_string_or(obj, "id", "")
+    if !id.is_empty() {
+      acc.header_id = Some(id)
+    }
+    let cwd = field_string_or(obj, "cwd", "")
+    if !cwd.is_empty() {
+      acc.header_cwd = Some(cwd)
+    }
+  }
+}
+
+///|
+/// message 记录：解码入列（宽松；坏行跳过）。
+fn replay_message_op(obj : Map[String, Json], acc : ReplayAcc, line_no : Int) -> Unit {
+  match decode_message(obj_field(obj, "message")) {
+    Some(message) => {
+      acc.messages.push(message)
+      acc.refs.push({ line: line_no, op: "message", index: -1 })
+    }
+    None => ()
+  }
+}
+
+///|
+/// 压缩记录：整份替换历史（之前的 message 记录作废）。
+fn replay_compact_op(json : Json, line_no : Int, acc : ReplayAcc) -> Unit {
+  match decode_compaction(json) {
+    Some(replaced) => {
+      acc.messages.clear()
+      acc.refs.clear()
+      let mut index = 0
+      for message in replaced {
+        acc.messages.push(message)
+        acc.refs.push({ line: line_no, op: "compact", index })
+        index = index + 1
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// 投影记录：append-only 的覆盖语义。只收集，读完统一应用。
+fn replay_project_op(obj : Map[String, Json], line_no : Int, acc : ReplayAcc) -> Unit {
+  let target = field_object(obj, "target")
+  let target_line = match target {
+    Some(target) => field_int(target, "line").unwrap_or(-1)
+    None => -1
+  }
+  let target_op = match target {
+    Some(target) => field_string_or(target, "op", "")
+    None => ""
+  }
+  let target_index = match target {
+    Some(target) => field_int(target, "index").unwrap_or(-1)
+    None => -1
+  }
+  let action = field_string_or(obj, "action", "")
+  if target_line <= 0 {
+    return
+  }
+  let message = match action {
+    "replace" | "insert_after" =>
+      match decode_message(obj_field(obj, "message")) {
+        Some(message) => Some(message)
+        None => return
+      }
+    _ => None
+  }
+  acc.projects.push({
+    line: line_no,
+    target_line,
+    target_op,
+    target_index,
+    action,
+    message,
+    ts: field_int64(obj, "ts").unwrap_or(0L),
+    by: field_string_or(obj, "by", ""),
+    reason: field_string_or(obj, "reason", ""),
+  })
+}
+
+///|
 /// 回放一行。`line_no` 是这一行在文件里的 1-based 行号（ref 用）。
 /// 坏行（截断的半行、不认识的 op）直接跳过。
 fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
@@ -833,17 +919,7 @@ fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
     _ => return
   }
   acc.saw_record = true
-  // header 行（"type":"session"）：记录 id / cwd，不作为任何 op 处理。
-  if field_string_or(obj, "type", "") == "session" {
-    let id = field_string_or(obj, "id", "")
-    if !id.is_empty() {
-      acc.header_id = Some(id)
-    }
-    let cwd = field_string_or(obj, "cwd", "")
-    if !cwd.is_empty() {
-      acc.header_cwd = Some(cwd)
-    }
-  }
+  replay_header(obj, acc)
   match field_string_or(obj, "op", "") {
     "add" => {
       let seq = field_int(obj, "seq").unwrap_or(0)
@@ -869,73 +945,69 @@ fn replay_line(line : String, line_no : Int, acc : ReplayAcc) -> Unit {
         acc.trace = @trace.patch_node(acc.trace, id, status?, ended_at?)
       }
     }
-    "message" =>
-      match decode_message(obj_field(obj, "message")) {
-        Some(message) => {
-          acc.messages.push(message)
-          acc.refs.push({ line: line_no, op: "message", index: -1 })
-        }
-        None => ()
-      }
+    "message" => replay_message_op(obj, acc, line_no)
     "prompt.init" => acc.prompt = decode_prompt_init(json)
     "tools.changed" => acc.tools = decode_tools_changed(json)
     "model.init" => acc.model = decode_model_init(json)
     // 压缩记录：整份替换历史（之前的 message 记录作废）。
-    "compact" =>
-      match decode_compaction(json) {
-        Some(replaced) => {
-          acc.messages.clear()
-          acc.refs.clear()
-          let mut index = 0
-          for message in replaced {
-            acc.messages.push(message)
-            acc.refs.push({ line: line_no, op: "compact", index })
-            index = index + 1
-          }
-        }
-        None => ()
-      }
+    "compact" => replay_compact_op(json, line_no, acc)
     // 投影记录：append-only 的覆盖语义。只收集，读完统一应用。
-    "project" => {
-      let target = field_object(obj, "target")
-      let target_line = match target {
-        Some(target) => field_int(target, "line").unwrap_or(-1)
-        None => -1
-      }
-      let target_op = match target {
-        Some(target) => field_string_or(target, "op", "")
-        None => ""
-      }
-      let target_index = match target {
-        Some(target) => field_int(target, "index").unwrap_or(-1)
-        None => -1
-      }
-      let action = field_string_or(obj, "action", "")
-      if target_line <= 0 {
-        return
-      }
-      let message = match action {
-        "replace" | "insert_after" =>
-          match decode_message(obj_field(obj, "message")) {
-            Some(message) => Some(message)
-            None => return
-          }
-        _ => None
-      }
-      acc.projects.push({
-        line: line_no,
-        target_line,
-        target_op,
-        target_index,
-        action,
-        message,
-        ts: field_int64(obj, "ts").unwrap_or(0L),
-        by: field_string_or(obj, "by", ""),
-        reason: field_string_or(obj, "reason", ""),
-      })
-    }
+    "project" => replay_project_op(obj, line_no, acc)
     _ => ()
   }
+}
+
+///|
+/// transcript 侧的一行（规划 §5.9）：轨迹行（add / close，字节大头）与
+/// 装载段（prompt.init / tools.changed）在 op 判明后立刻丢弃 —— session
+/// get 不还原轨迹树与装载段，不用替它们付解码钱。行首前缀预判连 JSON
+/// 解析都省掉：本项目落盘的记录键序固定（op 在行首，见 store.mbt 的
+/// 行序列化），前缀没接住（空白前缀 / 外部写法）还有下面的 op 判断兜底。
+fn replay_line_for_transcript(
+  line : String,
+  line_no : Int,
+  acc : ReplayAcc,
+) -> Unit {
+  if line.has_prefix("{\"op\":\"add\"") || line.has_prefix("{\"op\":\"close\"") {
+    return
+  }
+  let line = line.trim()
+  if line.is_empty() {
+    return
+  }
+  let json = @json.parse(line) catch { _ => return }
+  let obj = match json {
+    Object(obj) => obj
+    _ => return
+  }
+  acc.saw_record = true
+  match field_string_or(obj, "op", "") {
+    "add" | "close" | "prompt.init" | "tools.changed" => return
+    _ => ()
+  }
+  replay_header(obj, acc)
+  match field_string_or(obj, "op", "") {
+    "message" => replay_message_op(obj, acc, line_no)
+    "model.init" => acc.model = decode_model_init(json)
+    "compact" => replay_compact_op(json, line_no, acc)
+    "project" => replay_project_op(obj, line_no, acc)
+    _ => ()
+  }
+}
+
+///|
+/// get 专用轻量回放（规划 §5.9）：read_transcript 只要 header id、
+/// message 条目、project、model.init 与 compact；轨迹行与装载段全部
+/// 丢掉。完整回放（轨迹树 / 装载段 / persisted_seq）仍走 replay_file
+/// —— load_session 的语义不变；功能④完整缓存已拍板不做。
+fn replay_for_transcript(text : String, session_id : String) -> ReplayAcc {
+  let acc = replay_acc_new(session_id)
+  let mut line_no = 0
+  for line in text.split("\n") {
+    line_no = line_no + 1
+    replay_line_for_transcript(line.to_owned(), line_no, acc)
+  }
+  acc
 }
 
 ///|

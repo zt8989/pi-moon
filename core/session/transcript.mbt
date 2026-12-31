@@ -23,7 +23,9 @@ pub async fn read_transcript(path : String) -> TranscriptFile? {
   }
   let text = @sys.read_text_lossy(path) catch { _ => return None }
   let id = session_id_from_path(path)
-  let acc = replay_file(text, id)
+  // 轻量回放（规划 §5.9）：transcript 只要消息条目 / 投影 / model.init，
+  // 轨迹行与装载段不解码。
+  let acc = replay_for_transcript(text, id)
   let entries = apply_projects(acc)
   Some({
     path,
