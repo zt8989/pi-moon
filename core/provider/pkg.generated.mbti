@@ -124,6 +124,7 @@ pub(all) struct PiModelInfo {
   cost_input : Double
   cost_output : Double
   compat : ModelCompat
+  headers : Map[String, String]
 }
 
 pub(all) struct PiProviderInfo {

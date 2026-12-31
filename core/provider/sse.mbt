@@ -440,13 +440,6 @@ fn StreamAccumulator::merge_usage(self : StreamAccumulator, usage : TokenUsage) 
 }
 
 ///|
-/// anthropic 的一行 SSE → 事件（anthropic_sse.mbt 接通协议时落地）。
-fn decode_anthropic_line(line : String) -> Array[SseEvent] {
-  let _ = line
-  []
-}
-
-///|
 /// 解析出的 chunk 里有没有「真实载荷」（进度判定的兜底分支，M1）。
 ///
 /// fail-open：新型事件宁可续命，也不能把合法慢流当心跳误杀 —— 只有「空壳」

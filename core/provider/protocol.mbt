@@ -24,6 +24,8 @@ pub(all) enum Protocol {
 pub fn Protocol::from_api(api : String) -> Result[Protocol, String] {
   if api.has_prefix("openai-completions") {
     Ok(OpenaiCompletions)
+  } else if api.has_prefix("anthropic-messages") {
+    Ok(AnthropicMessages)
   } else {
     Err(api)
   }

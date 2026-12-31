@@ -52,6 +52,9 @@ pub(all) struct PiModelInfo {
   cost_input : Double
   cost_output : Double
   compat : ModelCompat
+  /// 模型级 `headers`：原样合并进每次请求的 HTTP 头（网关要
+  /// `anthropic-beta` 之类时用得上；同名覆盖协议默认头）。
+  headers : Map[String, String]
 }
 
 ///|
@@ -302,6 +305,23 @@ fn parse_thinking_level_map(obj : Map[String, Json]) -> Map[String, String?] {
 }
 
 ///|
+/// 模型级 `headers` 对象：字符串值原样收下，其余忽略。
+fn parse_headers(obj : Map[String, Json]) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  match jobject(obj.get("headers")) {
+    Some(headers) =>
+      for key, value in headers {
+        match value {
+          String(text) => out[key] = text
+          _ => ()
+        }
+      }
+    None => ()
+  }
+  out
+}
+
+///|
 fn parse_model(
   provider : String,
   base_url : String,
@@ -340,6 +360,7 @@ fn parse_model(
     cost_input: field_double(cost, "input", 0.0),
     cost_output: field_double(cost, "output", 0.0),
     compat: parse_compat(provider, base_url, obj),
+    headers: parse_headers(obj),
   }
 }
 
@@ -577,6 +598,7 @@ pub async fn load_pi_config(agent_dir? : String) -> PiConfig {
 fn builtin_base_url(name : String) -> String? {
   match name {
     "openai" => Some("https://api.openai.com/v1")
+    "anthropic" => Some("https://api.anthropic.com")
     "deepseek" => Some("https://api.deepseek.com/v1")
     "openrouter" => Some("https://openrouter.ai/api/v1")
     "groq" => Some("https://api.groq.com/openai/v1")
@@ -592,6 +614,16 @@ fn builtin_base_url(name : String) -> String? {
       Some("https://dashscope.aliyuncs.com/compatible-mode/v1")
     "ollama" => Some("http://127.0.0.1:11434/v1")
     _ => None
+  }
+}
+
+///|
+/// 内置 provider 的缺省协议：anthropic 说 anthropic-messages，其余
+/// OpenAI 兼容。
+fn builtin_api(name : String) -> String {
+  match name {
+    "anthropic" => "anthropic-messages"
+    _ => "openai-completions"
   }
 }
 
@@ -653,6 +685,7 @@ fn synthetic_model(
     cost_input: 0.0,
     cost_output: 0.0,
     compat,
+    headers: Map([]),
   }
 }
 
@@ -714,7 +747,7 @@ pub fn PiConfig::resolve(
     match builtin_base_url(provider_name) {
       Some(base_url) =>
         provider_info = Some(
-          synthetic_provider(provider_name, base_url, "openai-completions"),
+          synthetic_provider(provider_name, base_url, builtin_api(provider_name)),
         )
       None => ()
     }

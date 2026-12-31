@@ -63,6 +63,11 @@ async fn stream_completion(
 ) -> Unit {
   dispatch.send(@action.LlmStarted)
   let body = build_request_body(resolved, state, options, true).stringify()
+  // 预算式降级的一次性提示（纯函数 body 生成器留下的）。
+  let notice = take_thinking_notice()
+  if !notice.is_empty() {
+    @sys.write_err(notice + "\n") catch { _ => () }
+  }
   // 两张截止表从请求发出起算（#62）：TTFT 与读行共用，报错文案也用它算耗时。
   let clock : CallClock = {
     started_at: @async.now(),
@@ -70,7 +75,7 @@ async fn stream_completion(
     total_ms: options.max_call_time_ms,
   }
   let url = resolved.protocol.url(resolved.base_url)
-  let headers = request_headers(resolved.protocol, resolved.api_key)
+  let headers = request_headers(resolved.protocol, resolved.api_key, resolved.model.headers)
   let client = @http.post_stream(url, headers~) catch {
     err => {
       dispatch.send(
@@ -306,8 +311,7 @@ async fn stream_completion(
           resolved,
           clock.started_at,
           attempts=state_attempts(state),
-        ) +
-        "stream ended before finish/[DONE]",
+        ) + truncation_error(resolved.protocol),
         kind: @common.Network,
         node_id: None,
         cause: None,
@@ -317,6 +321,15 @@ async fn stream_completion(
   }
   let part = accumulator.to_assistant_part(resolved.model)
   dispatch.send(@action.LlmDone({ message: part, node_id: None, }))
+}
+
+///|
+/// 流截断的报错文案按协议：openai 等 finish/[DONE]，anthropic 等 message_stop。
+fn truncation_error(protocol : Protocol) -> String {
+  match protocol {
+    OpenaiCompletions => "stream ended before finish/[DONE]"
+    AnthropicMessages => "stream ended before message_stop"
+  }
 }
 
 ///|
@@ -731,9 +744,12 @@ fn truncate(text : String, width : Int32) -> String {
 /// - openai：`Authorization: Bearer`（key 空不发，与既有行为字节一致）；
 /// - anthropic：`x-api-key` + 钉死的 `anthropic-version`（pi / SDK 现行口径），
 ///   **不发** `Authorization`。
+///
+/// `extra` 是 models.json 模型级 `headers`，原样合并（同名覆盖默认头）。
 fn request_headers(
   protocol : Protocol,
   api_key : String,
+  extra : Map[String, String],
 ) -> @http.Headers {
   let headers : @http.Headers = Map([])
   headers["Content-Type"] = "application/json"
@@ -750,34 +766,79 @@ fn request_headers(
       }
     }
   }
+  for key, value in extra {
+    headers[key] = value
+  }
   headers
 }
 
 ///|
 /// 接缝 ⑤：非 2xx → （报错文案，错误类别）。
 ///
-/// openai 分支 = 现文案原样：`"http N: <body 前 400 字>"` + `classify_status`；
-/// anthropic 分支（接通协议时）解 `error.type` / `error.message` 信封。
+/// openai 分支 = 现文案原样。anthropic 分支解 `{"error":{"type","message"}}`
+/// 信封：`"http N: <type>: <message>"`（magpie 的 404 无 type → 只带
+/// message；非 JSON 体 → 原文截断，与 openai 同）。**error.message 必须原样
+/// 进文案**：`looks_like_context_overflow` 靠 "prompt is too long" 触发压缩。
+/// error.type 细化可重试口径：overloaded / rate_limit 无论码都 Network。
 fn http_failure(
   protocol : Protocol,
   code : Int32,
   body : String,
 ) -> (String, @common.LlmErrorKind) {
-  let kind = classify_status(code, body)
-  let text = "http " + code.to_string() + ": " + truncate(body, 400)
   match protocol {
-    OpenaiCompletions => (text, kind)
-    // anthropic 信封解析在接通协议时落地；此前与 openai 同文案。
-    AnthropicMessages => (text, kind)
+    OpenaiCompletions => {
+      let kind = classify_status(code, body)
+      let text = "http " + code.to_string() + ": " + truncate(body, 400)
+      (text, kind)
+    }
+    AnthropicMessages => {
+      let mut etype : String? = None
+      let mut message = ""
+      let parsed = @json.parse(body) catch { _ => Json::null() }
+      match parsed {
+        Object(obj) =>
+          match obj.get("error") {
+            Some(Object(error)) => {
+              match error.get("type") {
+                Some(String(t)) => etype = Some(t)
+                _ => ()
+              }
+              message = jstring(error.get("message")).unwrap_or("")
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+      let text = match etype {
+        Some(t) => "http " + code.to_string() + ": " + t + ": " + message
+        None => {
+          let rest = if message.is_empty() {
+            truncate(body, 400)
+          } else {
+            message
+          }
+          "http " + code.to_string() + ": " + rest
+        }
+      }
+      let kind = match etype {
+        Some("overloaded_error") | Some("rate_limit_error") => @common.Network
+        Some("timeout_error") => @common.Timeout
+        _ => classify_status(code, body)
+      }
+      (text, kind)
+    }
   }
 }
 
 ///|
 /// HTTP 状态码 → 错误类别。429 与 5xx 按可重试的网络错误处理（与 pi 的 retry 口径一致）。
+/// 402（billing）→ Auth；408 → Timeout；413 → Model（anthropic 的 request too large）。
 fn classify_status(code : Int32, body : String) -> @common.LlmErrorKind {
-  if code == 401 || code == 403 {
+  if code == 401 || code == 403 || code == 402 {
     @common.Auth
-  } else if code == 404 {
+  } else if code == 408 {
+    @common.Timeout
+  } else if code == 404 || code == 413 {
     @common.Model
   } else if code == 429 || code >= 500 {
     @common.Network
@@ -1170,7 +1231,7 @@ async fn summarization_call(
     total_ms: options.max_call_time_ms,
   }
   let url = resolved.protocol.url(resolved.base_url)
-  let headers = request_headers(resolved.protocol, resolved.api_key)
+  let headers = request_headers(resolved.protocol, resolved.api_key, resolved.model.headers)
   let client = @http.post_stream(url, headers~) catch {
     err =>
       return Err(
@@ -1273,6 +1334,13 @@ async fn summarization_call(
         )
       None => ()
     }
+    // 流中失败（anthropic 的 `error` 事件，走 DeltaError）：半截摘要绝不
+    // 进 messages —— 不接这条臂的话，有 text 的半截会被当成成功摘要。
+    match outcome.delta {
+      DeltaError(text, _) =>
+        return Err(llm_error_context(resolved, clock.started_at) + text)
+      _ => ()
+    }
     if outcome.progress {
       progress_deadline = @async.now() + clock.idle_ms.to_int64()
     }
@@ -1280,7 +1348,7 @@ async fn summarization_call(
   if accumulator.is_truncated() {
     return Err(
       llm_error_context(resolved, clock.started_at) +
-      "stream ended before finish/[DONE]",
+      truncation_error(resolved.protocol),
     )
   }
   let part = accumulator.to_assistant_part(resolved.model)
@@ -1553,7 +1621,7 @@ pub fn PiConfig::describe_models(self : PiConfig) -> String {
   if self.providers.is_empty() {
     lines.push(
       "（models.json 里没有 provider；可用内置：" +
-      "openai / deepseek / openrouter / groq / mistral / xai / together / " +
+      "openai / anthropic / deepseek / openrouter / groq / mistral / xai / together / " +
       "moonshot / zhipu / dashscope / ollama）",
     )
   }
@@ -1586,6 +1654,12 @@ pub fn PiConfig::describe_models(self : PiConfig) -> String {
         (if model.reasoning { "  reasoning" } else { "" }) +
         (if model.context_window > 0 {
           "  ctx=" + model.context_window.to_string()
+        } else {
+          ""
+        }) +
+        // 模型级 api 与 provider 不同时才标（多协议网关的常见形状）。
+        (if model.api != provider.api {
+          "  api=" + model.api
         } else {
           ""
         }),

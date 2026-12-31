@@ -152,9 +152,10 @@ test "内置 provider：deepseek + 环境变量 key，不需要 models.json" {
 }
 
 ///|
-test "未知 provider / 非 OpenAI 线格式都给出明确错误" {
+test "未知 provider / 非 OpenAI 线格式都给出明确错误（文案列出两个已支持协议）" {
   let config = test_config(
-    "{\"providers\":{\"demo\":{\"baseUrl\":\"http://gw/v1\",\"models\":[{\"id\":\"m1\"},{\"id\":\"m2\",\"api\":\"anthropic-messages\"}]}}}",
+    "{\"providers\":{\"demo\":{\"baseUrl\":\"http://gw/v1\",\"models\":[{\"id\":\"m1\"}," +
+    "{\"id\":\"m2\",\"api\":\"openai-responses\"},{\"id\":\"m3\",\"api\":\"google-gemini\"}]}}}",
     "{}", "{}",
   )
   match expect_error(config, "nope", "m1") {
@@ -162,7 +163,16 @@ test "未知 provider / 非 OpenAI 线格式都给出明确错误" {
     other => abort("expected UnknownProvider, got " + other.to_string())
   }
   match expect_error(config, "demo", "m2") {
-    UnsupportedApi(api~, ..) => assert_eq(api, "anthropic-messages")
+    UnsupportedApi(api~, ..) => assert_eq(api, "openai-responses")
+    other => abort("expected UnsupportedApi, got " + other.to_string())
+  }
+  // 文案列出两个已支持协议。
+  match expect_error(config, "demo", "m3") {
+    UnsupportedApi(..) => {
+      let text = expect_error(config, "demo", "m3").to_string()
+      assert_true(text.contains("openai-completions"))
+      assert_true(text.contains("anthropic-messages"))
+    }
     other => abort("expected UnsupportedApi, got " + other.to_string())
   }
 }
@@ -207,6 +217,7 @@ fn test_resolved(thinking_level : String) -> ResolvedProvider {
         requires_tool_result_name: false,
         force_adaptive_thinking: false,
       },
+      headers: Map([]),
     },
     api_key: "k",
     thinking_level,
@@ -893,22 +904,22 @@ test "URL：openai 尾斜杠容忍；anthropic /v1 归一四例" {
 ///|
 test "headers：anthropic 用 x-api-key + anthropic-version；openai 用 Bearer" {
   // anthropic：x-api-key + 钉死的版本头；不发 Authorization。
-  let headers = request_headers(AnthropicMessages, "k-anthropic")
+  let headers = request_headers(AnthropicMessages, "k-anthropic", Map([]))
   assert_eq(headers.get("x-api-key"), Some("k-anthropic"))
   assert_eq(headers.get("anthropic-version"), Some("2023-06-01"))
   assert_eq(headers.get("Authorization"), None)
   assert_eq(headers.get("Content-Type"), Some("application/json"))
   assert_eq(headers.get("Accept"), Some("text/event-stream"))
   // 空 key：认证头不发（与 openai 同口径）。
-  let no_key = request_headers(AnthropicMessages, "")
+  let no_key = request_headers(AnthropicMessages, "", Map([]))
   assert_eq(no_key.get("x-api-key"), None)
   assert_eq(no_key.get("anthropic-version"), Some("2023-06-01"))
   // openai：Authorization: Bearer；不发 x-api-key / 版本头（字节不变）。
-  let openai = request_headers(OpenaiCompletions, "k-openai")
+  let openai = request_headers(OpenaiCompletions, "k-openai", Map([]))
   assert_eq(openai.get("Authorization"), Some("Bearer k-openai"))
   assert_eq(openai.get("x-api-key"), None)
   assert_eq(openai.get("anthropic-version"), None)
-  let openai_no_key = request_headers(OpenaiCompletions, "")
+  let openai_no_key = request_headers(OpenaiCompletions, "", Map([]))
   assert_eq(openai_no_key.get("Authorization"), None)
 }
 
@@ -1950,6 +1961,7 @@ fn anthropic_resolved(
         requires_tool_result_name: false,
         force_adaptive_thinking: force_adaptive,
       },
+      headers: Map([]),
     },
     api_key: "k",
     thinking_level,
@@ -2533,4 +2545,387 @@ test "anthropic 摘要请求体：system、单 user、无 thinking、max_tokens=
   let messages = anthropic_messages(body)
   assert_eq(messages.length(), 1)
   assert_eq(jfield(messages[0], "role"), Some(Json::string("user")))
+}
+
+///|
+test "anthropic-messages：模型级 api 覆盖 provider 级，resolve 带出协议" {
+  let config = test_config(
+    "{\"providers\":{\"magpie\":{\"baseUrl\":\"http://gw/v1\",\"api\":\"openai-completions\"," +
+    "\"apiKey\":\"k\",\"models\":[{\"id\":\"kongming/m\",\"api\":\"anthropic-messages\"," +
+    "\"baseUrl\":\"http://gw\",\"reasoning\":true,\"maxTokens\":128000}]}}}",
+    "{}", "{}",
+  )
+  let resolved = config.resolve(provider="magpie", model="kongming/m")
+  assert_eq(resolved.protocol, AnthropicMessages)
+  assert_eq(resolved.api, "anthropic-messages")
+  // 模型级 baseUrl 无 /v1（pi 的 SDK 自己拼 /v1/messages）。
+  assert_eq(resolved.base_url, "http://gw")
+  assert_eq(resolved.model.max_tokens, Some(128000))
+}
+
+///|
+test "内置 anthropic：ANTHROPIC_API_KEY + api.anthropic.com；未知模型按 anthropic 协议发" {
+  let env : Map[String, String] = Map([])
+  env["ANTHROPIC_API_KEY"] = "env-key"
+  let config : PiConfig = {
+    providers: [],
+    default_provider: None,
+    default_model: None,
+    default_thinking_level: "off",
+    default_tools: None,
+    compaction: @compact.default_settings(),
+    auth: Map([]),
+    env,
+    agent_dir: "/tmp/pi",
+    diagnostics: [],
+  }
+  let resolved = config.resolve(provider="anthropic", model="claude-sonnet-4-7")
+  assert_eq(resolved.base_url, "https://api.anthropic.com")
+  assert_eq(resolved.api_key, "env-key")
+  assert_eq(resolved.protocol, AnthropicMessages)
+  assert_eq(resolved.api, "anthropic-messages")
+}
+
+///|
+test "--list-models：模型级 api 差异标注；内置提示含 anthropic" {
+  let config = test_config(
+    "{\"providers\":{\"magpie\":{\"baseUrl\":\"http://gw/v1\",\"api\":\"openai-completions\"," +
+    "\"models\":[{\"id\":\"a\",\"api\":\"anthropic-messages\"},{\"id\":\"b\"}]}}}",
+    "{}", "{}",
+  )
+  let text = config.describe_models()
+  assert_true(text.contains("  api=anthropic-messages"))
+  // 与 provider 相同的模型不标注（行以 (b) 收尾，无 api= 后缀）。
+  assert_true(text.contains("\n  - b  (b)"))
+  let empty : PiConfig = {
+    providers: [],
+    default_provider: None,
+    default_model: None,
+    default_thinking_level: "off",
+    default_tools: None,
+    compaction: @compact.default_settings(),
+    auth: Map([]),
+    env: Map([]),
+    agent_dir: "/tmp/pi",
+    diagnostics: [],
+  }
+  assert_true(empty.describe_models().contains("anthropic"))
+}
+
+///|
+test "anthropic SSE：完整流回放（网关 p2 帧原文内嵌）" {
+  let body =
+    #|event: message_start
+    #|data: {"type":"message_start","message":{"id":"a2dcac12-d40a-45d0-a612-54c1a29f9040","type":"message","role":"assistant","model":"kongming/deepseek-flash-official","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":274,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"service_tier":"standard"}}}
+    #|
+    #|
+    #|event: content_block_start
+    #|data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_00_RAy1Ka5YiBcbbObvytIF5639","name":"bash","input":{}}}
+    #|
+    #|
+    #|event: ping
+    #|data: {"type":"ping"}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\""}}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"command"}}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\""}}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":": \""}}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"echo"}}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" hello"}}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\""}}
+    #|
+    #|
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"}"}}
+    #|
+    #|
+    #|event: content_block_stop
+    #|data: {"type":"content_block_stop","index":0}
+    #|
+    #|
+    #|event: message_delta
+    #|data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":274,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":37,"service_tier":"standard","output_tokens_details":{"thinking_tokens":0,"safety_tokens":0}}}
+    #|
+    #|
+    #|event: message_stop
+    #|data: {"type":"message_stop"}
+  let accumulator = StreamAccumulator::new()
+  for line in body.split("\n") {
+    let _ = accumulator.apply_protocol_line(AnthropicMessages, line.to_string())
+  }
+  // 无 text / thinking 块；tool_use 经 input_json_delta 四片拼出。
+  assert_eq(accumulator.text(), "")
+  assert_eq(accumulator.thinking(), "")
+  assert_true(accumulator.done)
+  assert_true(!accumulator.is_truncated())
+  let calls = accumulator.tool_calls()
+  assert_true(calls.length() == 1)
+  assert_eq(calls[0].id, "call_00_RAy1Ka5YiBcbbObvytIF5639")
+  assert_eq(calls[0].name, "bash")
+  assert_eq(calls[0].arguments, "{\"command\": \"echo hello\"}")
+  // usage：start 记 input，delta 记 output（终值覆盖）。
+  match accumulator.usage {
+    Some(usage) => {
+      assert_eq(usage.prompt_tokens, 274)
+      assert_eq(usage.completion_tokens, 37)
+    }
+    None => abort("usage missing")
+  }
+  let part = accumulator.to_assistant_part(anthropic_resolved(thinking_level="off").model)
+  assert_eq(part.stop_reason, "toolUse")
+}
+
+///|
+test "anthropic SSE：ping / event 行 / 空行 / 无 event 行 / CRLF 全部容忍" {
+  let accumulator = StreamAccumulator::new()
+  assert_eq(accumulator.apply_protocol_line(AnthropicMessages, "event: ping").delta, DeltaNone)
+  assert_eq(accumulator.apply_protocol_line(AnthropicMessages, "").delta, DeltaNone)
+  assert_eq(accumulator.apply_protocol_line(AnthropicMessages, ": comment").delta, DeltaNone)
+  assert_eq(
+    accumulator.apply_protocol_line(AnthropicMessages, "data: {\"type\":\"ping\"}").delta,
+    DeltaNone,
+  )
+  // 无 event: 行，只有 data:；CRLF 行尾由 trim 剥掉。
+  assert_eq(
+    accumulator.apply_protocol_line(
+      AnthropicMessages,
+      "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}\r",
+    ).delta,
+    DeltaContent("你好"),
+  )
+  assert_eq(accumulator.text(), "你好")
+}
+
+///|
+test "anthropic SSE：error 事件 → kind 对照表，文案带 type 与 message" {
+  let kinds : Array[(String, @common.LlmErrorKind)] = [
+    ("overloaded_error", @common.Network),
+    ("api_error", @common.Network),
+    ("rate_limit_error", @common.Network),
+    ("timeout_error", @common.Timeout),
+    ("authentication_error", @common.Auth),
+    ("permission_error", @common.Auth),
+    ("invalid_request_error", @common.Model),
+  ]
+  for pair in kinds {
+    let (error_type, kind) = pair
+    let accumulator = StreamAccumulator::new()
+    let line = "data: {\"type\":\"error\",\"error\":{\"type\":\"" +
+      error_type +
+      "\",\"message\":\"prompt is too long\"}}"
+    assert_eq(
+      accumulator.apply_protocol_line(AnthropicMessages, line).delta,
+      DeltaError("stream error: " + error_type + ": prompt is too long", kind),
+    )
+  }
+  // 缺 error 对象 / 缺 type：忽略。
+  let accumulator = StreamAccumulator::new()
+  assert_eq(
+    accumulator.apply_protocol_line(AnthropicMessages, "data: {\"type\":\"error\"}").delta,
+    DeltaNone,
+  )
+}
+
+///|
+test "anthropic SSE：redacted_thinking / server_tool_use / 未知块与 signature_delta 忽略" {
+  let accumulator = StreamAccumulator::new()
+  let lines : Array[String] = [
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"xx\"}}",
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"t\",\"name\":\"web_search\"}}",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\"}}",
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"mystery_block\"}}",
+  ]
+  for line in lines {
+    assert_eq(accumulator.apply_protocol_line(AnthropicMessages, line).delta, DeltaNone)
+  }
+  assert_true(accumulator.thinking().is_empty())
+  assert_true(accumulator.tool_calls().is_empty())
+  assert_true(accumulator.text().is_empty())
+}
+
+///|
+test "anthropic SSE：message_delta.usage 非 null 替换、null 保留 start 初值" {
+  // input 缺失 → 保留 start 的 input。
+  let accumulator = StreamAccumulator::new()
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}",
+  )
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":32}}",
+  )
+  match accumulator.usage {
+    Some(usage) => {
+      assert_eq(usage.prompt_tokens, 3)
+      assert_eq(usage.completion_tokens, 32)
+    }
+    None => abort("usage missing")
+  }
+  // p15 的 3→13：有值即替换。
+  let replaced = StreamAccumulator::new()
+  let _ = replaced.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}",
+  )
+  let _ = replaced.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":13,\"output_tokens\":32}}",
+  )
+  match replaced.usage {
+    Some(usage) => assert_eq(usage.prompt_tokens, 13)
+    None => abort("usage missing")
+  }
+}
+
+///|
+test "anthropic SSE：stop_reason 矩阵七值" {
+  // Finish 事件只累积不透明 → 增量为 DeltaNone，终值看 finish_reason。
+  let stops : Array[(String, String)] = [
+    ("end_turn", "stop"),
+    ("stop_sequence", "stop"),
+    ("pause_turn", "stop"),
+    ("max_tokens", "length"),
+    ("tool_use", "toolUse"),
+    ("something_new", "stop"),
+  ]
+  for pair in stops {
+    let (reason, expected) = pair
+    let accumulator = StreamAccumulator::new()
+    let line = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
+      reason +
+      "\"},\"usage\":{\"output_tokens\":1}}"
+    assert_eq(
+      accumulator.apply_protocol_line(AnthropicMessages, line).delta,
+      DeltaNone,
+    )
+    assert_eq(accumulator.finish_reason, Some(expected))
+  }
+  // refusal 的 stop_details.explanation 并入文案。
+  let accumulator = StreamAccumulator::new()
+  let line = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"nope\"}},\"usage\":{}}"
+  assert_eq(
+    accumulator.apply_protocol_line(AnthropicMessages, line).delta,
+    DeltaError("model refused: nope", @common.Model),
+  )
+}
+
+///|
+test "anthropic SSE：截断口径与 openai 一致（有内容即不截断）" {
+  // 只有 message_start → 截断（无内容无 finish 无 done）。
+  let only_start = StreamAccumulator::new()
+  let _ = only_start.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}",
+  )
+  assert_true(only_start.is_truncated())
+  // 有内容无 message_stop → 不截断、finish None（与 openai 同口径）。
+  let with_text = StreamAccumulator::new()
+  let _ = with_text.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"半截\"}}",
+  )
+  assert_true(!with_text.is_truncated())
+  assert_true(with_text.finish_reason is None)
+  assert_true(!with_text.done)
+}
+
+///|
+test "anthropic usage 映射：cache 计入 input；thinking_tokens → reasoning；cost 公式" {
+  let accumulator = StreamAccumulator::new()
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":0}}}",
+  )
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":50,\"output_tokens_details\":{\"thinking_tokens\":20}}}",
+  )
+  let costed = anthropic_resolved(thinking_level="off")
+  let model : PiModelInfo = { ..costed.model, cost_input: 3.0, cost_output: 4.0 }
+  let part = accumulator.to_assistant_part(model)
+  match part.usage {
+    Some(usage) => {
+      // input + cache_creation + cache_read 全算进 input。
+      assert_eq(usage.input_tokens, 115)
+      assert_eq(usage.output_tokens, 50)
+      assert_eq(usage.total_tokens, 165)
+      // cost = (115*3.0 + 50*4.0) / 1e6。
+      assert_eq(usage.cost_total, (115.0 * 3.0 + 50.0 * 4.0) / 1000000.0)
+    }
+    None => abort("usage missing")
+  }
+  // reasoning 记录 thinking_tokens（usage_of 不透传进 @message.Usage，
+  // reasoning_ratio 可用）。
+  match accumulator.usage {
+    Some(usage) => assert_eq(usage.reasoning_tokens, 20)
+    None => abort("usage missing")
+  }
+}
+
+///|
+test "anthropic 中断：thinking + 半截 text 保留，未完成的 tool_use 剥掉" {
+  let accumulator = StreamAccumulator::new()
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"想\"}}",
+  )
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"半句\"}}",
+  )
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"bash\",\"input\":{}}}",
+  )
+  let _ = accumulator.apply_protocol_line(
+    AnthropicMessages,
+    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"co\"}}",
+  )
+  let part = aborted_part(accumulator, anthropic_resolved(thinking_level="off").model).unwrap()
+  assert_eq(part.stop_reason, "aborted")
+  assert_eq(part.content.length(), 2)
+  for block in part.content {
+    match block {
+      @message.ToolCallBlock(_) =>
+        abort("half-written tool call must not enter messages")
+      _ => ()
+    }
+  }
+}
+
+///|
+test "anthropic 与服务端桥互测：桥帧格式喂客户端解码器" {
+  // cmd/pi-moon/webpage_stream.mbt 的 bridge_frame 产 "event: …\ndata: …\n\n"；
+  // 桥产出的帧喂给解码器要得到同样的内核增量（#40 方向互补）。
+  let frame =
+    #|event: content_block_delta
+    #|data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"桥"}}
+    #|
+  let accumulator = StreamAccumulator::new()
+  for line in frame.split("\n") {
+    let _ = accumulator.apply_protocol_line(AnthropicMessages, line.to_string())
+  }
+  assert_eq(accumulator.text(), "桥")
 }
