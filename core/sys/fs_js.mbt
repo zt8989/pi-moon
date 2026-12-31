@@ -75,8 +75,11 @@ extern "js" fn js_readdir(path : String, include_hidden : Bool) -> Array[String]
   #| (path, include_hidden) => {
   #|   try {
   #|     const names = require('node:fs').readdirSync(path).map(String)
-  #|     return include_hidden ? names : names.filter((n) => !n.startsWith('.'))
-  #|   } catch (e) { globalThis.__pi_moon_error = String((e && e.message) || e); return [] }
+  #|     const picked = include_hidden ? names : names.filter((n) => !n.startsWith('.'))
+  #|     // MoonBit 的 Array 在 js 后端是 { buf, len } 包装对象：返回裸 JS 数组
+  #|     // 会让 MoonBit 侧读到 undefined（#68 的同一类 FFI 口径问题）。
+  #|     return { buf: picked, len: picked.length }
+  #|   } catch (e) { globalThis.__pi_moon_error = String((e && e.message) || e); return { buf: [], len: 0 } }
   #| }
 
 ///|

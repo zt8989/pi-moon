@@ -30,5 +30,7 @@ import {
 options(
   targets: {
     "tools_wbtest.mbt": [ "native" ],
+    // #68 回归：grep / find 经 run_capture 跨 FFI，只在 js 有此问题。
+    "tools_js_wbtest.mbt": [ "js" ],
   },
 )

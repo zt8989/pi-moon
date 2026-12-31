@@ -23,15 +23,20 @@ extern "js" fn js_spawn(
   pipe : JsPipe,
   stdin_slot : JsPipe,
   program : String,
-  args : Array[String],
+  args_json : String,
   extra_env : String,
   cwd : String,
 ) -> String =
-  #| (pipe, stdinSlot, program, args, extra_env, cwd) => {
+  #| (pipe, stdinSlot, program, argsJson, extraEnv, cwd) => {
   #|   try {
+  #|     // MoonBit 的 Array 在 js 后端是 { buf, len } 包装对象，不能直接给 node 的
+  #|     // spawn（会被当成空参数列表 → bash 交互模式等 stdin → 工具无限挂死，
+  #|     // #68）。args 跨 FFI 用 JSON 字符串，在这里还原成真数组。
+  #|     const args = JSON.parse(argsJson)
+  #|     if (!Array.isArray(args)) { throw new Error('args_json is not an array') }
   #|     const { spawn } = require('node:child_process')
   #|     const env = Object.assign({}, process.env,
-  #|       extra_env ? JSON.parse(extra_env) : {})
+  #|       extraEnv ? JSON.parse(extraEnv) : {})
   #|     const child = spawn(program, args, {
   #|       cwd: cwd && cwd.length > 0 ? cwd : process.cwd(),
   #|       env,
@@ -99,17 +104,24 @@ extern "js" fn js_kill(pipe : JsPipe) -> Unit =
 ///|
 extern "js" fn js_capture(
   program : String,
-  args : Array[String],
+  args_json : String,
   extra_env : String,
   cwd : String,
   timeout_ms : Int,
-) -> @js_async.Promise[Array[String]] =
-  #| (program, args, extra_env, cwd, timeout_ms) => new Promise((resolve) => {
-  #|   const done = (code, out, err) => resolve([String(code), out, err])
+) -> @js_async.Promise[String] =
+  #| (program, argsJson, extraEnv, cwd, timeout_ms) => new Promise((resolve) => {
+  #|   // 结果跨 FFI 也是 JSON 字符串：MoonBit 的 Array 在 js 后端是 { buf, len }
+  #|   // 包装，裸 JS 数组 resolve 回去会让 run_capture 直接 panic（#68 同类
+  #|   // 第三处，评审 d1d3232 M-A）。三元组 [code, out, err] 按 JSON 往返。
+  #|   const done = (code, out, err) =>
+  #|     resolve(JSON.stringify([String(code), out, err]))
   #|   try {
+  #|     // 同 js_spawn：args 跨 FFI 用 JSON 字符串（#68）。
+  #|     const args = JSON.parse(argsJson)
+  #|     if (!Array.isArray(args)) { throw new Error('args_json is not an array') }
   #|     const { spawn } = require('node:child_process')
   #|     const env = Object.assign({}, process.env,
-  #|       extra_env ? JSON.parse(extra_env) : {})
+  #|       extraEnv ? JSON.parse(extraEnv) : {})
   #|     const child = spawn(program, args, {
   #|       cwd: cwd && cwd.length > 0 ? cwd : process.cwd(),
   #|       env,
@@ -151,6 +163,19 @@ fn env_json(extra_env : Map[String, String]) -> String {
     object[key] = Json::string(value)
   }
   Json::object(object).stringify()
+}
+
+///|
+/// 子进程参数跨 FFI 的口径：MoonBit 的 Array 在 js 后端是 `{ buf, len }`
+/// 包装对象，直接给 node 的 `spawn` 会被当成空参数列表（bash 交互模式等
+/// stdin → 工具无限挂死，#68）。所以与 `env_json` 同一套口径：跨 FFI 传
+/// JSON 字符串，js 侧 `JSON.parse` 还原成真数组。
+fn args_json(args : Array[String]) -> String {
+  let items : Array[Json] = []
+  for arg in args {
+    items.push(Json::string(arg))
+  }
+  Json::array(items).stringify()
 }
 
 ///|
@@ -270,7 +295,14 @@ pub async fn[X] spawn(
     Some(stdin) => stdin.pipe
     None => js_pipe_new()
   }
-  let error = js_spawn(pipe.pipe, stdin_slot, program, args, env_json(extra_env), cwd)
+  let error = js_spawn(
+    pipe.pipe,
+    stdin_slot,
+    program,
+    args_json(args),
+    env_json(extra_env),
+    cwd,
+  )
   if !error.is_empty() {
     raise SysError(error)
   }
@@ -298,7 +330,14 @@ pub async fn spawn_session(
 ) -> Session raise SysError {
   let output : OutputPipe = { pipe: js_pipe_new() }
   let stdin : InputPipe = { pipe: js_pipe_new() }
-  let error = js_spawn(output.pipe, stdin.pipe, program, args, env_json(extra_env), cwd)
+  let error = js_spawn(
+    output.pipe,
+    stdin.pipe,
+    program,
+    args_json(args),
+    env_json(extra_env),
+    cwd,
+  )
   if !error.is_empty() {
     raise SysError(error)
   }
@@ -338,15 +377,29 @@ pub async fn run_capture(
     Some(value) => value
     None => 0
   }
-  let result = @js_async.Promise::wait(
-    js_capture(program, args, env_json(Map([])), cwd, timeout),
+  let raw = @js_async.Promise::wait(
+    js_capture(program, args_json(args), env_json(Map([])), cwd, timeout),
   ) catch {
     err => raise SysError(err.to_string())
   }
-  let error = if result.length() > 2 { result[2] } else { "" }
+  // 结果是 JSON 三元组 [code, out, err]（见 js_capture 的注释：裸数组不能
+  // 跨 FFI，#68）。
+  let parsed : Json = @json.parse(raw) catch {
+    _ => raise SysError("run_capture: invalid result payload")
+  }
+  let triple = match parsed {
+    Array(items) => items
+    _ => raise SysError("run_capture: result is not an array")
+  }
+  fn text_at(index : Int) -> String {
+    match triple.get(index) {
+      Some(Json::String(text)) => text
+      _ => ""
+    }
+  }
   {
-    code: parse_int(result[0]),
-    out: if result.length() > 1 { result[1] } else { "" },
-    err: error,
+    code: parse_int(text_at(0)),
+    out: text_at(1),
+    err: text_at(2),
   }
 }

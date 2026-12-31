@@ -1648,3 +1648,165 @@ fn last_llm_failure(
   }
   found
 }
+
+// ─── #68：传输层撕裂重组与「畸形数据 + 连接不关」验收 ────────────────────
+
+///|
+/// #68 验收一：抓包语义的字节序列重放。
+///
+/// 真实抓包（/tmp/tap-log.txt）里 HTTP 分块边界把 SSE 行撕在 JSON 值中间
+/// （`:0,"function\r\n800\r\n":{"arguments":" /"}}`）；js 后端 undici 已去
+/// 分块，撕裂落在 body 字节流的任意位置。这里用 @io.pipe 以「任意分段」
+/// 喂入（首段 4096B 正好切在 tool_calls JSON 的 `\"in` 处，其后按 13B 碎片
+/// 喂），读侧走与真实路径同一套 `read_until(\"\\n\")` + `apply_line`——
+/// 断言撕裂行被正确重组、全部事件被应用。
+/// 注意：本用例在 native 验证 `read_until` 的「字节累积到整行」性质
+/// （wbtest 入口 native-only）；js/undici 不撕裂的结论来自 #68 的抓包
+/// 实证而非本用例。
+async test "撕裂字节序列重组重放：分段落在行/JSON 中间也能正确应用（#68）" {
+  // 首行 4000 字符正文（头部 + 行 ≈ 4048B），第二行 tool_calls 分片会在
+  // 4096 边界被切开 —— 复刻抓包的「TCP 分段尺寸跳到 4KB」。
+  let big_content = string_of(4000)
+  let sse =
+    (
+      "data: {\"choices\":[{\"delta\":{\"content\":\"" +
+      big_content +
+      "\"}}]}\n\n" +
+      "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n" +
+      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+      "data: [DONE]\n\n"
+    )
+  // 首段 4096B（切开第二行），其余按 13B 碎片——最恶劣的分段。
+  let bytes = @utf8.encode(sse)
+  let segments : Array[Bytes] = []
+  let mut start = 0
+  segments.push(bytes[0:4096].to_owned())
+  start = 4096
+  while start < bytes.length() {
+    let end = if start + 13 > bytes.length() {
+      bytes.length()
+    } else {
+      start + 13
+    }
+    segments.push(bytes[start:end].to_owned())
+    start = end
+  }
+  let (reader, writer) = @io.pipe()
+  @async.with_task_group() <| group => {
+    group.spawn_bg(async fn() {
+      for segment in segments {
+        writer.write(segment)
+        @async.sleep(1)
+      }
+      writer.close()
+    })
+    // 读侧：与 stream_completion 同一套（read_until 累积到完整行再解析）。
+    // 撕裂本身发生在 read_until 的字节累积里（首段 4096B 切在第二行 JSON
+    // 的 `\"in` 处），对 apply_line 不可见 —— 这正是「字节累积到完整行再
+    // 解析」要保证的性质。
+    let acc = StreamAccumulator::new()
+    while !acc.done {
+      let line = reader.read_until("\n")
+      match line {
+        Some(text) => {
+          let _ = acc.apply_line(text)
+        }
+        None => break
+      }
+    }
+    // 撕裂确实发生：首段 4096B 只覆盖到第二行 JSON 的前缀，其余是碎片段。
+    assert_true(segments.length() > 10)
+    // 重组结果：正文全量、工具调用参数完整拼接、[DONE] 到位。
+    assert_eq(acc.text(), big_content)
+    let calls = acc.tool_calls()
+    assert_true(calls.length() == 1)
+    assert_true(calls[0].name == "bash")
+    assert_true(calls[0].id == "call_1")
+    assert_eq(calls[0].arguments, "{\"command\":\"ls\"}")
+    assert_true(acc.done)
+    assert_true(!acc.is_truncated())
+  }
+}
+
+///|
+/// #68 验收二：流中途出现畸形 data 行、socket 保持打开（还会继续送心跳
+/// 注释）——修前这种组合让回合循环无限等；修后畸形行不算进度（不续命），
+/// idle 截止点照常到点，秒级走报错路径。
+async test "畸形数据后 socket 不关：秒级报错不挂起（#68）" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let done : @ref.Ref[Bool] = @ref.Ref(false)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{\"content\":\"first \"}}]}\n\n",
+        )
+        // 畸形 JSON：解析失败归 Ignore，不算进度、不报错。
+        conn.write_string("data: {broken\n\n")
+        conn.flush()
+        // socket 保持打开 + 心跳保活（|#62 场景叠加）。
+        while !(done.val) {
+          @async.sleep(50)
+          conn.write_string(": ping\n\n")
+          conn.flush()
+        }
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let state = stream_test_state()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action), }
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 600,
+    }
+    let started = @async.now()
+    // 外层硬超时：这条路径若回归成无限等，测试必然红而不是挂死（M3 口径）。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        stream_completion(resolved, state, options, noop_hooks(), dispatch)
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    done.val = true
+    assert_true(finished)
+    assert_true(elapsed < 1500)
+    let failure = last_llm_failure(actions)
+    assert_true(failure is Some(_))
+    let (kind, cause, error) = failure.unwrap()
+    assert_true(kind == @common.Timeout)
+    assert_true(cause == Some(@common.CauseTimeout))
+    assert_true(error.contains("空闲超时：0.6s"))
+    // 首个正常 delta 照常进过环（畸形数据不打断已收下的内容）。
+    let mut got_delta = false
+    for action in actions {
+      match action {
+        @action.LlmDelta(_) => got_delta = true
+        _ => ()
+      }
+    }
+    assert_true(got_delta)
+  }
+}
+
+///|
+fn string_of(n : Int) -> String {
+  let builder = StringBuilder()
+  for _ in 0..<n {
+    builder.write_string("a")
+  }
+  builder.to_string()
+}

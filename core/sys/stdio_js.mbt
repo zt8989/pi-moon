@@ -21,6 +21,8 @@ extern "js" fn js_stdin_all() -> String =
 ///|
 extern "js" fn js_stdin_until(delim : String) -> String? =
   #| (delim) => {
+  #|   // 注意：MoonBit js 后端的 None 是 undefined 不是 null（返回 null 会被
+  #|   // 当成 Some）。EOF / 错误都必须 return undefined。
   #|   const fs = require('node:fs')
   #|   const state = globalThis
   #|   if (typeof state.__pi_moon_stdin === 'undefined') {
@@ -39,10 +41,10 @@ extern "js" fn js_stdin_until(delim : String) -> String? =
   #|     catch (e) {
   #|       if (e && e.code === 'EAGAIN') { continue }
   #|       if (e && e.code === 'EOF') { read = 0 }
-  #|       else { globalThis.__pi_moon_error = String((e && e.message) || e); return null }
+  #|       else { globalThis.__pi_moon_error = String((e && e.message) || e); return undefined }
   #|     }
   #|     if (read === 0) {
-  #|       if (state.__pi_moon_stdin.length === 0) { return null }
+  #|       if (state.__pi_moon_stdin.length === 0) { return undefined }
   #|       const rest = state.__pi_moon_stdin
   #|       state.__pi_moon_stdin = ''
   #|       return rest

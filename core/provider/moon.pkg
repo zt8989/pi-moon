@@ -32,6 +32,8 @@ import {
   "moonbitlang/async/fs",
   "moonbitlang/async/http",
   "moonbitlang/async/socket",
+  "moonbitlang/async/io",
+  "moonbitlang/core/encoding/utf8",
 } for "wbtest"
 
 // 提供方测试会真起 socket / 读落盘配置，只在 native 上跑。
