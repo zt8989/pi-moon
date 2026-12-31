@@ -59,8 +59,8 @@ export const PiToolCard = memo(function PiToolCard({
   const preview = toLine(text)
   const detail = args.trim() !== '' || text.trim() !== ''
   const previewText = wip
-    ? preview || t('groupTitleToolRun')
-    : preview || (failed ? t(interrupted ? 'piToolStopped' : 'piToolFailed') : '')
+    ? preview || t('piToolRunning')
+    : preview || (failed ? t(interrupted ? 'piToolInterrupted' : 'piToolFailed') : '')
   return (
     <div className={clsx(styles.card, failed && styles.failed)}>
       <div
@@ -99,7 +99,7 @@ export const PiToolCard = memo(function PiToolCard({
           ) : null}
           {text.trim() ? (
             <div className={styles.section}>
-              <span className={styles.sectionLabel}>{t('piToolResult')}</span>
+              <span className={styles.sectionLabel}>{t('piToolOutput')}</span>
               <pre className={styles.sectionText}>{text}</pre>
             </div>
           ) : null}

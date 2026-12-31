@@ -141,19 +141,18 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
     case 'tool_use':
       // 不展示客户端工具内容；交给回复归并层关闭这条回复的续写能力。
       break
-    case 'pi_tool': {
-      if (!isString(value.name)) {
+    case 'pi_tool':
+      // pi-moon 内核工具卡片：字段不全的块整块丢弃（不过度宽容），不影响后续正文。
+      if (
+        !isString(value.id) ||
+        !isString(value.name) ||
+        !isString(value.args) ||
+        !isString(value.text) ||
+        !['wip', 'ok', 'error'].includes(value.status as string)
+      ) {
         return null
       }
-      return {
-        ...value,
-        type: 'pi_tool',
-        name: value.name,
-        args: isString(value.args) ? value.args : '',
-        status: value.status === 'ok' || value.status === 'error' ? value.status : 'wip',
-        text: isString(value.text) ? value.text : '',
-      } as OutputBlockStart
-    }
+      break
     default:
       return null
   }
@@ -174,11 +173,17 @@ const readDelta = (value: unknown): ContentBlockDelta | null => {
     case 'citations_delta':
       return isCitation(value.citation) ? (value as ContentBlockDelta) : null
     case 'pi_tool_delta': {
+      // pi-moon 扩展：text 是进度 / 结果摘录（整体替换），status 是卡片状态（缺省 = 还在跑）。
+      // status 不是三态、text 不是字符串、或两个字段都没有时整帧丢弃。
       const status =
         value.status === 'wip' || value.status === 'ok' || value.status === 'error'
           ? value.status
           : undefined
-      if (!isOptionalString(value.text) || (status === undefined && value.text === undefined)) {
+      if (
+        (value.status !== undefined && status === undefined) ||
+        (value.text !== undefined && !isString(value.text)) ||
+        (status === undefined && value.text === undefined)
+      ) {
         return null
       }
       return {

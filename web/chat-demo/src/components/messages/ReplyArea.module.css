@@ -314,3 +314,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* pi-moon 内核工具卡片的外层：左侧接时间线竖线（withLine），卡片缩进对齐其它步骤 */
+.piToolStep {
+  position: relative;
+  padding: 4px 0 4px 22px;
+}

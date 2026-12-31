@@ -164,13 +164,15 @@ const StepItem = ({
       return <ReadLinkRow step={step} isLast={isLast} />
     case 'pi_tool':
       return (
-        <PiToolCard
-          name={step.name}
-          args={step.args}
-          status={step.status}
-          text={step.text}
-          interrupted={step.status === 'failed' && !streaming && message.status === 'stopped'}
-        />
+        <div className={clsx(styles.piToolStep, !isLast && styles.withLine)}>
+          <PiToolCard
+            name={step.name}
+            args={step.args}
+            status={step.status}
+            text={step.text}
+            interrupted={step.interrupted}
+          />
+        </div>
       )
     default:
       return null

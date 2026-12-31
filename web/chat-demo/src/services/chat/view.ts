@@ -7,7 +7,7 @@ import type {
   WebSearchResult,
   WebSearchToolResultBlock,
 } from '../api/types.js'
-import type { AssistantMessage, ThinkingPart } from './types.js'
+import type { AssistantMessage, PiToolStatus, ThinkingPart } from './types.js'
 
 /**
  * 由回复的内容块推导界面需要的结构：思考与工具步骤的时间线、带引用角标的正文、可引用的来源列表。
@@ -62,13 +62,15 @@ export type FindStep = {
 
 export type ReadLinkStep = { type: 'read_link'; links: PageItem[] }
 
-/** pi-moon 工具卡片：内核工具调用的独立步骤（区别于 deepseek 的搜索卡片） */
+/** pi-moon 工具卡片：一个 pi_tool 块一张卡片 */
 export type PiToolStep = {
   type: 'pi_tool'
   key: string
   name: string
   args: string
   status: ToolStatus
+  /** 流已收尾但工具没给结果：按中断呈现，与失败区分 */
+  interrupted: boolean
   text: string
 }
 
@@ -121,6 +123,20 @@ const getStatus = (
 
 const mergeStatus = (statuses: ToolStatus[]): ToolStatus =>
   statuses.includes('wip') ? 'wip' : statuses.every((s) => s === 'failed') ? 'failed' : 'done'
+
+/** 内核工具块的状态：流结束后仍是 wip 的按中断失败呈现 */
+const getPiToolStatus = (
+  status: PiToolStatus,
+  streaming: boolean
+): { status: ToolStatus; interrupted: boolean } => {
+  if (status === 'ok') {
+    return { status: 'done', interrupted: false }
+  }
+  if (status === 'error') {
+    return { status: 'failed', interrupted: false }
+  }
+  return streaming ? { status: 'wip', interrupted: false } : { status: 'failed', interrupted: true }
+}
 
 /** 来源登记：同一 URL 只编号一次，编号按首次出现的顺序 */
 class SourceRegistry {
@@ -272,20 +288,13 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
     }
     if (block.type === 'pi_tool') {
       flushPreamble()
-      // 未收到结果流就结束（停止 / 刷新）：执行中块按失败显示，与搜索卡片同口径。
-      const status: ToolStatus =
-        block.status === 'ok'
-          ? 'done'
-          : block.status === 'wip' && streaming
-            ? 'wip'
-            : 'failed'
       steps.push({
         type: 'pi_tool',
-        key: `pi-tool-${index}`,
+        key: `pi_tool-${index}`,
         name: block.name,
         args: block.args,
-        status,
         text: block.text,
+        ...getPiToolStatus(block.status, streaming),
       })
       return
     }

@@ -126,16 +126,19 @@ export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: 
 export type PiToolStatus = 'wip' | 'ok' | 'error'
 
 /**
- * pi-moon 工具卡片块：content_block_start 原子下发工具名与参数原文，status=wip；
- * 进度与结果随后续 pi_tool_delta 更新。区别于 deepseek 专属的 server_tool_use 搜索块。
+ * pi-moon 工具卡片块（issue #41）：content_block_start 原子下发工具调用 id、工具名与
+ * 参数原文（status=wip）；进度与结果随后续 pi_tool_delta 更新。区别于 deepseek 专属的
+ * server_tool_use 搜索块，属于 pi-moon 扩展类型。
  */
 export type PiToolBlock = {
   type: 'pi_tool'
+  /** 内核工具调用 id，用于把进度与结果对回同一张卡片 */
+  id: string
   name: string
   /** 调用参数原文（JSON 字符串，服务端截断摘录） */
   args: string
   status: PiToolStatus
-  /** 进度 / 结果摘录 */
+  /** 进度快照 / 结果摘录（服务端截断） */
   text: string
 }
 
@@ -231,7 +234,7 @@ export type ContentBlockDelta =
   | { type: 'signature_delta'; signature: string }
   | { type: 'citations_delta'; citation: TextCitation }
   | { type: 'input_json_delta'; partial_json: string }
-  /** pi-moon 工具卡片：text 是当前完整的摘录（整段替换，不是增量），status 缺省时保持原状态 */
+  /** pi-moon 扩展：pi_tool 块的进度 / 结果摘录（text 整体替换）与状态（缺省 = 还在跑） */
   | { type: 'pi_tool_delta'; status?: PiToolStatus; text?: string }
 
 /** 流式事件：SSE 的 event 名与 JSON 的 type 相同，以 message_stop 结束，不发送 [DONE] */

@@ -12,10 +12,11 @@
 //   LlmThinking(delta)   → content_block_delta(thinking_delta)
 //   LlmStarted           → （正文块开始）content_block_start(text) + thinking 块关闭
 //   LlmDelta(text)       → content_block_delta(text_delta)
-//   ToolStart            → content_block_start(pi_tool)：name / args 摘要，status=wip
-//   ToolProgress         → content_block_delta(pi_tool_delta)：status=wip + 输出摘录
-//   ToolResult           → content_block_delta(pi_tool_delta)：status=ok|error + 结果摘录
-//                          + content_block_stop（工具卡片块独立于正文，不再拼正文文本行）
+//   ToolStart            → content_block_start(pi_tool)：工具卡片（id / name / args 摘要），
+//                          thinking / 正文先收口；卡片独立成块，不再拼正文文本行
+//   ToolProgress         → content_block_delta(pi_tool_delta)：进度摘录整体替换卡片文本
+//   ToolResult           → content_block_delta(pi_tool_delta)：结果摘录 + status(ok|error)
+//                          + content_block_stop（没有 ToolStart 的结果也补开一张卡片）
 //   LlmDone              → （一段结束的收口，见 stream_one）
 //   LlmFailed/Giveup     → error 帧 + message_stop（页面按错误提示处理）
 //   TurnEnd              → message_delta(stop_reason=end_turn) + message_stop
@@ -34,38 +35,76 @@ struct Bridge {
   mut thinking_open : Bool
   /// 正文块是否已开。
   mut text_open : Bool
-  /// 工具卡片块是否已开。
-  mut tool_open : Bool
-  /// 当前工具卡片对应的 tool_call_id：进度 / 结果按它认领，别的调用的不串卡。
-  mut tool_call_id : String
+  /// 还没收到结果的工具卡片：工具调用 id → 该块的 index（并发工具各自一卡）。
+  tools : Map[String, Int]
   /// 出错收尾时给页面的错误文案。
   mut error_text : String?
 }
 
 ///|
-/// 工具卡片里参数原文的摘录上限（字符数）。
-let pi_tool_args_limit : Int = 500
+/// 工具卡片里参数原文的摘录上限（字符数）：只留头部（命令 / 路径通常在开头）。
+let pi_tool_args_limit : Int = 400
 
 ///|
-/// 工具卡片里进度 / 结果摘录的上限（字符数）。
-let pi_tool_text_limit : Int = 2000
+/// 工具卡片里进度 / 结果摘录的上限（字符数）：只留尾部（bash 的报错通常在末尾）。
+let pi_tool_output_limit : Int = 2000
 
 ///|
-/// 按上限截断摘录；超长加省略号。
-fn pi_tool_excerpt(text : String, limit : Int) -> String {
-  if text.length() > limit {
-    text[:limit].to_owned() + "…"
-  } else {
-    text
+/// 工具参数摘要：超长只留头部（400 个字符），尾部补省略号。
+/// 按字符迭代计数，不劈开代理对（emoji 占 2 个 UTF-16 单元）。
+fn bridge_args_excerpt(text : String) -> String {
+  let buf = StringBuilder()
+  let mut count = 0
+  let mut cut = false
+  for ch in text {
+    if count >= pi_tool_args_limit {
+      cut = true
+      break
+    }
+    buf.write_char(ch)
+    count = count + 1
   }
+  if cut {
+    buf.write_char('…')
+  }
+  buf.to_string()
 }
 
 ///|
-/// 工具卡片块的 content_block_start 载荷（原子下发 name / args，status=wip）。
-fn bridge_tool_start_json(index : Int, name : String, args : String) -> String {
+/// 工具输出摘录：超长只留尾部（2000 个字符，命令输出越靠后越有用），前面补省略号。
+/// 进度快照与结果都过它，卡片文本因此有上限；按字符切，不劈代理对。
+fn bridge_output_excerpt(text : String) -> String {
+  // length() 是 UTF-16 单元数，恒 ≥ 字符数：小文本直接返回，不走两遍扫描。
+  if text.length() <= pi_tool_output_limit {
+    return text
+  }
+  let mut total = 0
+  for _ in text {
+    total = total + 1
+  }
+  if total <= pi_tool_output_limit {
+    return text
+  }
+  let buf = StringBuilder()
+  buf.write_char('…')
+  let mut index = 0
+  for ch in text {
+    if index >= total - pi_tool_output_limit {
+      buf.write_char(ch)
+    }
+    index = index + 1
+  }
+  buf.to_string()
+}
+
+///|
+/// 工具卡片块的 content_block_start 载荷（原子下发 id / name / args，status=wip）。
+fn bridge_tool_start_json(index : Int, id : String, name : String, args : String) -> String {
   "{\"type\":\"content_block_start\",\"index\":" +
   index.to_string() +
-  ",\"content_block\":{\"type\":\"pi_tool\",\"name\":" +
+  ",\"content_block\":{\"type\":\"pi_tool\",\"id\":" +
+  bridge_q(id) +
+  ",\"name\":" +
   bridge_q(name) +
   ",\"args\":" +
   bridge_q(args) +
@@ -86,6 +125,107 @@ fn bridge_tool_delta_json(index : Int, status : String, text : String) -> String
 }
 
 ///|
+/// 工具卡片块的 content_block_stop 载荷。
+fn bridge_tool_stop_json(index : Int) -> String {
+  "{\"type\":\"content_block_stop\",\"index\":" + index.to_string() + "}"
+}
+
+///|
+/// 工具事件 → pi_tool 块的 SSE 帧。纯状态机，不含 socket：单测直接拿它验帧序列。
+///
+/// `open` 是「还没出结果的卡片：tool_call_id → 块 index」，就地更新；
+/// 返回 (新块序号, 帧列表)。按 id 寻址，并发工具各占一个 index、各自开闭；
+/// 没有 ToolStart 的结果（中断批次时内核给剩余调用补的失败结果）也补开一张卡片。
+fn pi_tool_event_frames(
+  block_index : Int,
+  open : Map[String, Int],
+  action : @action.AgentAction,
+) -> (Int, Array[(String, String)]) {
+  let frames : Array[(String, String)] = []
+  match action {
+    @action.ToolStart(call) => {
+      let index = block_index + 1
+      open.set(call.id, index)
+      frames.push(
+        (
+          "content_block_start",
+          bridge_tool_start_json(
+            index,
+            call.id,
+            call.name,
+            bridge_args_excerpt(call.arguments),
+          ),
+        ),
+      )
+      (index, frames)
+    }
+    @action.ToolProgress(data) => {
+      // 进度是「当前全文的尾部截断」快照：整体替换卡片文本，不做追加。
+      match open.get(data.tool_call_id) {
+        Some(index) => {
+          let text = @message.contents_text(data.content)
+          if !text.is_empty() {
+            frames.push(
+              (
+                "content_block_delta",
+                bridge_tool_delta_json(index, "wip", bridge_output_excerpt(text)),
+              ),
+            )
+          }
+        }
+        None => ()
+      }
+      (block_index, frames)
+    }
+    @action.ToolResult(result) => {
+      let (next_index, index) = match open.remove_and_get(result.tool_call_id) {
+        Some(index) => (block_index, index)
+        None => {
+          // 没有对应 ToolStart：补开一张卡片（参数为空），再走同一条收口路径。
+          let index = block_index + 1
+          frames.push(
+            (
+              "content_block_start",
+              bridge_tool_start_json(index, result.tool_call_id, result.tool_name, ""),
+            ),
+          )
+          (index, index)
+        }
+      }
+      frames.push(
+        (
+          "content_block_delta",
+          bridge_tool_delta_json(
+            index,
+            if result.is_error {
+              "error"
+            } else {
+              "ok"
+            },
+            bridge_output_excerpt(@message.contents_text(result.content)),
+          ),
+        ),
+      )
+      frames.push(("content_block_stop", bridge_tool_stop_json(index)))
+      (next_index, frames)
+    }
+    _ => (block_index, frames)
+  }
+}
+
+///|
+/// 收掉还没出结果的工具卡片（批次被中断 / 出错收尾时）：每个开着的 index 一帧 stop。
+/// 页面按「流已结束但卡片还是 wip」呈现为已中断。
+fn pi_tool_close_frames(open : Map[String, Int]) -> Array[(String, String)] {
+  let frames : Array[(String, String)] = []
+  for index in open.values() {
+    frames.push(("content_block_stop", bridge_tool_stop_json(index)))
+  }
+  open.clear()
+  frames
+}
+
+///|
 /// 写一帧 SSE 并 flush。
 async fn bridge_send(self : Bridge, event_type : String, json : String) -> Unit raise {
   self.conn.write_string(bridge_frame(event_type, json))
@@ -98,8 +238,6 @@ async fn bridge_open_thinking(self : Bridge) -> Unit raise {
   if self.thinking_open {
     return
   }
-  // 工具卡片开着先关掉（块按 index 顺序开闭，不叠着开）。
-  bridge_close_tool(self)
   self.block_index = self.block_index + 1
   self.thinking_open = true
   bridge_send(
@@ -133,7 +271,6 @@ async fn bridge_open_text(self : Bridge) -> Unit raise {
   }
   // thinking 开着先关掉（Anthropic 顺序：thinking → text）。
   bridge_close_thinking(self)
-  bridge_close_tool(self)
   self.block_index = self.block_index + 1
   self.text_open = true
   bridge_send(
@@ -175,39 +312,28 @@ async fn bridge_text_delta(self : Bridge, text : String) -> Unit raise {
 }
 
 ///|
-/// 关工具卡片块。
-async fn bridge_close_tool(self : Bridge) -> Unit raise {
-  if !self.tool_open {
-    return
+/// 逐帧写出一批 (event_type, json)。
+async fn bridge_send_frames(
+  self : Bridge,
+  frames : Array[(String, String)],
+) -> Unit raise {
+  for frame in frames {
+    bridge_send(self, frame.0, frame.1)
   }
-  self.tool_open = false
-  self.tool_call_id = ""
-  bridge_send(
-    self,
-    "content_block_stop",
-    "{\"type\":\"content_block_stop\",\"index\":" + self.block_index.to_string() + "}",
-  )
 }
 
 ///|
-/// 开一个工具卡片块（status=wip）：先收掉 thinking / 正文块，工具卡片独立成块，
-/// 不再往正文里拼工具文本行。
-async fn bridge_open_tool(self : Bridge, call : @message.ToolCall) -> Unit raise {
-  bridge_close_thinking(self)
-  bridge_close_text(self)
-  bridge_close_tool(self)
-  self.block_index = self.block_index + 1
-  self.tool_open = true
-  self.tool_call_id = call.id
-  bridge_send(
-    self,
-    "content_block_start",
-    bridge_tool_start_json(
-      self.block_index,
-      call.name,
-      pi_tool_excerpt(call.arguments, pi_tool_args_limit),
-    ),
-  )
+/// 把一个工具 action 落到 SSE 帧上：先拿纯状态机算帧（pi_tool_event_frames），
+/// 开了新卡片（块序号前进）就把 thinking / 正文先收口，再逐帧写出。
+async fn bridge_tool_action(self : Bridge, action : @action.AgentAction) -> Unit raise {
+  let (next_index, frames) = pi_tool_event_frames(self.block_index, self.tools, action)
+  // 关块用的 self.block_index 还是旧值（thinking / 正文块的 index），必须先收口再改序号。
+  if next_index > self.block_index {
+    bridge_close_thinking(self)
+    bridge_close_text(self)
+  }
+  self.block_index = next_index
+  bridge_send_frames(self, frames)
 }
 
 ///|
@@ -232,51 +358,8 @@ async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool rais
       bridge_text_delta(self, fragment)
       false
     }
-    @action.ToolStart(call) => {
-      bridge_open_tool(self, call)
-      false
-    }
-    @action.ToolProgress(data) => {
-      // 只更新本卡片对应的调用；没开卡（工具不存在或已被收掉）静默忽略。
-      if self.tool_open && data.tool_call_id == self.tool_call_id {
-        let text = @message.contents_text(data.content)
-        if !text.is_empty() {
-          bridge_send(
-            self,
-            "content_block_delta",
-            bridge_tool_delta_json(
-              self.block_index,
-              "wip",
-              pi_tool_excerpt(text, pi_tool_text_limit),
-            ),
-          )
-        }
-      }
-      false
-    }
-    @action.ToolResult(result) => {
-      // 没有对应 ToolStart 的结果（中断时剩余调用被补失败结果）也补一张卡片。
-      if !(self.tool_open && result.tool_call_id == self.tool_call_id) {
-        bridge_open_tool(self, {
-          id: result.tool_call_id,
-          name: result.tool_name,
-          arguments: "",
-        })
-      }
-      bridge_send(
-        self,
-        "content_block_delta",
-        bridge_tool_delta_json(
-          self.block_index,
-          if result.is_error {
-            "error"
-          } else {
-            "ok"
-          },
-          pi_tool_excerpt(@message.contents_text(result.content), pi_tool_text_limit),
-        ),
-      )
-      bridge_close_tool(self)
+    @action.ToolStart(_) | @action.ToolProgress(_) | @action.ToolResult(_) => {
+      bridge_tool_action(self, action)
       false
     }
     @action.LlmFailed(data) => {
@@ -288,10 +371,10 @@ async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool rais
       false
     }
     @action.TurnEnd => {
-      // thinking / 正文 / 工具卡片块在这里统一收口。
-      bridge_close_tool(self)
+      // thinking / 正文块在这里收口；还开着（没出结果）的工具卡片也收掉。
       bridge_close_thinking(self)
       bridge_close_text(self)
+      bridge_send_frames(self, pi_tool_close_frames(self.tools))
       true
     }
     _ => false
@@ -509,8 +592,7 @@ async fn bridge_messages(
     block_index: -1,
     thinking_open: false,
     text_open: false,
-    tool_open: false,
-    tool_call_id: "",
+    tools: Map([]),
     error_text: None,
   }
   // message_start：本条目的内核会话 id + 当前（可能已被头切换）模型。
@@ -625,9 +707,9 @@ async fn bridge_consume(self : Bridge, queued : Bool) -> Unit raise {
 async fn web_finish_stream(self : Bridge) -> Unit raise {
   match self.error_text {
     Some(error) => {
-      bridge_close_tool(self)
       bridge_close_thinking(self)
       bridge_close_text(self)
+      bridge_send_frames(self, pi_tool_close_frames(self.tools))
       bridge_send(
         self,
         "error",
