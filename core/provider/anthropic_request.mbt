@@ -20,7 +20,7 @@ let thinking_notice : @ref.Ref[String] = @ref.Ref("")
 
 ///|
 /// 取走一次性提示（取后清空，保证一个进程至多打一次）。
-pub fn take_thinking_notice() -> String {
+fn take_thinking_notice() -> String {
   let text = thinking_notice.val
   thinking_notice.val = ""
   text
@@ -364,7 +364,9 @@ fn apply_anthropic_thinking(
 }
 
 ///|
-/// 降级判定：末条 assistant 带 tool_use 且无 thinking 块。
+/// 降级判定：末条 assistant 带 tool_use 且**本次请求不会带 thinking 块**。
+/// 判定看回传点 `thinking_blocks(part)`（P1 恒空 → 工具循环里恒降级；
+/// signature 入内核后它会给出真块，降级自动停止）。
 fn last_assistant_has_bare_tool_use(
   messages : Array[@message.Message],
 ) -> Bool {
@@ -376,18 +378,8 @@ fn last_assistant_has_bare_tool_use(
     }
   }
   match last {
-    Some(part) => {
-      let mut has_calls = false
-      let mut has_thinking = false
-      for block in part.content {
-        match block {
-          @message.ToolCallBlock(_) => has_calls = true
-          @message.Thinking(_) => has_thinking = true
-          _ => ()
-        }
-      }
-      has_calls && !has_thinking
-    }
+    Some(part) =>
+      !part.tool_calls().is_empty() && thinking_blocks(part).is_empty()
     None => false
   }
 }

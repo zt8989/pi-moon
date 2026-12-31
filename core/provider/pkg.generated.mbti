@@ -47,8 +47,6 @@ pub fn resolve_agent_dir(Map[String, String]) -> String
 
 pub async fn run_tools_with_hooks(@state.AgentState, Array[@message.ToolCall], @runtime.Dispatch, ProviderHooks, external? : ExternalTools, remote? : RemoteExecutor) -> Unit
 
-pub fn take_thinking_notice() -> String
-
 // Errors
 pub(all) suberror ProviderError {
   UnknownProvider(String)

@@ -2929,3 +2929,683 @@ test "anthropic 与服务端桥互测：桥帧格式喂客户端解码器" {
   }
   assert_eq(accumulator.text(), "桥")
 }
+
+// ─── anthropic 端到端 / 错误（假上游）─────────────────────────────
+
+///|
+fn anthropic_frame(data : String) -> String {
+  "data: " + data + "\n\n"
+}
+
+///|
+/// 第 1 轮剧本：thinking + text + tool_use(bash echo hello)，stop_reason=tool_use。
+async fn anthropic_turn_one(conn : @http.ServerConnection) -> Unit {
+  let frames : Array[String] = [
+    anthropic_frame(
+      "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先跑一下。\"}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"我来执行。\"}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{}}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\": \\\"echo hello\\\"}\"}}",
+    ),
+    anthropic_frame("{\"type\":\"content_block_stop\",\"index\":2}"),
+    anthropic_frame(
+      "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":50,\"output_tokens\":80}}",
+    ),
+    anthropic_frame("{\"type\":\"message_stop\"}"),
+  ]
+  for frame in frames {
+    conn.write_string(frame) catch { _ => () }
+  }
+  conn.end_response() catch { _ => () }
+}
+
+///|
+/// 第 2 轮剧本：看到 tool_result → 文本回答，end_turn。
+async fn anthropic_turn_two(conn : @http.ServerConnection) -> Unit {
+  let frames : Array[String] = [
+    anthropic_frame(
+      "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":90,\"output_tokens\":0}}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"输出是 hello。\"}}",
+    ),
+    anthropic_frame(
+      "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":90,\"output_tokens\":12}}",
+    ),
+    anthropic_frame("{\"type\":\"message_stop\"}"),
+  ]
+  for frame in frames {
+    conn.write_string(frame) catch { _ => () }
+  }
+  conn.end_response() catch { _ => () }
+}
+
+///|
+/// bash 工具定义（与 run_tools_default 的执行实现同一份）。
+fn anthropic_bash_tools() -> Array[@action.PromptToolDefinition] {
+  @tools.definitions_for(["bash"])
+}
+
+///|
+async test "anthropic 端到端：tool 往返两轮，第 2 轮无 thinking（预算式降级）" {
+  let bodies : @ref.Ref[Array[String]] = @ref.Ref([])
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((request, body, conn) => {
+        let _ = request
+        let text = body.read_all().text() catch { _ => "" }
+        bodies.val.push(text)
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        if text.contains("tool_result") {
+          anthropic_turn_two(conn)
+        } else {
+          anthropic_turn_one(conn)
+        }
+      })
+    }
+    group.add_defer(() => server.close())
+    let resolved = anthropic_resolved(thinking_level="high")
+    let resolved : ResolvedProvider = {
+      ..resolved,
+      base_url: "http://127.0.0.1:\{server.addr.port()}",
+    }
+    let state = anthropic_state(
+      tools=anthropic_bash_tools(),
+      system_prompt="SYS",
+    )
+    let options = ChatOptions::defaults()
+    // ── 第 1 轮：thinking + text + tool_use ──
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action) }
+    stream_completion(resolved, state, options, noop_hooks(), dispatch)
+    let mut part : @message.AssistantPart? = None
+    for action in actions {
+      match action {
+        @action.LlmDone(data) => part = Some(data.message)
+        _ => ()
+      }
+    }
+    let part = match part {
+      Some(part) => part
+      None => abort("turn 1 did not produce LlmDone")
+    }
+    assert_eq(part.stop_reason, "toolUse")
+    assert_eq(part.content.length(), 3)
+    let calls = part.tool_calls()
+    assert_true(calls.length() == 1)
+    assert_eq(calls[0].name, "bash")
+    assert_eq(calls[0].arguments, "{\"command\": \"echo hello\"}")
+    // 进历史（与 reducer 同形状：assistant 消息追加）。
+    state.messages.push(@message.AssistantMsg(part))
+    // ── 工具执行（真 bash）→ tool_result 进历史 ──
+    let tool_actions : Array[@action.AgentAction] = []
+    let tool_dispatch : @runtime.Dispatch = {
+      emit: action => tool_actions.push(action)
+    }
+    run_tools_default(state, calls, tool_dispatch)
+    for action in tool_actions {
+      match action {
+        @action.ToolResult(result) =>
+          state.messages.push(
+            @message.ToolResultMsg({
+              tool_call_id: result.tool_call_id,
+              tool_name: result.tool_name,
+              content: result.content,
+              is_error: result.is_error,
+              timestamp: 0L,
+            }),
+          )
+        _ => ()
+      }
+    }
+    // ── 第 2 轮：tool_result 已在历史，模型答「输出是 hello。」──
+    let actions2 : Array[@action.AgentAction] = []
+    let dispatch2 : @runtime.Dispatch = { emit: action => actions2.push(action) }
+    stream_completion(resolved, state, options, noop_hooks(), dispatch2)
+    let mut text2 = ""
+    for action in actions2 {
+      match action {
+        @action.LlmDone(data) =>
+          text2 = @message.contents_text(data.message.content)
+        _ => ()
+      }
+    }
+    assert_eq(text2, "输出是 hello。")
+    // ── 两份请求体断言 ──
+    assert_eq(bodies.val.length(), 2)
+    let body1 = body_object(@json.parse(bodies.val[0]) catch { _ => abort("bad body 1") })
+    assert_eq(body1.get("system"), Some(Json::string("SYS")))
+    assert_eq(
+      jfield(anthropic_messages(body1)[0], "role"),
+      Some(Json::string("user")),
+    )
+    let tools = match body1.get("tools") {
+      Some(Array(items)) => items
+      _ => abort("tools missing")
+    }
+    assert_eq(jfield(tools[0], "name"), Some(Json::string("bash")))
+    assert_true(jfield(tools[0], "input_schema") is Some(Object(_)))
+    // 第 1 轮没有工具历史 → thinking 照发（预算式）。
+    assert_true(body1.get("thinking") is Some(_))
+    let body2 = body_object(@json.parse(bodies.val[1]) catch { _ => abort("bad body 2") })
+    // 第 2 轮末条 user 含 tool_result(content 带 hello)。
+    let messages2 = anthropic_messages(body2)
+    let last = messages2[messages2.length() - 1]
+    assert_eq(jfield(last, "role"), Some(Json::string("user")))
+    let content2 = match jfield(last, "content") {
+      Some(Array(items)) => items
+      _ => abort("turn-2 tool_result content missing")
+    }
+    assert_eq(block_type(content2[0]), "tool_result")
+    match jfield(content2[0], "content") {
+      Some(String(text)) => assert_true(text.contains("hello"))
+      _ => abort("tool_result content missing")
+    }
+    // 预算式降级：第 2 轮不发 thinking；一次性提示已被 stream_completion 取走。
+    assert_true(body2.get("thinking") is None)
+    assert_true(take_thinking_notice().is_empty())
+  }
+}
+
+///|
+async test "anthropic 端到端：自适应模型工具循环照发 thinking" {
+  let bodies : @ref.Ref[Array[String]] = @ref.Ref([])
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((request, body, conn) => {
+        let _ = request
+        let text = body.read_all().text() catch { _ => "" }
+        bodies.val.push(text)
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        if text.contains("tool_result") {
+          anthropic_turn_two(conn)
+        } else {
+          anthropic_turn_one(conn)
+        }
+      })
+    }
+    group.add_defer(() => server.close())
+    let resolved = anthropic_resolved(force_adaptive=true)
+    let resolved : ResolvedProvider = {
+      ..resolved,
+      base_url: "http://127.0.0.1:\{server.addr.port()}",
+    }
+    let state = anthropic_state(tools=anthropic_bash_tools())
+    let options = ChatOptions::defaults()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action) }
+    stream_completion(resolved, state, options, noop_hooks(), dispatch)
+    let mut part : @message.AssistantPart? = None
+    for action in actions {
+      match action {
+        @action.LlmDone(data) => part = Some(data.message)
+        _ => ()
+      }
+    }
+    let part = match part {
+      Some(part) => part
+      None => abort("turn 1 did not produce LlmDone")
+    }
+    state.messages.push(@message.AssistantMsg(part))
+    let calls = part.tool_calls()
+    let tool_actions : Array[@action.AgentAction] = []
+    let tool_dispatch : @runtime.Dispatch = {
+      emit: action => tool_actions.push(action)
+    }
+    run_tools_default(state, calls, tool_dispatch)
+    for action in tool_actions {
+      match action {
+        @action.ToolResult(result) =>
+          state.messages.push(
+            @message.ToolResultMsg({
+              tool_call_id: result.tool_call_id,
+              tool_name: result.tool_name,
+              content: result.content,
+              is_error: result.is_error,
+              timestamp: 0L,
+            }),
+          )
+        _ => ()
+      }
+    }
+    let actions2 : Array[@action.AgentAction] = []
+    let dispatch2 : @runtime.Dispatch = { emit: action => actions2.push(action) }
+    stream_completion(resolved, state, options, noop_hooks(), dispatch2)
+    let mut text2 = ""
+    for action in actions2 {
+      match action {
+        @action.LlmDone(data) =>
+          text2 = @message.contents_text(data.message.content)
+        _ => ()
+      }
+    }
+    assert_eq(text2, "输出是 hello。")
+    // 自适应：第 2 轮 thinking 照发（官方：缺块只是该轮按 thinking 关处理）。
+    assert_eq(bodies.val.length(), 2)
+    let body2 = body_object(@json.parse(bodies.val[1]) catch { _ => abort("bad body 2") })
+    match body2.get("thinking") {
+      Some(Object(obj)) =>
+        assert_eq(obj.get("type"), Some(Json::string("adaptive")))
+      _ => abort("adaptive thinking missing in turn 2")
+    }
+  }
+}
+
+///|
+/// 分块跨行：一帧拆 3 次写（间隔 20ms），read_until("\n") 要拼出完整 data 行。
+async test "anthropic SSE：分块跨行（@http.Server）" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string("data: {\"type\":\"content_block_delta\",")
+        @async.sleep(20)
+        conn.write_string("\"index\":0,\"delta\":{\"type\":\"text_delta\",")
+        @async.sleep(20)
+        conn.write_string("\"text\":\"分块\"}}\n\n")
+        conn.end_response() catch { _ => () }
+      })
+    }
+    group.add_defer(() => server.close())
+    let client = @http.post_stream("http://127.0.0.1:\{server.addr.port()}")
+    defer client.close()
+    let _ = client.end_request()
+    let line = client.read_until("\n")
+    let accumulator = StreamAccumulator::new()
+    let delta = accumulator.apply_protocol_line(
+      AnthropicMessages,
+      line.unwrap_or("").to_string(),
+    ).delta
+    assert_eq(delta, DeltaContent("分块"))
+    // CRLF 变体同解。
+    let accumulator2 = StreamAccumulator::new()
+    assert_eq(
+      accumulator2.apply_protocol_line(
+        AnthropicMessages,
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"CRLF\"}}\r\n",
+      ).delta,
+      DeltaContent("CRLF"),
+    )
+  }
+}
+
+///|
+/// 非 2xx 矩阵：码 + 信封 → kind 与文案（可重试口径见 reducer，协议无关）。
+async test "anthropic 非 2xx：信封分类与文案" {
+  // (状态码, 信封体, 期望 kind, 文案必须含)
+  let cases : Array[(Int32, String, @common.LlmErrorKind, String)] = [
+    (529, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", @common.Network, "http 529: overloaded_error: Overloaded"),
+    (503, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}", @common.Network, "http 503: api_error: boom"),
+    (500, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}", @common.Network, "http 500: api_error: boom"),
+    (429, "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}", @common.Network, "http 429: rate_limit_error: slow down"),
+    (401, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}", @common.Auth, "http 401: authentication_error: bad key"),
+    (403, "{\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"message\":\"no\"}}", @common.Auth, "http 403: permission_error: no"),
+    (402, "{\"type\":\"error\",\"error\":{\"type\":\"billing_error\",\"message\":\"pay up\"}}", @common.Auth, "http 402: billing_error: pay up"),
+    (404, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"model not found\"}}", @common.Model, "http 404: not_found_error: model not found"),
+    (400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}}", @common.Model, "prompt is too long"),
+    (413, "{\"type\":\"error\",\"error\":{\"type\":\"request_too_large\",\"message\":\"big\"}}", @common.Model, "http 413: request_too_large: big"),
+  ]
+  for case in cases {
+    let (code, body, kind, fragment) = case
+    let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+    @async.with_task_group() <| group => {
+      group.spawn_bg(no_wait=true) <| async fn() {
+        server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+          conn.send_response(code.to_int(), "Err", extra_headers={
+            "Content-Type": "application/json",
+          })
+          conn.write_string(body)
+          conn.end_response() catch { _ => () }
+        })
+      }
+      group.add_defer(() => server.close())
+      let resolved = anthropic_resolved(thinking_level="off")
+      let resolved : ResolvedProvider = {
+        ..resolved,
+        base_url: "http://127.0.0.1:\{server.addr.port()}",
+      }
+      let actions : Array[@action.AgentAction] = []
+      let dispatch : @runtime.Dispatch = { emit: action => actions.push(action) }
+      stream_completion(
+        resolved,
+        anthropic_state(tools=[]),
+        ChatOptions::defaults(),
+        noop_hooks(),
+        dispatch,
+      )
+      let mut failure : @action.LlmFailedData? = None
+      for action in actions {
+        match action {
+          @action.LlmFailed(data) => failure = Some(data)
+          _ => ()
+        }
+      }
+      let failure = match failure {
+        Some(data) => data
+        None => abort("expected LlmFailed for \{code}")
+      }
+      assert_eq(failure.kind, kind)
+      assert_true(failure.error.contains(fragment))
+    }
+  }
+  // magpie 形状（信封无 type）：只取 message。
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(404, "Err", extra_headers={
+          "Content-Type": "application/json",
+        })
+        conn.write_string("{\"error\":{\"message\":\"model not found: nope\"}}")
+        conn.end_response() catch { _ => () }
+      })
+    }
+    group.add_defer(() => server.close())
+    let resolved = anthropic_resolved(thinking_level="off")
+    let resolved : ResolvedProvider = {
+      ..resolved,
+      base_url: "http://127.0.0.1:\{server.addr.port()}",
+    }
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action) }
+    stream_completion(
+      resolved,
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      noop_hooks(),
+      dispatch,
+    )
+    let mut failure : @action.LlmFailedData? = None
+    for action in actions {
+      match action {
+        @action.LlmFailed(data) => failure = Some(data)
+        _ => ()
+      }
+    }
+    match failure {
+      // magpie 形状（信封无 type）只取 message；#59 上下文前缀在前面。
+      Some(data) => assert_true(data.error.contains("http 404: model not found: nope"))
+      None => abort("expected LlmFailed")
+    }
+  }
+  // 非 JSON 体：原文截断（与 openai 同风格）。
+  let server2 = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server2.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(502, "Bad Gateway")
+        conn.write_string("<html>gateway exploded</html>")
+        conn.end_response() catch { _ => () }
+      })
+    }
+    group.add_defer(() => server2.close())
+    let resolved = anthropic_resolved(thinking_level="off")
+    let resolved : ResolvedProvider = {
+      ..resolved,
+      base_url: "http://127.0.0.1:\{server2.addr.port()}",
+    }
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action) }
+    stream_completion(
+      resolved,
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      noop_hooks(),
+      dispatch,
+    )
+    let mut failure : @action.LlmFailedData? = None
+    for action in actions {
+      match action {
+        @action.LlmFailed(data) => failure = Some(data)
+        _ => ()
+      }
+    }
+    match failure {
+      Some(data) => {
+        assert_eq(data.kind, @common.Network)
+        assert_true(data.error.contains("gateway exploded"))
+      }
+      None => abort("expected LlmFailed")
+    }
+  }
+}
+
+///|
+/// 流中 error 事件：LlmFailed(Network)，已发的增量不落成 LlmDone。
+async test "anthropic 流中 error 事件 → LlmFailed，半截不进 messages" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string(
+          anthropic_frame(
+            "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}",
+          ),
+        )
+        conn.write_string(
+          anthropic_frame(
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"半截\"}}",
+          ),
+        )
+        conn.write_string(
+          anthropic_frame(
+            "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+          ),
+        )
+        conn.end_response() catch { _ => () }
+      })
+    }
+    group.add_defer(() => server.close())
+    let resolved = anthropic_resolved(thinking_level="off")
+    let resolved : ResolvedProvider = {
+      ..resolved,
+      base_url: "http://127.0.0.1:\{server.addr.port()}",
+    }
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action) }
+    stream_completion(
+      resolved,
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      noop_hooks(),
+      dispatch,
+    )
+    let mut saw_delta = false
+    let mut failure : @action.LlmFailedData? = None
+    for action in actions {
+      match action {
+        @action.LlmDelta(_) => saw_delta = true
+        @action.LlmFailed(data) => failure = Some(data)
+        _ => ()
+      }
+    }
+    assert_true(saw_delta)
+    match failure {
+      Some(data) => {
+        assert_eq(data.kind, @common.Network)
+        assert_true(
+          data.error.contains("stream error: overloaded_error: Overloaded"),
+        )
+      }
+      None => abort("expected LlmFailed")
+    }
+  }
+}
+
+///|
+/// 摘要调用走 anthropic：URL / 体 / 解析 / length 判定。
+async test "anthropic summarization_call：URL、体、解析与 length 判定" {
+  let captures : @ref.Ref[Array[(String, String)]] = @ref.Ref([])
+  let mode : @ref.Ref[String] = @ref.Ref("ok")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((request, body, conn) => {
+        let text = body.read_all().text() catch { _ => "" }
+        captures.val.push((request.path, text))
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        if mode.val == "length" {
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}",
+            ),
+          )
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":640}}",
+            ),
+          )
+          conn.write_string(anthropic_frame("{\"type\":\"message_stop\"}"))
+        } else if mode.val == "error" {
+          // 半截 text 之后流中 error，随后关连接（无 message_stop）：
+          // 半截摘要绝不许被当成成功摘要返回。
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}",
+            ),
+          )
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"半截摘要\"}}",
+            ),
+          )
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+            ),
+          )
+        } else {
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}",
+            ),
+          )
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            ),
+          )
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"对话讲了测试。\"}}",
+            ),
+          )
+          conn.write_string(
+            anthropic_frame(
+              "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}",
+            ),
+          )
+          conn.write_string(anthropic_frame("{\"type\":\"message_stop\"}"))
+        }
+        conn.end_response() catch { _ => () }
+      })
+    }
+    group.add_defer(() => server.close())
+    let resolved = anthropic_resolved(thinking_level="high")
+    let resolved : ResolvedProvider = {
+      ..resolved,
+      base_url: "http://127.0.0.1:\{server.addr.port()}",
+    }
+    let result = summarization_call(
+      resolved,
+      "SUM-SYS",
+      "<conversation>…</conversation>",
+      ChatOptions::defaults(),
+      640,
+      fn() { false },
+    )
+    let ok = match result {
+      Ok(value) => value
+      Err(error) => abort("summary failed: " + error)
+    }
+    assert_eq(ok.text, "对话讲了测试。")
+    match ok.usage {
+      Some(usage) => {
+        assert_eq(usage.input_tokens, 10)
+        assert_eq(usage.output_tokens, 6)
+      }
+      None => abort("summary usage missing")
+    }
+    // URL 与体。
+    assert_eq(captures.val.length(), 1)
+    let (path, body) = captures.val[0]
+    assert_eq(path, "/v1/messages")
+    let parsed = body_object(@json.parse(body) catch { _ => abort("bad summary body") })
+    assert_eq(parsed.get("system"), Some(Json::string("SUM-SYS")))
+    assert_eq(parsed.get("max_tokens"), Some(Json::number(640.0)))
+    assert_true(parsed.get("thinking") is None)
+    assert_true(parsed.get("tools") is None)
+    let messages = anthropic_messages(parsed)
+    assert_eq(messages.length(), 1)
+    assert_eq(jfield(messages[0], "role"), Some(Json::string("user")))
+    // length 判定：撞帽的摘要必须报错，半截不进 messages。
+    mode.val = "length"
+    let capped = summarization_call(
+      resolved,
+      "SUM-SYS",
+      "<conversation>…</conversation>",
+      ChatOptions::defaults(),
+      640,
+      fn() { false },
+    )
+    match capped {
+      Err(error) =>
+        assert_true(
+          error.contains("generation hit the token cap"),
+        )
+      Ok(_) => abort("capped summary must fail")
+    }
+    // 流中 error：必须 Err 且不返回半截文本（打回修复：摘要循环补 DeltaError 臂）。
+    mode.val = "error"
+    let errored = summarization_call(
+      resolved,
+      "SUM-SYS",
+      "<conversation>…</conversation>",
+      ChatOptions::defaults(),
+      640,
+      fn() { false },
+    )
+    match errored {
+      Err(error) =>
+        assert_true(
+          error.contains("stream error: overloaded_error: Overloaded"),
+        )
+      Ok(result) =>
+        abort(
+          "half summary must not be accepted, got: " + result.text,
+        )
+    }
+  }
+}
