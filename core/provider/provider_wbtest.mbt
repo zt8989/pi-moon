@@ -429,6 +429,11 @@ test "SSE：文本 + 思考 + 工具分片 + usage + [DONE]" {
     }
     None => abort("usage missing")
   }
+  // DeepSeek 形状：reasoning_tokens 搭在 completion_tokens_details 里。
+  match accumulator.usage {
+    Some(usage) => assert_eq(usage.reasoning_tokens, 2)
+    None => abort("usage missing")
+  }
   // 增量是按出现顺序返回的（思考、你、好）。
   assert_eq(deltas.length(), 7)
   assert_eq(deltas[0], DeltaReasoning("想"))
@@ -441,6 +446,59 @@ test "SSE：没有 finish / DONE 的空流算截断" {
   let accumulator = StreamAccumulator::new()
   let _ = accumulator.apply_line("data: {\"choices\":[{\"delta\":{}}]}")
   assert_true(accumulator.is_truncated())
+}
+
+// ─── 协议无关事件 ───
+
+///|
+test "事件：ToolStart / ToolDelta 分片累积成完整工具调用" {
+  let accumulator = StreamAccumulator::new()
+  // 首片：index + id + 名字（anthropic 的 content_block_start 形状）。
+  let _ = accumulator.apply_event(ToolStart(2, "call_00", "bash", ""))
+  // 后片：参数增量按序追加；中间来一片非空 id 只替换不追加。
+  let _ = accumulator.apply_event(ToolDelta(2, None, None, "{\"comm"))
+  let _ = accumulator.apply_event(ToolDelta(2, Some("call_00"), None, "and\":\"echo hello\"}"))
+  let calls = accumulator.tool_calls()
+  assert_true(calls.length() == 1)
+  assert_eq(calls[0].id, "call_00")
+  assert_eq(calls[0].name, "bash")
+  assert_eq(calls[0].arguments, "{\"command\":\"echo hello\"}")
+  // 稀疏 index：中间空出的槽位补空 draft，无名字的不进结果。
+  let _ = accumulator.apply_event(ToolStart(4, "late", "read", ""))
+  assert_true(accumulator.tool_calls().length() == 2)
+}
+
+///|
+test "事件：usage 非零合并（start 记初值、delta 记终值）" {
+  let accumulator = StreamAccumulator::new()
+  // message_start：prompt 有值、completion 还是 0。
+  let _ = accumulator.apply_event(Usage(TokenUsage::new(274, 0, 0)))
+  // message_delta：终值覆盖；缺失维度（这里 prompt 0）保留初值。
+  let _ = accumulator.apply_event(Usage(TokenUsage::new(0, 37, 9)))
+  match accumulator.usage {
+    Some(usage) => {
+      assert_eq(usage.prompt_tokens, 274)
+      assert_eq(usage.completion_tokens, 37)
+      assert_eq(usage.reasoning_tokens, 9)
+    }
+    None => abort("usage missing")
+  }
+  // 全零的 usage 不覆盖已有值。
+  let _ = accumulator.apply_event(Usage(TokenUsage::new(0, 0, 0)))
+  match accumulator.usage {
+    Some(usage) => assert_eq(usage.completion_tokens, 37)
+    None => abort("usage missing")
+  }
+}
+
+///|
+test "事件：Error 事件透传成 DeltaError" {
+  let accumulator = StreamAccumulator::new()
+  let delta = accumulator.apply_event(Error("stream error: overloaded_error: Overloaded", @common.Network))
+  assert_eq(delta, DeltaError("stream error: overloaded_error: Overloaded", @common.Network))
+  // 文本累积不受影响；openai 解码路径不产 Error。
+  let _ = accumulator.apply_line("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}")
+  assert_eq(accumulator.text(), "hi")
 }
 
 ///|

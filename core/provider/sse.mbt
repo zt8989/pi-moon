@@ -12,6 +12,9 @@ pub(all) enum StreamDelta {
   DeltaNone
   DeltaContent(String)
   DeltaReasoning(String)
+  /// 流中失败（anthropic 的 `error` 事件）：文案与错误类别；openai 路径
+  /// 不产这个值（其流中报错走 `ApplyOutcome.upstream_error`）。
+  DeltaError(String, @common.LlmErrorKind)
 } derive(Eq, Debug)
 
 ///|
@@ -288,6 +291,9 @@ pub fn StreamAccumulator::apply_line(
   }
   let progress = match delta {
     DeltaContent(_) | DeltaReasoning(_) => true
+    // openai 路径不产 DeltaError（流中报错走 upstream_error）；真产了也算
+    // 模型事件（fail-open）。
+    DeltaError(_, _) => true
     DeltaNone =>
       match event {
         Some(Done) => true
@@ -298,6 +304,146 @@ pub fn StreamAccumulator::apply_line(
       }
   }
   { delta, progress, upstream_error, }
+}
+
+///|
+/// 接缝 ④：一行 SSE → 协议无关事件 → 累积，返回与 `apply_line` 同形的
+/// 消化结果。openai 委托给 `apply_line`（口径逐字节一致，#62/#65 的进度 /
+/// 流中报错判定不被多协议重构扰动）；anthropic 走事件解码（anthropic_sse.mbt）：
+/// ping / event 行 / 空行不算进度（anthropic 的心跳语义），其余带 type 的
+/// data 一律算进度（fail-open，与 openai 侧同一哲学）。
+pub fn StreamAccumulator::apply_protocol_line(
+  self : StreamAccumulator,
+  protocol : Protocol,
+  line : String,
+) -> ApplyOutcome {
+  match protocol {
+    OpenaiCompletions => self.apply_line(line)
+    // anthropic 的解码器在 anthropic_sse.mbt（接通协议时落地）。
+    AnthropicMessages => {
+      let events = decode_anthropic_line(line)
+      if events.is_empty() {
+        // 无事件：可能是心跳（ping / event 行 / 空行），也可能是不认识的
+        // 载荷。带 type 字段就算模型事件（fail-open）。
+        let progress = anthropic_line_has_type(line)
+        return { delta: DeltaNone, progress, upstream_error: None }
+      }
+      let mut delta : StreamDelta = DeltaNone
+      for event in events {
+        match self.apply_event(event) {
+          DeltaNone => ()
+          other => delta = other
+        }
+      }
+      { delta, progress: true, upstream_error: None }
+    }
+  }
+}
+
+///|
+/// anthropic 的一行 data 是否带 `type` 字段（进度判定的 fail-open 兜底）。
+fn anthropic_line_has_type(line : String) -> Bool {
+  let text = line.trim(chars=" \t\r\n")
+  if !text.has_prefix("data:") {
+    return false
+  }
+  let payload = text[5:].trim(chars=" \t\r\n").to_owned()
+  let json = @json.parse(payload) catch { _ => return false }
+  match json {
+    Object(obj) =>
+      match obj.get("type") {
+        Some(String(kind)) => kind != "ping"
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// 协议无关的事件 → 累积。返回这一行里「可见」的增量（至多一个；工具 /
+/// usage / finish 只累积不上屏）。usage 非零合并：prompt / completion 非 0
+/// 才替换，reasoning 取最新 —— anthropic 的 usage 分两拍（message_start 记
+/// 初值、message_delta 记终值），openai 单拍结果不变。
+fn StreamAccumulator::apply_event(
+  self : StreamAccumulator,
+  event : SseEvent,
+) -> StreamDelta {
+  match event {
+    Content(fragment) => {
+      self.content.write_string(fragment)
+      DeltaContent(fragment)
+    }
+    Reasoning(fragment) => {
+      self.reasoning.write_string(fragment)
+      DeltaReasoning(fragment)
+    }
+    Usage(usage) => {
+      self.merge_usage(usage)
+      DeltaNone
+    }
+    Finish(reason) => {
+      self.finish_reason = Some(reason)
+      DeltaNone
+    }
+    Done => {
+      self.done = true
+      DeltaNone
+    }
+    ToolStart(index, id, name, arguments) => {
+      let draft = self.draft_at(index)
+      if !id.is_empty() {
+        draft.id = id
+      }
+      if !name.is_empty() {
+        draft.name = draft.name + name
+      }
+      if !arguments.is_empty() {
+        draft.arguments = draft.arguments + arguments
+      }
+      DeltaNone
+    }
+    ToolDelta(index, id, name, arguments) => {
+      let draft = self.draft_at(index)
+      match id {
+        Some(id) => if !id.is_empty() { draft.id = id }
+        None => ()
+      }
+      match name {
+        Some(name) => draft.name = draft.name + name
+        None => ()
+      }
+      draft.arguments = draft.arguments + arguments
+      DeltaNone
+    }
+    Error(text, kind) => DeltaError(text, kind)
+    Ignore => DeltaNone
+  }
+}
+
+///|
+fn StreamAccumulator::merge_usage(self : StreamAccumulator, usage : TokenUsage) -> Unit {
+  let current = match self.usage {
+    Some(current) => current
+    None => TokenUsage::new(0, 0, 0)
+  }
+  let prompt = if usage.prompt_tokens > 0 {
+    usage.prompt_tokens
+  } else {
+    current.prompt_tokens
+  }
+  let completion = if usage.completion_tokens > 0 {
+    usage.completion_tokens
+  } else {
+    current.completion_tokens
+  }
+  self.usage = Some(TokenUsage::new(prompt, completion, usage.reasoning_tokens))
+}
+
+///|
+/// anthropic 的一行 SSE → 事件（anthropic_sse.mbt 接通协议时落地）。
+fn decode_anthropic_line(line : String) -> Array[SseEvent] {
+  let _ = line
+  []
 }
 
 ///|

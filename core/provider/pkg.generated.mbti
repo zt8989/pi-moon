@@ -4,6 +4,7 @@ package "pi-moon/core/provider"
 import {
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
+  "pi-moon/core/common",
   "pi-moon/core/compact",
   "pi-moon/core/message",
   "pi-moon/core/runtime",
@@ -184,6 +185,9 @@ pub(all) enum SseEvent {
   Usage(TokenUsage)
   Finish(String)
   Done
+  ToolStart(Int32, String, String, String)
+  ToolDelta(Int32, String?, String?, String)
+  Error(String, @common.LlmErrorKind)
   Ignore
 }
 
@@ -196,6 +200,7 @@ pub(all) struct StreamAccumulator {
   mut done : Bool
 }
 pub fn StreamAccumulator::apply_line(Self, String) -> ApplyOutcome
+pub fn StreamAccumulator::apply_protocol_line(Self, Protocol, String) -> ApplyOutcome
 pub fn StreamAccumulator::is_truncated(Self) -> Bool
 pub fn StreamAccumulator::new() -> Self
 pub fn StreamAccumulator::text(Self) -> String
@@ -208,6 +213,7 @@ pub(all) enum StreamDelta {
   DeltaNone
   DeltaContent(String)
   DeltaReasoning(String)
+  DeltaError(String, @common.LlmErrorKind)
 }
 
 #derive(Eq, @debug.Debug)

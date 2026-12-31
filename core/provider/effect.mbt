@@ -241,7 +241,7 @@ async fn stream_completion(
         return
       }
     }
-    let outcome = accumulator.apply_line(line)
+    let outcome = accumulator.apply_protocol_line(resolved.protocol, line)
     // 流中 error（OpenRouter 中途报错形态）：立即收工走正常报错路径，
     // 不等 idle 到点（评审 m8）。
     match outcome.upstream_error {
@@ -271,6 +271,23 @@ async fn stream_completion(
       progress_deadline = @async.now() + clock.idle_ms.to_int64()
     }
     match outcome.delta {
+      // 流中失败（anthropic 的 `error` 事件）：半截增量不进 messages，直接按
+      // 类别走重试 / 收工；#59 上下文前缀与 openai 侧同一口径。
+      DeltaError(text, kind) => {
+        dispatch.send(
+          @action.LlmFailed({
+            error: llm_error_context(
+              resolved,
+              clock.started_at,
+              attempts=state_attempts(state),
+            ) + text,
+            kind,
+            node_id: None,
+            cause: None,
+          }),
+        )
+        return
+      }
       DeltaContent(fragment) => {
         (hooks.on_content)(fragment)
         dispatch.send(@action.LlmDelta(fragment))
@@ -1246,7 +1263,7 @@ async fn summarization_call(
     }
     // 与主调用同一套口径：只有模型事件给 idle 截止点续命（#62）；
     // 流中 error 同样立即收工（评审 m8）。
-    let outcome = accumulator.apply_line(line)
+    let outcome = accumulator.apply_protocol_line(resolved.protocol, line)
     match outcome.upstream_error {
       Some(message) =>
         return Err(
