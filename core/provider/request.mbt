@@ -347,8 +347,22 @@ fn apply_thinking(
 }
 
 ///|
-/// 组一次 `/chat/completions` 请求体。
+/// 组一次请求体：按协议分派（openai 分支 = 原实现，字节不变）。
 pub fn build_request_body(
+  resolved : ResolvedProvider,
+  state : @state.AgentState,
+  options : ChatOptions,
+  stream : Bool,
+) -> Json {
+  match resolved.protocol {
+    OpenaiCompletions => build_openai_request_body(resolved, state, options, stream)
+    AnthropicMessages => build_anthropic_request_body(resolved, state, options, stream)
+  }
+}
+
+///|
+/// 组一次 `/chat/completions` 请求体（openai 线格式，原实现）。
+fn build_openai_request_body(
   resolved : ResolvedProvider,
   state : @state.AgentState,
   options : ChatOptions,
@@ -389,11 +403,27 @@ pub fn build_request_body(
 }
 
 ///|
+/// 摘要请求体：按协议分派。
+pub fn build_summary_request_body(
+  resolved : ResolvedProvider,
+  system_prompt : String,
+  messages : Array[@message.Message],
+  max_tokens : Int32,
+) -> Json {
+  match resolved.protocol {
+    OpenaiCompletions =>
+      build_openai_summary_request_body(resolved, system_prompt, messages, max_tokens)
+    AnthropicMessages =>
+      build_anthropic_summary_request_body(resolved, system_prompt, messages, max_tokens)
+  }
+}
+
+///|
 /// 摘要请求体：**没有工具**，system prompt 是摘要助手那句，用户消息是拍平后的对话。
 ///
 /// 与普通请求共用 `message_json` 的线格式（工具结果 / 思考块照样按同一条规则翻），
 /// 但不发工具定义，也不发思考参数：摘要要的是确定性输出，不是再思考一遍。
-pub fn build_summary_request_body(
+fn build_openai_summary_request_body(
   resolved : ResolvedProvider,
   system_prompt : String,
   messages : Array[@message.Message],

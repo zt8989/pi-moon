@@ -205,6 +205,7 @@ fn test_resolved(thinking_level : String) -> ResolvedProvider {
         requires_reasoning_content: true,
         supports_developer_role: false,
         requires_tool_result_name: false,
+        force_adaptive_thinking: false,
       },
     },
     api_key: "k",
@@ -1912,12 +1913,624 @@ async test "畸形数据后 socket 不关：秒级报错不挂起（#68）" {
     assert_true(got_delta)
   }
 }
+///|
+// ─── anthropic 请求体 ───
 
 ///|
+fn anthropic_resolved(
+  thinking_level~ : String = "high",
+  model_max~ : Int32? = Some(128000),
+  force_adaptive~ : Bool = false,
+  reasoning~ : Bool = true,
+  level_map~ : Map[String, String?] = Map([]),
+) -> ResolvedProvider {
+  {
+    provider_name: "anthropic-gw",
+    base_url: "http://gw",
+    api: "anthropic-messages",
+    protocol: AnthropicMessages,
+    model: {
+      id: "claude-test",
+      name: "Claude Test",
+      api: "anthropic-messages",
+      base_url: None,
+      reasoning,
+      context_window: 200000,
+      max_tokens: model_max,
+      thinking_level_map: level_map,
+      cost_input: 0.0,
+      cost_output: 0.0,
+      compat: {
+        thinking_format: "openai",
+        max_tokens_field: "max_tokens",
+        supports_reasoning_effort: true,
+        supports_usage_in_streaming: true,
+        requires_reasoning_content: false,
+        supports_developer_role: false,
+        requires_tool_result_name: false,
+        force_adaptive_thinking: force_adaptive,
+      },
+    },
+    api_key: "k",
+    thinking_level,
+    agent_dir: "/tmp/pi",
+  }
+}
+
+///|
+fn anthropic_state(
+  system_prompt~ : String = "SYS",
+  tools~ : Array[@action.PromptToolDefinition] = [],
+) -> @state.AgentState {
+  let base = @state.create_initial_state({
+    system_prompt,
+    provider_name: "anthropic-gw",
+    model_id: "claude-test",
+    thinking_level: "high",
+    tool_names: [],
+    max_turns: None,
+    max_llm_attempts: 2,
+    llm_timeout_ms: 120000L,
+    session_id: "s-anthropic",
+    cwd: "/tmp",
+    session_path: "",
+    trace: None,
+  })
+  let (state, _) = @loop.reduce(
+    base,
+    @action.PromptInit({ system_prompt, tools }),
+    0L,
+  )
+  state.messages.push(@message.user_message("你好", 0L))
+  state
+}
+
+///|
+fn anthropic_messages(body : Map[String, Json]) -> Array[Json] {
+  match body.get("messages") {
+    Some(Array(items)) => items
+    _ => abort("messages missing")
+  }
+}
+
+///|
+fn block_type(block : Json) -> String {
+  match jfield(block, "type") {
+    Some(String(kind)) => kind
+    _ => ""
+  }
+}
+
+///|
+test "compat.forceAdaptiveThinking 读入；缺省 false" {
+  let config = test_config(
+    "{\"providers\":{\"demo\":{\"baseUrl\":\"http://gw/v1\",\"models\":[{\"id\":\"m1\",\"compat\":{\"forceAdaptiveThinking\":true}},{\"id\":\"m2\"}]}}}",
+    "{}", "{}",
+  )
+  assert_true(config.providers[0].models[0].compat.force_adaptive_thinking)
+  assert_true(!config.providers[0].models[1].compat.force_adaptive_thinking)
+}
+
+///|
+test "anthropic 请求体：system 分离、max_tokens 必有、无 openai 专属字段" {
+  let state = anthropic_state(tools=[])
+  let body = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      state,
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  assert_eq(body.get("model"), Some(Json::string("claude-test")))
+  assert_eq(body.get("stream"), Some(Json::boolean(true)))
+  // system 独立字段；messages[0] 是 user。
+  assert_eq(body.get("system"), Some(Json::string("SYS")))
+  let messages = anthropic_messages(body)
+  assert_eq(jfield(messages[0], "role"), Some(Json::string("user")))
+  // max_tokens 必有（不发 thinking 时 = 模型帽）。
+  assert_eq(body.get("max_tokens"), Some(Json::number(128000.0)))
+  // 反例：无 stream_options / temperature / metadata / tool_choice。
+  assert_true(body.get("stream_options") is None)
+  assert_true(body.get("temperature") is None)
+  assert_true(body.get("metadata") is None)
+  assert_true(body.get("tool_choice") is None)
+}
+
+///|
+test "anthropic 请求体：tools schema；非法 parameters → {}；tools 空省略字段" {
+  let state = anthropic_state(
+    tools=[
+      {
+        name: "read",
+        description: "r",
+        parameters: "{\"type\":\"object\",\"properties\":{}}",
+      },
+      { name: "bad", description: "b", parameters: "not json" },
+    ],
+  )
+  let body = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      state,
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  let tools = match body.get("tools") {
+    Some(Array(items)) => items
+    _ => abort("tools missing")
+  }
+  assert_eq(tools.length(), 2)
+  assert_eq(jfield(tools[0], "name"), Some(Json::string("read")))
+  // input_schema 是对象（不是字符串）。
+  assert_true(jfield(tools[0], "input_schema") is Some(Object(_)))
+  // 非法 parameters 解析失败 → 空对象。
+  match jfield(tools[1], "input_schema") {
+    Some(Object(obj)) => assert_true(obj.length() == 0)
+    _ => abort("input_schema must be an object")
+  }
+  // tools 空 → 无 tools 键（openai 的空数组是 LiteLLM 变通，这里不发）。
+  let no_tools = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  assert_true(no_tools.get("tools") is None)
+}
+
+///|
+test "anthropic 请求体：assistant 历史 text + tool_use；空块省略；thinking 不回传" {
+  let state = anthropic_state(tools=[])
+  state.messages.push(
+    @message.AssistantMsg({
+      content: [
+        @message.Thinking("想一想"),
+        @message.Text(""),
+        @message.Text("我读一下"),
+        @message.ToolCallBlock(
+          { id: "c1", name: "read", arguments: "{\"path\":\"a\"}" },
+        ),
+      ],
+      stop_reason: "toolUse",
+      error_message: None,
+      usage: None,
+      timestamp: 0L,
+    }),
+  )
+  let body = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      state,
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  let messages = anthropic_messages(body)
+  assert_eq(messages.length(), 2)
+  let content = match jfield(messages[1], "content") {
+    Some(Array(items)) => items
+    _ => abort("assistant content missing")
+  }
+  // 空 text 块省略；thinking 块不回传（P1，无签名）。
+  assert_eq(content.length(), 2)
+  assert_eq(block_type(content[0]), "text")
+  assert_eq(block_type(content[1]), "tool_use")
+  match jfield(content[1], "input") {
+    Some(Object(obj)) => assert_eq(jstring(obj.get("path")), Some("a"))
+    _ => abort("tool_use input missing")
+  }
+  // arguments 非法 / 空 → input {}；content 全空的消息整条省略。
+  let state2 = anthropic_state(tools=[])
+  state2.messages.push(
+    @message.AssistantMsg({
+      content: [
+        @message.Text(""),
+        @message.ToolCallBlock({ id: "c2", name: "read", arguments: "not json" }),
+      ],
+      stop_reason: "toolUse",
+      error_message: None,
+      usage: None,
+      timestamp: 0L,
+    }),
+  )
+  state2.messages.push(
+    @message.AssistantMsg({
+      content: [@message.Text("")],
+      stop_reason: "stop",
+      error_message: None,
+      usage: None,
+      timestamp: 0L,
+    }),
+  )
+  let body2 = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      state2,
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  let messages2 = anthropic_messages(body2)
+  assert_eq(messages2.length(), 2)
+  let content2 = match jfield(messages2[1], "content") {
+    Some(Array(items)) => items
+    _ => abort("assistant content missing")
+  }
+  assert_eq(content2.length(), 1)
+  assert_eq(block_type(content2[0]), "tool_use")
+  match jfield(content2[0], "input") {
+    Some(Object(obj)) => assert_true(obj.length() == 0)
+    _ => abort("tool_use input missing")
+  }
+}
+
+///|
+test "anthropic 请求体：并行 tool_result 合并进一条 user；steer 并入尾部 text 块" {
+  let state = anthropic_state(tools=[])
+  state.messages.push(
+    @message.AssistantMsg({
+      content: [
+        @message.ToolCallBlock({ id: "c1", name: "read", arguments: "{}" }),
+        @message.ToolCallBlock({ id: "c2", name: "bash", arguments: "{}" }),
+      ],
+      stop_reason: "toolUse",
+      error_message: None,
+      usage: None,
+      timestamp: 0L,
+    }),
+  )
+  state.messages.push(
+    @message.tool_result_message(
+      { id: "c1", name: "read", arguments: "{}" },
+      "hello",
+      false,
+      0L,
+    ),
+  )
+  state.messages.push(
+    @message.tool_result_message(
+      { id: "c2", name: "bash", arguments: "{}" },
+      "boom",
+      true,
+      0L,
+    ),
+  )
+  state.messages.push(@message.user_message("继续", 0L))
+  let body = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      state,
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  let messages = anthropic_messages(body)
+  // user → assistant → user（tool_result 合并 + steer 并入同一条）。
+  assert_eq(messages.length(), 3)
+  assert_eq(jfield(messages[2], "role"), Some(Json::string("user")))
+  let content = match jfield(messages[2], "content") {
+    Some(Array(items)) => items
+    _ => abort("user content must be a block array")
+  }
+  assert_eq(content.length(), 3)
+  assert_eq(block_type(content[0]), "tool_result")
+  assert_eq(block_type(content[1]), "tool_result")
+  assert_eq(block_type(content[2]), "text")
+  assert_eq(jfield(content[0], "tool_use_id"), Some(Json::string("c1")))
+  assert_eq(jfield(content[0], "content"), Some(Json::string("hello")))
+  assert_eq(jfield(content[0], "is_error"), Some(Json::boolean(false)))
+  assert_eq(jfield(content[1], "tool_use_id"), Some(Json::string("c2")))
+  assert_eq(jfield(content[1], "content"), Some(Json::string("boom")))
+  assert_eq(jfield(content[1], "is_error"), Some(Json::boolean(true)))
+  assert_eq(jfield(content[2], "text"), Some(Json::string("继续")))
+}
+
+///|
+test "anthropic 请求体：中途 system 折进 system 数组" {
+  let state = anthropic_state(tools=[])
+  state.messages.push(
+    @message.SystemMsg({
+      role: "system",
+      content: "[toolset changed]",
+      sections: [],
+      source: Some("tools.changed"),
+      timestamp: 0L,
+    }),
+  )
+  let body = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      state,
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  let system = match body.get("system") {
+    Some(Array(items)) => items
+    _ => abort("system must be a block array")
+  }
+  assert_eq(system.length(), 2)
+  assert_eq(jfield(system[0], "text"), Some(Json::string("SYS")))
+  assert_eq(jfield(system[1], "text"), Some(Json::string("[toolset changed]")))
+}
+
+///|
+test "anthropic thinking 预算式：off 不发；档位表；总帽让位与夹紧" {
+  // off → 无 thinking（disabled 在新模型上是 400，省略即官方建议）。
+  let off = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  assert_true(off.get("thinking") is None)
+  assert_eq(off.get("max_tokens"), Some(Json::number(128000.0)))
+  // high 无 --max-tokens：budget 16384，总帽 = 模型帽。
+  let high = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="high"),
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  let thinking = body_object(high.get("thinking").unwrap())
+  assert_eq(thinking.get("type"), Some(Json::string("enabled")))
+  assert_eq(thinking.get("budget_tokens"), Some(Json::number(16384.0)))
+  assert_eq(high.get("max_tokens"), Some(Json::number(128000.0)))
+  // --max-tokens 4096 是答案预算：总帽 = min(4096+16384, 128000)。
+  let capped = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="high"),
+      anthropic_state(tools=[]),
+      { ..ChatOptions::defaults(), max_tokens: Some(4096) },
+      true,
+    ),
+  )
+  assert_eq(capped.get("max_tokens"), Some(Json::number(20480.0)))
+  match capped.get("thinking") {
+    Some(Object(obj)) =>
+      assert_eq(obj.get("budget_tokens"), Some(Json::number(16384.0)))
+    _ => abort("thinking missing")
+  }
+  // 档位 → 预算表（thinkingLevelMap 不参与，pi 同口径）。
+  let budgets : Array[(String, Double)] = [
+    ("minimal", 1024.0),
+    ("low", 2048.0),
+    ("medium", 8192.0),
+    ("high", 16384.0),
+    ("max", 16384.0),
+  ]
+  for pair in budgets {
+    let (level, expected) = pair
+    let body = body_object(
+      build_request_body(
+        anthropic_resolved(thinking_level=level),
+        anthropic_state(tools=[]),
+        ChatOptions::defaults(),
+        true,
+      ),
+    )
+    match body.get("thinking") {
+      Some(Object(obj)) =>
+        assert_eq(obj.get("budget_tokens"), Some(Json::number(expected)))
+      _ => abort("thinking missing for " + level)
+    }
+  }
+  // 模型帽 4096 且无 --max-tokens：夹紧留 1024 答案 → budget 3072。
+  let small_model = anthropic_resolved(thinking_level="high")
+  let small_resolved : ResolvedProvider = {
+    ..small_model,
+    model: { ..small_model.model, max_tokens: Some(4096) },
+  }
+  let small = body_object(
+    build_request_body(
+      small_resolved,
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  match small.get("thinking") {
+    Some(Object(obj)) =>
+      assert_eq(obj.get("budget_tokens"), Some(Json::number(3072.0)))
+    _ => abort("thinking missing")
+  }
+  assert_eq(small.get("max_tokens"), Some(Json::number(4096.0)))
+}
+
+///|
+test "anthropic thinking 自适应：adaptive + output_config.effort 三种来源" {
+  // 映射字符串在官方档位集内 → 原样。
+  let mapped = anthropic_resolved(
+    level_map=Map([("high", Some("high"))]),
+    force_adaptive=true,
+  )
+  let body = body_object(
+    build_request_body(
+      mapped, anthropic_state(tools=[]), ChatOptions::defaults(), true,
+    ),
+  )
+  match body.get("thinking") {
+    Some(Object(obj)) =>
+      assert_eq(obj.get("type"), Some(Json::string("adaptive")))
+    _ => abort("thinking missing")
+  }
+  match body.get("output_config") {
+    Some(Object(obj)) =>
+      assert_eq(obj.get("effort"), Some(Json::string("high")))
+    _ => abort("output_config missing")
+  }
+  // 映射显式 null → 无 output_config（模型默认 effort）。
+  let nulled = anthropic_resolved(
+    thinking_level="high",
+    level_map=Map([("high", None)]),
+    force_adaptive=true,
+  )
+  let body2 = body_object(
+    build_request_body(
+      nulled, anthropic_state(tools=[]), ChatOptions::defaults(), true,
+    ),
+  )
+  assert_true(body2.get("output_config") is None)
+  assert_true(body2.get("thinking") is Some(_))
+  // 无映射 → pi 兜底表：minimal→low、medium→medium、其余→high。
+  let fallbacks : Array[(String, String)] = [
+    ("minimal", "low"),
+    ("medium", "medium"),
+    ("xhigh", "high"),
+  ]
+  for pair in fallbacks {
+    let (level, expected) = pair
+    let resolved = anthropic_resolved(
+      thinking_level=level,
+      force_adaptive=true,
+    )
+    let body = body_object(
+      build_request_body(
+        resolved, anthropic_state(tools=[]), ChatOptions::defaults(), true,
+      ),
+    )
+    match body.get("output_config") {
+      Some(Object(obj)) =>
+        assert_eq(obj.get("effort"), Some(Json::string(expected)))
+      _ => abort("output_config missing for " + level)
+    }
+  }
+}
 fn string_of(n : Int) -> String {
   let builder = StringBuilder()
   for _ in 0..<n {
     builder.write_string("a")
   }
   builder.to_string()
+}
+
+///|
+test "anthropic thinking：reasoning=false 任何档位不发" {
+  let no_reasoning = anthropic_resolved(thinking_level="high")
+  let resolved : ResolvedProvider = {
+    ..no_reasoning,
+    model: { ..no_reasoning.model, reasoning: false },
+  }
+  let body = body_object(
+    build_request_body(
+      resolved,
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  assert_true(body.get("thinking") is None)
+  assert_true(body.get("output_config") is None)
+  assert_eq(body.get("max_tokens"), Some(Json::number(128000.0)))
+}
+
+///|
+test "anthropic thinking 预算式降级：工具循环里不发；自适应不受影响" {
+  let with_tool_use = fn() {
+    let state = anthropic_state(tools=[])
+    state.messages.push(
+      @message.AssistantMsg({
+        content: [
+          @message.ToolCallBlock({ id: "c1", name: "read", arguments: "{}" }),
+        ],
+        stop_reason: "toolUse",
+        error_message: None,
+        usage: None,
+        timestamp: 0L,
+      }),
+    )
+    state
+  }
+  // 预算式 + 末条 assistant 带裸 tool_use → 不发 thinking，留一次性提示。
+  let degraded = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="high"),
+      with_tool_use(),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  assert_true(degraded.get("thinking") is None)
+  assert_eq(
+    take_thinking_notice(),
+    "[provider] anthropic: thinking omitted in tool loop (no signed thinking block)",
+  )
+  // 自适应 + 同历史 → 照常发（官方：缺块只是该轮按 thinking 关处理）。
+  let adaptive = body_object(
+    build_request_body(
+      anthropic_resolved(force_adaptive=true),
+      with_tool_use(),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  assert_true(adaptive.get("thinking") is Some(_))
+  assert_true(take_thinking_notice().is_empty())
+}
+
+///|
+test "anthropic max_tokens 缺省 8192；temperature 与 thinking 互斥" {
+  // 模型无 maxTokens、无 --max-tokens → 缺省 8192。
+  let body = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off", model_max=None),
+      anthropic_state(tools=[]),
+      ChatOptions::defaults(),
+      true,
+    ),
+  )
+  assert_eq(body.get("max_tokens"), Some(Json::number(8192.0)))
+  // 显式 temperature 且 thinking 关 → 发。
+  let with_temp = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="off"),
+      anthropic_state(tools=[]),
+      { ..ChatOptions::defaults(), temperature: Some(0.5) },
+      true,
+    ),
+  )
+  assert_eq(with_temp.get("temperature"), Some(Json::number(0.5)))
+  // 显式 temperature 但 thinking 开 → 不发（两者同请求 400）。
+  let thinking_temp = body_object(
+    build_request_body(
+      anthropic_resolved(thinking_level="high"),
+      anthropic_state(tools=[]),
+      { ..ChatOptions::defaults(), temperature: Some(0.5) },
+      true,
+    ),
+  )
+  assert_true(thinking_temp.get("temperature") is None)
+  assert_true(thinking_temp.get("thinking") is Some(_))
+}
+
+///|
+test "anthropic 摘要请求体：system、单 user、无 thinking、max_tokens=预算" {
+  let prompt : @message.Message = @message.user_message(
+    "<conversation>…</conversation>", 0L,
+  )
+  let body = body_object(
+    build_summary_request_body(
+      anthropic_resolved(thinking_level="high"),
+      "SUM-SYS",
+      [prompt],
+      640,
+    ),
+  )
+  assert_eq(body.get("system"), Some(Json::string("SUM-SYS")))
+  assert_eq(body.get("stream"), Some(Json::boolean(true)))
+  assert_eq(body.get("max_tokens"), Some(Json::number(640.0)))
+  assert_true(body.get("thinking") is None)
+  assert_true(body.get("tools") is None)
+  assert_true(body.get("temperature") is None)
+  let messages = anthropic_messages(body)
+  assert_eq(messages.length(), 1)
+  assert_eq(jfield(messages[0], "role"), Some(Json::string("user")))
 }

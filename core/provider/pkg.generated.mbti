@@ -15,6 +15,10 @@ import {
 // Values
 pub const DEFAULT_MAX_TOKENS : Int32 = 8192
 
+pub fn build_anthropic_request_body(ResolvedProvider, @state.AgentState, ChatOptions, Bool) -> @json.Json
+
+pub fn build_anthropic_summary_request_body(ResolvedProvider, String, Array[@message.Message], Int32) -> @json.Json
+
 pub fn build_request_body(ResolvedProvider, @state.AgentState, ChatOptions, Bool) -> @json.Json
 
 pub fn build_summary_request_body(ResolvedProvider, String, Array[@message.Message], Int32) -> @json.Json
@@ -42,6 +46,8 @@ pub fn request_body_text(ResolvedProvider, @state.AgentState, ChatOptions) -> St
 pub fn resolve_agent_dir(Map[String, String]) -> String
 
 pub async fn run_tools_with_hooks(@state.AgentState, Array[@message.ToolCall], @runtime.Dispatch, ProviderHooks, external? : ExternalTools, remote? : RemoteExecutor) -> Unit
+
+pub fn take_thinking_notice() -> String
 
 // Errors
 pub(all) suberror ProviderError {
@@ -87,6 +93,7 @@ pub(all) struct ModelCompat {
   requires_reasoning_content : Bool
   supports_developer_role : Bool
   requires_tool_result_name : Bool
+  force_adaptive_thinking : Bool
 }
 
 pub(all) struct PiConfig {

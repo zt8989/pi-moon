@@ -20,6 +20,9 @@ pub(all) struct ModelCompat {
   supports_developer_role : Bool
   /// 一些网关要求 tool 消息带 `name`。
   requires_tool_result_name : Bool
+  /// Anthropic 新模型（4.7+ / Opus 5 / Fable / Mythos / Sonnet 5.5+）拒绝预算式
+  /// thinking：`{type:"adaptive"}` + `output_config.effort` 才是它们的开关。
+  force_adaptive_thinking : Bool
 } derive(Eq, Debug)
 
 ///|
@@ -31,6 +34,7 @@ pub let default_compat : ModelCompat = {
   requires_reasoning_content: false,
   supports_developer_role: false,
   requires_tool_result_name: false,
+  force_adaptive_thinking: false,
 }
 
 ///|
@@ -276,6 +280,7 @@ fn parse_compat(
     requires_tool_result_name: field_bool(
       compat, "requiresToolResultName", false,
     ),
+    force_adaptive_thinking: field_bool(compat, "forceAdaptiveThinking", false),
   }
 }
 

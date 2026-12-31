@@ -210,6 +210,7 @@ fn web_test_model(id : String, window : Int32) -> @provider.PiModelInfo {
       requires_reasoning_content: false,
       supports_developer_role: false,
       requires_tool_result_name: false,
+      force_adaptive_thinking: false,
     },
   }
 }
