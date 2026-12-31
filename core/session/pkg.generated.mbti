@@ -68,7 +68,11 @@ pub fn session_file_name(String, Int64) -> String
 
 pub fn session_id_from_path(String) -> String
 
+pub fn transcript_entry_json(TranscriptEntry) -> @json.Json
+
 pub fn transcript_json(TranscriptFile) -> @json.Json
+
+pub fn transcript_output(TranscriptFile, Array[String]) -> String
 
 pub fn validate_entries(Array[TranscriptEntry]) -> Array[String]
 

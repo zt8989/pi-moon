@@ -833,6 +833,52 @@ async test "m-6：session get 输出的文件路径键是 file（存储层不再
 }
 
 ///|
+/// 输出拼接的 golden 锁：transcript_output（逐条 stringify 后手拼）与
+/// transcript_json().stringify() 逐字节一致，含投影条目、空 entries、
+/// model 为 null、含转义字符的文本。规划 §3.4：过滤 / 缓存两路共用这个
+/// 顶层形状，任何一路偏离都立刻炸。
+async test "transcript_output：与 transcript_json().stringify() 逐字节一致（golden）" {
+  let path = session_test_path("transcript-output-golden")
+  remove_file(path)
+  // 一条普通 user + 一条被投影 replace 的 assistant（含引号与换行转义）。
+  let text = "{\"type\":\"session\",\"version\":3,\"id\":\"s-golden\",\"timestamp\":\"t\",\"cwd\":\".\"}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"含\\\"引号\\\"与\\n换行\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}\n" +
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"A1\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}\n" +
+    "{\"op\":\"project\",\"target\":{\"line\":2},\"action\":\"replace\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"A1改\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2},\"ts\":9,\"by\":\"agent\",\"reason\":\"测试\"}"
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  // 有条目（含投影痕迹 + 转义字符）：两条路径逐字节一致。
+  let lines : Array[String] = []
+  for entry in file.entries {
+    lines.push(transcript_entry_json(entry).stringify())
+  }
+  assert_eq(transcript_output(file, lines), transcript_json(file).stringify())
+  // 空 entries 同形。
+  let empty_path = session_test_path("transcript-output-golden-empty")
+  remove_file(empty_path)
+  let empty_text = "{\"type\":\"session\",\"version\":3,\"id\":\"s-golden\",\"timestamp\":\"t\",\"cwd\":\".\"}\n"
+  @fs.write_file(empty_path, empty_text) catch {
+    err => abort(err.to_string())
+  }
+  let empty_file = match read_transcript(empty_path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(
+    transcript_output(empty_file, []),
+    transcript_json(empty_file).stringify(),
+  )
+  assert_true(transcript_output(empty_file, []).contains("\"entries\":[]"))
+  remove_file(path)
+  remove_file(empty_path)
+}
+
+///|
 /// R5-m1（B4）：insert_after 的锚落在被摘要吞掉的历史上 —— 插入随摘要失效，
 /// 但必须置 dropped 提醒（原先静默丢弃，stderr 无任何输出）。
 async test "R5-m1：被摘要吞掉的 insert_after 置 dropped 提醒，不再静默" {

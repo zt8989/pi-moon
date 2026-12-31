@@ -1754,7 +1754,13 @@ async fn session_get(argv : Array[String]) -> Unit raise {
       return
     }
   }
-  println(@session.transcript_json(file).stringify())
+  // 逐条 stringify 的中间表示（规划 §3.4）：无过滤直接拼，有过滤
+  // （commit 7 起）parse 后查询再走同一个顶层形状。
+  let lines : Array[String] = []
+  for entry in file.entries {
+    lines.push(@session.transcript_entry_json(entry).stringify())
+  }
+  println(@session.transcript_output(file, lines))
 }
 
 ///|

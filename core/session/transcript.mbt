@@ -69,29 +69,30 @@ pub(all) struct TranscriptFile {
 }
 
 ///|
-/// transcript → 中间态 JSON。每条带 `ref`（指回 JSONL 行），投影痕迹
-/// （`projected_by` / `deleted`）一并给出 —— 覆盖发生在哪一目了然。
-pub fn transcript_json(file : TranscriptFile) -> Json {
-  let items : Array[Json] = []
-  for entry in file.entries {
-    let projected : Array[Json] = []
-    for line in entry.projected_by {
-      projected.push(jint(line))
-    }
-    items.push(
-      jobj([
-        ("ref", jobj([
-          ("line", jint(entry.ref.line)),
-          ("op", jstr(entry.ref.op)),
-          ("index", jint(entry.ref.index)),
-        ])),
-        ("projected_by", jarr(projected)),
-        ("deleted", jbool(entry.deleted)),
-        ("message", encode_message(entry.message)),
-      ]),
-    )
+/// transcript 的一个条目 → JSON（ref / projected_by / deleted / message）。
+/// 独立拆出：session get 的过滤与输出拼接都以「逐条 stringify」为中间表示
+/// （规划 §3.4），不再从整份 JSON 里取。
+pub fn transcript_entry_json(entry : TranscriptEntry) -> Json {
+  let projected : Array[Json] = []
+  for line in entry.projected_by {
+    projected.push(jint(line))
   }
-  let model = match file.model {
+  jobj([
+    ("ref", jobj([
+      ("line", jint(entry.ref.line)),
+      ("op", jstr(entry.ref.op)),
+      ("index", jint(entry.ref.index)),
+    ])),
+    ("projected_by", jarr(projected)),
+    ("deleted", jbool(entry.deleted)),
+    ("message", encode_message(entry.message)),
+  ])
+}
+
+///|
+/// transcript 顶层键序共用的 model 字段（None → null）。
+fn transcript_model_json(model : @action.ModelSpec?) -> Json {
+  match model {
     Some(model) =>
       jobj([
         ("provider", jstr(model.provider)),
@@ -100,14 +101,51 @@ pub fn transcript_json(file : TranscriptFile) -> Json {
       ])
     None => Json::null()
   }
+}
+
+///|
+/// transcript（中间态）→ JSON。每条带 `ref`（指回 JSONL 行），投影痕迹
+/// （`projected_by` / `deleted`）一并给出 —— 覆盖发生在哪一目了然。
+pub fn transcript_json(file : TranscriptFile) -> Json {
+  let items : Array[Json] = []
+  for entry in file.entries {
+    items.push(transcript_entry_json(entry))
+  }
   jobj([
     ("session", jstr(file.session_id)),
     // 会话文件路径（就是 PI_MOON_SESSION 指的那份；键名从 trace 改成 file ——
     // 存储层最后一处 trace 命名，R4 m-6）。
     ("file", jstr(file.path)),
-    ("model", model),
+    ("model", transcript_model_json(file.model)),
     ("entries", jarr(items)),
   ])
+}
+
+///|
+/// 最终输出拼接：`entry_lines` 是每条条目逐个 stringify 好的 JSON 文本。
+/// 无过滤时直接拼（不再把 Json 重新序列化一遍）；有过滤时对解析后的结果
+/// 也走同一个顶层形状。键序与 `transcript_json` 一致
+/// （session, file, model, entries），输出逐字节相同 —— golden 用例锁定。
+pub fn transcript_output(
+  file : TranscriptFile,
+  entry_lines : Array[String],
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"session\":")
+  sb.write_string(jstr(file.session_id).stringify())
+  sb.write_string(",\"file\":")
+  sb.write_string(jstr(file.path).stringify())
+  sb.write_string(",\"model\":")
+  sb.write_string(transcript_model_json(file.model).stringify())
+  sb.write_string(",\"entries\":[")
+  for index, line in entry_lines {
+    if index > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(line)
+  }
+  sb.write_string("]}")
+  sb.to_string()
 }
 
 // ─── 完整性校验 ────────────────────────────────────────────────────────────────
