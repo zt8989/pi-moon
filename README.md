@@ -34,7 +34,7 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 - steer / followUp 两条队列（生成中也能说话）；
 - 轮数上限、空闲超时、可重试错误分类、`/continue` 的尾消息修复；
 - 轨迹渲染：lazygit 风格的轨道树；
-- **真实 provider**：读 `~/.pi-moon/` 下自己的 `models.json` / `auth.json` / `settings.json`
+- **真实 provider**：读 `~/.pi-moon/agent/` 下自己的 `models.json` / `auth.json` / `settings.json`
   （与 pi 同形状、异址 —— pi 在 `~/.pi/agent`；`PI_MOON_AGENT_DIR` / `PI_CODING_AGENT_DIR` 可改），
   走 OpenAI 兼容的流式接口，token 增量逐字到达（见 [docs/provider.md](docs/provider.md)）；
 - **真实工具**：read / write / edit / bash / powershell / grep / find / ls 八个内置工具，
@@ -57,7 +57,7 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
   运行中的 shell 进程响应中断（杀进程 + 部分输出保留）；性质与竞态场景语料见
   [docs/async-safety.md](docs/async-safety.md)；
 - **项目上下文与技能**：`AGENTS.md` 一族（家目录 + 祖先链）拼进 system prompt 的
-  `<project_context>` 段；`SKILL.md` 扫 `~/.pi-moon/skills`、`~/.pi/agent/skills`（pi 兼容）、`~/.agents/skills`、
+  `<project_context>` 段；`SKILL.md` 扫 `~/.pi-moon/agent/skills`、`~/.pi/agent/skills`（pi 兼容）、`~/.agents/skills`、
   `<cwd>/.pi/skills` 与祖先链的 `.agents/skills`（`--skill` 可加），清单进
   `<skills>` 段、正文模型按需自己 read，`/skill:<名字>` 显式展开；启动横幅报
   `[Context]` / `[Skills]` / `[Skill conflicts]`
@@ -84,7 +84,7 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
 ```bash
 moon test                        # 纯表 + 整环 + 轨迹树 + provider + 工具 + 会话 + 压缩
 
-# 真实模型：读 ~/.pi-moon/ 下自己的配置
+# 真实模型：读 ~/.pi-moon/agent/ 下自己的配置
 moon run cmd/pi-moon                    # Web UI（默认落盘，可 -c 恢复）
 moon run cmd/pi-moon -- -p "用一句话说明什么是 Elm 架构"   # 一次性模式
 moon run cmd/pi-moon -- --list-models

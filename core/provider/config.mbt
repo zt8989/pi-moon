@@ -434,8 +434,8 @@ fn parse_auth(json : Json?) -> Map[String, String] {
 }
 
 ///|
-/// pi-moon 自己的配置根目录：默认 `~/.pi-moon`（R3 之后的 owner 指令 ——
-/// 不再默认读 pi 的 `~/.pi/agent`，配置冲突从根上消解）。
+/// pi-moon 自己的配置根目录：默认 `~/.pi-moon/agent`（#70 —— 对齐 pi 的
+/// `~/.pi/agent` 层级；pi-moon 配置与 pi 分开，配置冲突从根上消解）。
 /// 覆盖顺序：`PI_MOON_AGENT_DIR` > `PI_CODING_AGENT_DIR`（兼容保留）> 默认。
 pub fn resolve_agent_dir(env : Map[String, String]) -> String {
   match env.get("PI_MOON_AGENT_DIR") {
@@ -465,7 +465,7 @@ fn default_agent_dir(env : Map[String, String]) -> String {
     Some(home) => home
     None => "."
   }
-  trim_trailing_slash(home) + "/.pi-moon"
+  trim_trailing_slash(home) + "/.pi-moon/agent"
 }
 
 ///|

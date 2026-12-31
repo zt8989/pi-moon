@@ -24,7 +24,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "      --api-key <key>      覆盖 models.json / auth.json / 环境变量\n" +
   "      --thinking <level>   off | minimal | low | medium | high | xhigh | max\n" +
   "      --agent-dir <dir>    pi-moon 配置目录（默认 PI_MOON_AGENT_DIR /\n" +
-  "                             PI_CODING_AGENT_DIR 或 ~/.pi-moon）\n" +
+  "                             PI_CODING_AGENT_DIR 或 ~/.pi-moon/agent）\n" +
   "      --max-tokens <n>     请求里的 max_tokens（默认取模型目录里的 maxTokens）\n" +
   "      --temperature <f>    采样温度\n" +
   "      --idle-timeout <s>   流上多久没有任何模型事件算超时（秒，可小数；默认 120；心跳/空包不续命）\n" +
@@ -41,7 +41,7 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "                           （路由链：扩展 → 远程 → 本地；等价环境变量\n" +
   "                           PI_MOON_REMOTE_TOOLS）\n" +
   "      --skill <path>       额外的技能文件或目录（可重复；默认扫\n" +
-  "                             ~/.pi-moon/skills、~/.pi/agent/skills（pi 兼容）\n" +
+  "                             ~/.pi-moon/agent/skills、~/.pi/agent/skills（pi 兼容）\n" +
   "                             与 <cwd>/.pi/skills）\n" +
   "      --show-tool-progress 把工具输出（取最后一行）实时打到 stderr\n" +
   "  -s, --session <file|id>  会话文件路径或会话 id（存在则恢复，否则新建）\n" +
@@ -1706,7 +1706,7 @@ async fn session_file_of(
 
 ///|
 /// 子命令公用的选项解析：`--session/-s <路径|id>`（必填），
-/// `--agent-dir <dir>`（id 解析用，默认 PI_MOON_AGENT_DIR / PI_CODING_AGENT_DIR 或 ~/.pi-moon）。
+/// `--agent-dir <dir>`（id 解析用，默认 PI_MOON_AGENT_DIR / PI_CODING_AGENT_DIR 或 ~/.pi-moon/agent）。
 /// 可选 flag 用 session_flag_opt；本函数在 flag 缺席时才报错。
 async fn session_flag(
   argv : Array[String],

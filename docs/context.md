@@ -10,7 +10,7 @@ YAML / ignore 解析，这里按需求收窄成几条能测的规则）。
 
 | 位置 | 顺序 |
 | --- | --- |
-| `<agent dir>`（`~/.pi-moon`） | 全局，最前 |
+| `<agent dir>`（`~/.pi-moon/agent`） | 全局，最前 |
 | cwd 沿祖先链每层（**从最远的祖先到 cwd**） | 项目级，越近越靠后 |
 
 每层目录按 pi 的候选顺序只取第一个存在的：`AGENTS.override.md` →
@@ -47,7 +47,7 @@ Project-specific instructions and guidelines:
 
 | 位置 | scope |
 | --- | --- |
-| `<agent dir>/skills`（`~/.pi-moon/skills`）+ `~/.pi/agent/skills`（pi 兼容） | `user` |
+| `<agent dir>/skills`（`~/.pi-moon/agent/skills`）+ `~/.pi/agent/skills`（pi 兼容） | `user` |
 | `<家>/.agents/skills`（Claude Code 风格的技能都在这） | `user` |
 | `<cwd>/.pi/skills` | `project` |
 | cwd 祖先链每层的 `.agents/skills`（跳过家目录那层） | `project` |
@@ -126,7 +126,7 @@ Web UI 的输入框没有 `/` 补全，页面 composer 的「+」菜单「插入
 `[Skill conflicts]` 这类诊断段会随技能诊断一起输出：
 
 ```text
- [Context] AGENTS.md, ~/.pi-moon/AGENTS.md
+ [Context] AGENTS.md, ~/.pi-moon/agent/AGENTS.md
 
  [Skills] demo, other
 
