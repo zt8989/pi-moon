@@ -123,3 +123,37 @@ test "drop_unexecutable：远程名册认领的名字保留" {
   assert_eq(kept.map(fn(d) { d.name }), ["bash", "remote_tool"])
   assert_eq(dropped, ["fusion_reason"])
 }
+
+///|
+/// B1：`--idle-timeout` / `--max-call-time` 单位为秒（可小数），内部仍是
+/// 毫秒。小数不能被截断成整数秒（`1.5s` ≠ `1s`）。
+test "parse_args：--idle-timeout/--max-call-time 单位为秒（可小数）" {
+  assert_eq(parse_args(["--idle-timeout", "0.5"]).idle_timeout_ms, 500)
+  assert_eq(parse_args(["--idle-timeout=1.5"]).idle_timeout_ms, 1500)
+  assert_eq(parse_args(["--idle-timeout", "120"]).idle_timeout_ms, 120000)
+  assert_eq(parse_args(["--max-call-time", "2.5"]).max_call_time_ms, 2500)
+  assert_eq(parse_args(["--max-call-time=0"]).max_call_time_ms, 0)
+  // 默认值：idle 120s，max-call-time 关。
+  let defaults = parse_args([])
+  assert_eq(defaults.idle_timeout_ms, 120000)
+  assert_eq(defaults.max_call_time_ms, 0)
+}
+
+///|
+/// B1/m3：非法秒数给 `CliError`（不再静默截断：`0` 秒等于关掉 idle；
+/// 负数没有意义；`0.0001` 秒取整后 0ms 同样拒）。
+test "parse_args：非法秒数抛 BadTimeout" {
+  assert_true(
+    arg_error_or_empty(["--idle-timeout", "0"]).contains("必须是正数秒"),
+  )
+  assert_true(
+    arg_error_or_empty(["--idle-timeout", "-1"]).contains("必须是正数秒"),
+  )
+  assert_true(
+    arg_error_or_empty(["--idle-timeout", "0.0001"]).contains("必须是正数秒"),
+  )
+  assert_true(
+    arg_error_or_empty(["--max-call-time", "-1"]).contains("必须是正数秒"),
+  )
+  assert_true(arg_error_or_empty(["--idle-timeout", "abc"]).contains("not a number"))
+}

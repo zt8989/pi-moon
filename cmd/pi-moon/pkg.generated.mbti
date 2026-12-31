@@ -12,6 +12,7 @@ pub suberror CliError {
   UnknownFlag(flag~ : String)
   BadNumber(value~ : String)
   BadExt(value~ : String)
+  BadTimeout(flag~ : String, value~ : String)
 }
 pub fn CliError::to_string(Self) -> String
 

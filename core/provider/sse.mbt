@@ -79,38 +79,32 @@ fn sse_payload(line : String) -> String? {
 
 ///|
 /// `delta.tool_calls` 的增量。库把它归进 `Ignore`，这里补上。
+/// 返回：这一行是否真的推进了分片（非空 id / name / arguments）。
 fn StreamAccumulator::apply_tool_deltas(
   self : StreamAccumulator,
-  line : String,
-) -> Unit {
-  let payload = match sse_payload(line) {
-    Some(payload) => payload
-    None => return
-  }
-  if payload == "[DONE]" || payload.is_empty() {
-    return
-  }
-  let json = @json.parse(payload) catch { _ => return }
+  json : Json,
+) -> Bool {
   let obj = match json {
     Object(obj) => obj
-    _ => return
+    _ => return false
   }
   let choices = match obj.get("choices") {
     Some(Array(choices)) => choices
-    _ => return
+    _ => return false
   }
   let choice = match choices {
     [Object(choice), ..] => choice
-    _ => return
+    _ => return false
   }
   let delta = match choice.get("delta") {
     Some(Object(delta)) => delta
-    _ => return
+    _ => return false
   }
   let calls = match delta.get("tool_calls") {
     Some(Array(calls)) => calls
-    _ => return
+    _ => return false
   }
+  let mut touched = false
   for item in calls {
     match item {
       Object(call) => {
@@ -120,17 +114,31 @@ fn StreamAccumulator::apply_tool_deltas(
         }
         let draft = self.draft_at(index)
         match jstring(call.get("id")) {
-          Some(id) => if !id.is_empty() { draft.id = id }
+          Some(id) =>
+            if !id.is_empty() {
+              draft.id = id
+              touched = true
+            }
           None => ()
         }
         match jobject(call.get("function")) {
           Some(function) => {
             match jstring(function.get("name")) {
-              Some(name) => draft.name = draft.name + name
+              Some(name) => {
+                draft.name = draft.name + name
+                if !name.is_empty() {
+                  touched = true
+                }
+              }
               None => ()
             }
             match jstring(function.get("arguments")) {
-              Some(arguments) => draft.arguments = draft.arguments + arguments
+              Some(arguments) => {
+                draft.arguments = draft.arguments + arguments
+                if !arguments.is_empty() {
+                  touched = true
+                }
+              }
               None => ()
             }
           }
@@ -140,42 +148,31 @@ fn StreamAccumulator::apply_tool_deltas(
       _ => ()
     }
   }
+  touched
 }
 
 ///|
-/// `usage` 有时搭在**带 choices 的最后一个 chunk** 上（DeepSeek / 一些网关），
-/// 而 `parse_sse_line` 的 choice 分支只认 content / reasoning / finish_reason，
-/// 会把这种块归成 `Ignore`。这里补一刀，两种位置都能拿到。
+/// `usage` 块的记账。`usage` 可能出现在两种位置：空 choices 的收尾 chunk
+/// （`parse_sse_line` 能认）与**带 choices 的最后一个 chunk**（DeepSeek /
+/// 一些网关，`parse_sse_line` 归成 `Ignore`）—— 这里补上后者，两种位置都
+/// 能拿到。返回：这一行是否真的记了账（只记非零 usage；`"usage":null` /
+/// `{}` / 0 token 都不算 —— 防空包 keepalive，M1）。
 fn StreamAccumulator::apply_usage(
   self : StreamAccumulator,
-  line : String,
-) -> Unit {
-  let payload = match sse_payload(line) {
-    Some(payload) => payload
-    None => return
-  }
-  if payload == "[DONE]" || payload.is_empty() {
-    return
-  }
-  let json = @json.parse(payload) catch { _ => return }
+  json : Json,
+) -> Bool {
   let obj = match json {
     Object(obj) => obj
-    _ => return
+    _ => return false
   }
   let usage = match obj.get("usage") {
     Some(Object(usage)) => usage
-    _ => return
+    _ => return false
   }
-  let prompt_tokens = match jint(usage.get("prompt_tokens")) {
-    Some(value) => value
-    None => 0
-  }
-  let completion_tokens = match jint(usage.get("completion_tokens")) {
-    Some(value) => value
-    None => 0
-  }
+  let prompt_tokens = int_field(usage, "prompt_tokens")
+  let completion_tokens = int_field(usage, "completion_tokens")
   if prompt_tokens == 0 && completion_tokens == 0 {
-    return
+    return false
   }
   let reasoning_tokens = match jobject(usage.get("completion_tokens_details")) {
     Some(details) =>
@@ -192,20 +189,57 @@ fn StreamAccumulator::apply_usage(
   self.usage = Some(
     TokenUsage::new(prompt_tokens, completion_tokens, reasoning_tokens),
   )
+  true
 }
 
 ///|
-/// 吃进一行 SSE，返回**这一行**产生的可见增量（若有）。
+/// 一行的消化结果。
 ///
-/// 累积与「立刻通知界面」是两件事：状态要累积，界面要逐字。所以返回值只带
+/// - `delta`：这一行产生的可见增量（若有）；
+/// - `progress`：这一行是否算「模型事件」—— idle 截止点续命的唯一依据
+///   （#62）；心跳注释 / 空行 / 无载荷 chunk 为 false；
+/// - `upstream_error`：`data: {"error":{…}}` 的 message（非 null 的 error
+///   对象才算）—— 读行循环拿到它就立即失败，不等 idle 到点。
+pub(all) struct ApplyOutcome {
+  delta : StreamDelta
+  progress : Bool
+  upstream_error : String?
+} derive(Eq, Debug)
+
+///|
+/// 吃进一行 SSE，返回这一行的消化结果。
+///
+/// 累积与「立刻通知界面」是两件事：状态要累积，界面要逐字。`delta` 只带
 /// 文本 / 思考增量，工具调用在结束时才组装。
+///
+/// 载荷 JSON 只解析一次：工具分片、usage、进度判定共用这一份（修前每行
+/// 被独立解析 4 次）。进度判定口径见 `json_has_payload`（fail-open）。
 pub fn StreamAccumulator::apply_line(
   self : StreamAccumulator,
   line : String,
-) -> StreamDelta {
-  // 先补工具分片与 usage：一个 chunk 里 content 与它们理论上可以同时出现。
-  self.apply_tool_deltas(line)
-  self.apply_usage(line)
+) -> ApplyOutcome {
+  let payload = sse_payload(line)
+  let parsed : Json? = match payload {
+    Some(payload) =>
+      if payload.is_empty() || payload == "[DONE]" {
+        None
+      } else {
+        try {
+          Some(@json.parse(payload))
+        } catch {
+          _ => None
+        }
+      }
+    None => None
+  }
+  let tool_touched = match parsed {
+    Some(json) => self.apply_tool_deltas(json)
+    None => false
+  }
+  let usage_touched = match parsed {
+    Some(json) => self.apply_usage(json)
+    None => false
+  }
   let event = parse_sse_line(line)
   let delta = match event {
     Some(Content(fragment)) => {
@@ -217,7 +251,11 @@ pub fn StreamAccumulator::apply_line(
       DeltaReasoning(fragment)
     }
     Some(Usage(usage)) => {
-      self.usage = Some(usage)
+      // 与 `apply_usage` 同口径：零 token 的 usage 不覆盖已记到的账 ——
+      // 网关 keepalive 带空 usage 时不能把真账冲掉。
+      if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+        self.usage = Some(usage)
+      }
       DeltaNone
     }
     Some(Finish(reason)) => {
@@ -230,7 +268,105 @@ pub fn StreamAccumulator::apply_line(
     }
     _ => DeltaNone
   }
-  delta
+  // 流中错误（OpenRouter 中途报错形态）：提取出来让读行循环立即收工。
+  let upstream_error : String? = match parsed {
+    Some(Object(obj)) =>
+      match obj.get("error") {
+        Some(Object(err)) =>
+          match err.get("message") {
+            Some(String(message)) =>
+              if message.is_empty() {
+                Some("上游流中返回 error 对象（无 message）")
+              } else {
+                Some(message)
+              }
+            _ => Some("上游流中返回 error 对象（无 message）")
+          }
+        _ => None
+      }
+    _ => None
+  }
+  let progress = match delta {
+    DeltaContent(_) | DeltaReasoning(_) => true
+    DeltaNone =>
+      match event {
+        Some(Done) => true
+        Some(Finish(_)) => true
+        // usage 只在非零 token 时算进度（与 apply_usage 同口径，M1）。
+        Some(Usage(_)) => usage_touched
+        _ => tool_touched || usage_touched || json_has_payload(parsed)
+      }
+  }
+  { delta, progress, upstream_error, }
+}
+
+///|
+/// 解析出的 chunk 里有没有「真实载荷」（进度判定的兜底分支，M1）。
+///
+/// fail-open：新型事件宁可续命，也不能把合法慢流当心跳误杀 —— 只有「空壳」
+/// 才不算进度。usage 不在这里判（非零才算，由 `apply_usage` 的返回值定）。
+/// - choices 非空：finish_reason 非空串，或 delta 对象里任一非空字段；
+/// - choices 空 / 缺：false（usage 已由 `usage_touched` 判过）。
+fn json_has_payload(parsed : Json?) -> Bool {
+  let json = match parsed {
+    Some(json) => json
+    None => return false
+  }
+  let obj = match json {
+    Object(obj) => obj
+    _ => return false
+  }
+  match obj.get("choices") {
+    Some(Array(choices)) =>
+      if choices.is_empty() {
+        false
+      } else {
+        choice_has_payload(choices)
+      }
+    _ => false
+  }
+}
+
+///|
+/// 第一个 choice 里有没有真实载荷：finish_reason 非空串，或 delta 对象
+/// 里任一非空字段。content / reasoning 已由 `delta` 判过，这里补「看不见
+/// 但真实」的片。
+fn choice_has_payload(choices : Array[Json]) -> Bool {
+  let choice = match choices {
+    [Object(choice), ..] => choice
+    _ => return false
+  }
+  match choice.get("finish_reason") {
+    Some(String(reason)) => if !reason.is_empty() { return true }
+    _ => ()
+  }
+  match choice.get("delta") {
+    Some(Object(delta)) => delta_has_payload(delta)
+    _ => false
+  }
+}
+
+///|
+/// delta 里任一「非空」字段算载荷（fail-open，M1）：null / "" / [] / {}
+/// 一律不算；role 片也走这里（provider 真实输出的第一个事件）。
+/// 未知新字段（含 `reasoning` / `reasoning_text` 这类 OpenRouter 口径的
+/// 思考增量）算进度 —— 修前的白名单会把这类思考流当心跳挥掉。
+/// `tool_calls` 键跳过：非空数组但 id/name/arguments 全空不是进度，
+/// 由 `apply_tool_deltas` 的 touched 单独决定（N3，口径一致）。
+fn delta_has_payload(delta : Map[String, Json]) -> Bool {
+  for key, value in delta {
+    if key == "tool_calls" {
+      continue
+    }
+    match value {
+      Null => continue
+      String(text) => if !text.is_empty() { return true }
+      Array(items) => if !items.is_empty() { return true }
+      Object(fields) => if !fields.is_empty() { return true }
+      _ => return true
+    }
+  }
+  false
 }
 
 ///|

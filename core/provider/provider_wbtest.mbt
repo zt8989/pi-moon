@@ -403,7 +403,7 @@ test "SSE：文本 + 思考 + 工具分片 + usage + [DONE]" {
   let accumulator = StreamAccumulator::new()
   let deltas : Array[StreamDelta] = []
   for line in lines {
-    deltas.push(accumulator.apply_line(line))
+    deltas.push(accumulator.apply_line(line).delta)
   }
   assert_eq(accumulator.text(), "你好")
   assert_eq(accumulator.thinking(), "想")
@@ -709,8 +709,8 @@ async test "外部工具：按名字路由，事件两头都发，内置工具�
   run_tools_with_hooks(
     state,
     [
-      { id: "e1", name: "ext_echo", arguments: "{\"text\":\"hi\"}" },
-      { id: "r1", name: "read", arguments: "{\"path\":\"missing-file\"}" },
+      { id: "e1", name: "ext_echo", arguments: "{\"text\":\"hi\"}", },
+      { id: "r1", name: "read", arguments: "{\"path\":\"missing-file\"}", },
     ],
     dispatch,
     noop_hooks(),
@@ -729,9 +729,8 @@ async test "外部工具：按名字路由，事件两头都发，内置工具�
   let results : Array[String] = []
   for action in actions {
     match action {
-      @action.ToolResult(result) => {
+      @action.ToolResult(result) =>
         results.push(@message.contents_text(result.content))
-      }
       _ => ()
     }
   }
@@ -774,10 +773,12 @@ test "resolve_agent_dir：默认 ~/.pi-moon；PI_MOON_AGENT_DIR > PI_CODING_AGEN
 async test "load_pi_config：无目录首启自建；缺 settings 回默认；自己的 settings 生效" {
   let dir = "_build/config-test/home"
   // 清掉上次可能留下的 settings。
-  @fs.remove(dir + "/settings.json") catch { _ => () }
+  @fs.remove(dir + "/settings.json") catch {
+    _ => ()
+  }
   let config = load_pi_config(agent_dir=dir)
   // 首启自建：目录被创建。
-  assert_true((@sys.exists(dir) catch { _ => false }))
+  assert_true(@sys.exists(dir) catch { _ => false })
   // 缺 settings.json → 默认值（不是错误）。
   assert_true(config.default_provider is None)
   assert_true(config.default_tools is None)
@@ -794,5 +795,825 @@ async test "load_pi_config：无目录首启自建；缺 settings 回默认；�
   assert_eq(config2.default_provider, Some("prov-x"))
   assert_eq(config2.default_tools, Some(["bash"]))
   assert_true(config2.diagnostics.is_empty())
-  @fs.remove(dir + "/settings.json") catch { _ => () }
+  @fs.remove(dir + "/settings.json") catch {
+    _ => ()
+  }
+}
+
+// ─── #62：传输层早期取消后回合循环无限挂起 ───────────────────────────────
+//
+// 复现路径：网关的上游调用死了（magpie 记 499），但对客户端的 SSE 连接
+// 靠 keepalive 字节保活（`: ping` 注释 / 空行 / 空包 chunk）。修前「每读到
+// 一行就重置 idle」——心跳行也算行，idle 永不触发，回合循环无限等。
+// 修后只有「模型事件」续命，另有 `--max-call-time` 总时长硬顶兜底。
+
+///|
+///|
+/// 进度判定（`ApplyOutcome.progress`）的分类表（#62 / 评审 M1）。
+///
+/// 不算进度：心跳注释、空行、非 data 行、空载荷、无 choices 载荷也无非零
+/// usage 的空包 JSON、null/空串/空数组/空对象字段、畸形 JSON。
+/// 算进度：文本增量、role 片、`reasoning` / `reasoning_text` 这类 OpenRouter
+/// 口径思考字段与其它未知非空字段（fail-open）、tool_calls 分片、非零
+/// usage、finish、[DONE]。
+test "apply_line 进度表：心跳/空行/空包不算进度，真实事件算" {
+  let acc = StreamAccumulator::new()
+  // ── 不续命 ──
+  assert_false(acc.apply_line(": ping").progress)
+  assert_false(acc.apply_line("").progress)
+  assert_false(acc.apply_line("event: keepalive").progress)
+  assert_false(acc.apply_line("data: ").progress)
+  assert_false(acc.apply_line("data: {\"choices\":[]}").progress)
+  assert_false(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}").progress,
+  )
+  assert_false(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{\"content\":null}}]}").progress,
+  )
+  assert_false(acc.apply_line("data: {\"choices\":[],\"usage\":null}").progress)
+  assert_false(acc.apply_line("data: {\"choices\":[],\"usage\":{}}").progress)
+  assert_false(
+    acc.apply_line(
+      "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}",
+    ).progress,
+  )
+  assert_false(acc.apply_line("data: {bad").progress)
+  // ── 续命 ──
+  assert_true(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}").progress,
+  )
+  assert_true(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}").progress,
+  )
+  // 修前白名单不认 reasoning / reasoning_text，这类思考流会被当心跳挥掉（M1）。
+  assert_true(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{\"reasoning\":\"x\"}}]}").progress,
+  )
+  assert_true(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{\"reasoning_text\":\"x\"}}]}").progress,
+  )
+  // 未知非空字段 fail-open：新型事件宁可续命，也别误杀合法慢流。
+  assert_true(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{\"foo\":1}}]}").progress,
+  )
+  assert_true(
+    acc.apply_line(
+      "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"c\\\"\"}}]}}]}",
+    ).progress,
+  )
+  assert_true(
+    acc.apply_line(
+      "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}",
+    ).progress,
+  )
+  // usage 搭在带 choices 的 chunk 上（DeepSeek / 网关形态）也算。
+  assert_true(
+    acc.apply_line(
+      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}",
+    ).progress,
+  )
+  assert_true(
+    acc.apply_line(
+      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+    ).progress,
+  )
+  assert_true(acc.apply_line("data: [DONE]").progress)
+  // ── 流中 error（评审 m8）──
+  // 不算进度，但会被提取出来让读行循环立即收工。
+  let outcome = acc.apply_line("data: {\"error\":{\"message\":\"rate limited\"}}")
+  assert_false(outcome.progress)
+  assert_true(outcome.upstream_error is Some(_))
+  // error:null 是正常 chunk 的可选字段，不算错误。
+  assert_true(
+    acc.apply_line("data: {\"choices\":[{\"delta\":{}}],\"error\":null}").upstream_error is None,
+  )
+  // tool_calls 非空数组但 id/name/arguments 全空：不是进度（N3，与
+  // apply_tool_deltas 的 touched 同口径；非空分片的续命已在上面的用例）。
+  assert_false(
+    acc.apply_line(
+      "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}",
+    ).progress,
+  )
+}
+
+///|
+/// N1：流中 error 的定性只允许 Timeout / Network —— 上游透传文案里的
+/// abort / model / api key 字样不得判成 Aborted / Model / Auth（那会让
+/// 可重试错误变成不可重试，Aborted 还会被当成用户主动中止展示）。
+test "classify_upstream_error 只产出 Timeout 或 Network" {
+  assert_true(
+    classify_upstream_error("Upstream request aborted") == @common.Network,
+  )
+  assert_true(
+    classify_upstream_error("Model is overloaded, try later") == @common.Network,
+  )
+  assert_true(classify_upstream_error("invalid api key") == @common.Network)
+  assert_true(
+    classify_upstream_error("HTTP 401 unauthorized") == @common.Network,
+  )
+  assert_true(classify_upstream_error("request timed out") == @common.Timeout)
+  assert_true(classify_upstream_error("上游超时") == @common.Timeout)
+}
+
+///|
+/// #62 的根因复现（守卫单元层）：每 100ms 一条心跳注释、永不 [DONE]、
+/// 永不关连接。修前：每行都重置 idle → 永不超时；修后：心跳不续命，
+/// idle 照常到点。
+async test "read_line_guarded 心跳注释不续命，idle 照常到点" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let done : @ref.Ref[Bool] = @ref.Ref(false)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+        )
+        conn.flush()
+        // 永远的心跳：客户端收工后 write 会失败，allow_failure 吞掉；
+        // done 翻真是正常出口。
+        while !done.val {
+          @async.sleep(50)
+          conn.write_string(": ping\n\n")
+          conn.flush()
+        }
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let client = @http.post_stream("http://127.0.0.1:\{server.addr.port()}")
+    let _ = client.end_request()
+    let clock : CallClock = {
+      started_at: @async.now(),
+      idle_ms: 600,
+      total_ms: 0,
+    }
+    let acc = StreamAccumulator::new()
+    let deadline : @ref.Ref[Int64] = @ref.Ref(clock.initial_progress_deadline())
+    let started = @async.now()
+    let outcome : @ref.Ref[LineOutcome] = @ref.Ref(GotLine(""))
+    let lines : @ref.Ref[Int] = @ref.Ref(0)
+    // M3：外层硬超时 —— 守卫一旦回归（心跳又续命），这里 8s 收不了工就
+    // 必然红，而不是把整个测试进程挂死。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        for ;; {
+          let result = read_line_guarded(
+            client,
+            clock,
+            deadline.val,
+            fn() { false },
+          )
+          outcome.val = result
+          match result {
+            GotLine(line) => {
+              lines.val = lines.val + 1
+              let digested = acc.apply_line(line)
+              if digested.progress {
+                deadline.val = @async.now() + clock.idle_ms.to_int64()
+              }
+            }
+            _ => break
+          }
+        }
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    done.val = true
+    client.close()
+    // 心跳行被消费（首行 delta + 若干 ping），但进度只认模型事件：
+    // 600ms 无模型事件 → idle 到点，而不是永远等下去。
+    assert_true(finished)
+    assert_true(outcome.val is GuardIdleTimeout)
+    assert_true(lines.val >= 2)
+    assert_true(elapsed < 1500)
+  }
+}
+
+///|
+/// 真实增量持续到达时 idle 被正当续命；总时长硬顶（--max-call-time）兜住
+/// 「合法却永不收尾」的流。
+async test "read_line_guarded 总时长硬顶：真实增量续命 idle 也会被掐" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let done : @ref.Ref[Bool] = @ref.Ref(false)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        let mut n = 0
+        while !done.val {
+          n = n + 1
+          conn.write_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"b\{n} \"}}]}\n\n",
+          )
+          conn.flush()
+          @async.sleep(100)
+        }
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let client = @http.post_stream("http://127.0.0.1:\{server.addr.port()}")
+    let _ = client.end_request()
+    // idle 10s（永远赶不上：每 100ms 就有真实增量），总时长 600ms。
+    let clock : CallClock = {
+      started_at: @async.now(),
+      idle_ms: 10000,
+      total_ms: 600,
+    }
+    let acc = StreamAccumulator::new()
+    let deadline : @ref.Ref[Int64] = @ref.Ref(clock.initial_progress_deadline())
+    let started = @async.now()
+    let outcome : @ref.Ref[LineOutcome] = @ref.Ref(GotLine(""))
+    let lines : @ref.Ref[Int] = @ref.Ref(0)
+    // M3：外层硬超时，同上。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        for ;; {
+          let result = read_line_guarded(
+            client,
+            clock,
+            deadline.val,
+            fn() { false },
+          )
+          outcome.val = result
+          match result {
+            GotLine(line) => {
+              lines.val = lines.val + 1
+              let digested = acc.apply_line(line)
+              if digested.progress {
+                deadline.val = @async.now() + clock.idle_ms.to_int64()
+              }
+            }
+            _ => break
+          }
+        }
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    done.val = true
+    client.close()
+    assert_true(finished)
+    assert_true(outcome.val is GuardTotalTimeout)
+    assert_true(elapsed < 1500)
+    assert_true(lines.val >= 3)
+  }
+}
+
+///|
+/// 中途断流（EOF，无 [DONE] 无 finish）：一个字节都没收到时按网络错误
+/// 重试，报错带 provider/model 上下文。
+async test "stream_completion EOF 断流按网络错误收工，报错带上下文" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        // 什么都不发，直接收尾：客户端读到 EOF，什么都没攒下。
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let state = stream_test_state()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action), }
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 3000,
+    }
+    stream_completion(resolved, state, options, noop_hooks(), dispatch)
+    let failure = last_llm_failure(actions)
+    // 空流按「截断」处理：kind=Network（可重试），文案带 provider/model。
+    assert_true(failure is Some(_))
+    let (kind, _, error) = failure.unwrap()
+    assert_true(kind == @common.Network)
+    assert_true(error.contains("demo/m1"))
+    assert_true(error.contains("stream ended before finish/[DONE]"))
+  }
+}
+
+///|
+/// #62 的端到端复现：网关上游死后靠心跳保活（每 50ms 一条 `: ping`），
+/// idle 设 600ms。修前：回合循环无限挂起；修后：秒级报 timeout 走重试，
+/// 报错带 provider/model/耗时/调参提示。
+async test "stream_completion 心跳保活不再无限挂起（#62）" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let done : @ref.Ref[Bool] = @ref.Ref(false)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{\"content\":\"first \"}}]}\n\n",
+        )
+        conn.flush()
+        while !done.val {
+          @async.sleep(50)
+          conn.write_string(": ping\n\n")
+          conn.flush()
+        }
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let state = stream_test_state()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action), }
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 600,
+    }
+    let started = @async.now()
+    // M3：外层硬超时 —— 守卫一旦回归（心跳又续命 / TTFT 又无限等），
+    // 8s 收不了工就必然红，而不是把整个测试进程挂死。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        stream_completion(resolved, state, options, noop_hooks(), dispatch)
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    done.val = true
+    // 秒级收工，绝不无限等。
+    assert_true(finished)
+    assert_true(elapsed < 1500)
+    let failure = last_llm_failure(actions)
+    assert_true(failure is Some(_))
+    let (kind, cause, error) = failure.unwrap()
+    assert_true(kind == @common.Timeout)
+    assert_true(cause == Some(@common.CauseTimeout))
+    assert_true(error.contains("demo/m1"))
+    // #59 字段锁定：尝试序号、已等耗时、秒单位（B1：600ms → "0.6s"）。
+    assert_true(error.contains("第 1/2 次尝试"))
+    assert_true(error.contains("已等"))
+    assert_true(error.contains("空闲超时：0.6s"))
+    assert_true(error.contains("--idle-timeout"))
+    // 半截正文照常进过环（首个 delta 送达了）。
+    let mut got_delta = false
+    for action in actions {
+      match action {
+        @action.LlmDelta(_) => got_delta = true
+        _ => ()
+      }
+    }
+    assert_true(got_delta)
+  }
+}
+
+///|
+/// 正常路径零行为变化：完整流（首字 + finish + [DONE]）照常 LlmDone。
+async test "stream_completion 正常流照常完成（真实增量续命，完整流照常 LlmDone）" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+        )
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        conn.write_string("data: [DONE]\n\n")
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let state = stream_test_state()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action), }
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 3000,
+    }
+    stream_completion(resolved, state, options, noop_hooks(), dispatch)
+    let failure = last_llm_failure(actions)
+    assert_true(failure is None)
+    let mut done_text = ""
+    for action in actions {
+      match action {
+        @action.LlmDone(data) =>
+          for block in data.message.content {
+            match block {
+              @message.Text(text) => done_text = done_text + text
+              _ => ()
+            }
+          }
+        _ => ()
+      }
+    }
+    assert_eq(done_text, "你好")
+  }
+}
+
+///|
+/// TTFT 挂起（网关收下请求永不回头）：修前无限等；修后 idle 到点报
+/// 「响应头超时」，kind=Timeout 可重试。
+async test "stream_completion TTFT 挂起不再无限等（#62）" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, _conn) => {
+        // 收下请求，不 send_response：客户端挂在等响应头上。
+        return
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let state = stream_test_state()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action), }
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 600,
+    }
+    let started = @async.now()
+    // M3：外层硬超时（TTFT 守卫一旦回归成裸 end_request 就会无限等）。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        stream_completion(resolved, state, options, noop_hooks(), dispatch)
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    let failure = last_llm_failure(actions)
+    assert_true(finished)
+    assert_true(failure is Some(_))
+    let (kind, cause, error) = failure.unwrap()
+    assert_true(kind == @common.Timeout)
+    assert_true(cause == Some(@common.CauseTimeout))
+    assert_true(error.contains("响应头超时"))
+    assert_true(error.contains("--idle-timeout"))
+    assert_true(elapsed < 1500)
+  }
+}
+
+///|
+/// 真实增量持续到达 + `--max-call-time`：idle 一直被正当续命，硬顶到点收工。
+async test "stream_completion 总时长硬顶收工（--max-call-time）" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let done : @ref.Ref[Bool] = @ref.Ref(false)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        let mut n = 0
+        while !done.val {
+          n = n + 1
+          conn.write_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"b\{n} \"}}]}\n\n",
+          )
+          conn.flush()
+          @async.sleep(100)
+        }
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let state = stream_test_state()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action), }
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 5000,
+      max_call_time_ms: 800,
+    }
+    let started = @async.now()
+    // M3：外层硬超时，同上。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        stream_completion(resolved, state, options, noop_hooks(), dispatch)
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    done.val = true
+    let failure = last_llm_failure(actions)
+    assert_true(finished)
+    assert_true(failure is Some(_))
+    let (kind, cause, error) = failure.unwrap()
+    assert_true(kind == @common.Timeout)
+    assert_true(cause == Some(@common.CauseTimeout))
+    assert_true(error.contains("总时长超限"))
+    assert_true(error.contains("--max-call-time 0.8s 已到"))
+    assert_true(error.contains("按每次尝试计"))
+    assert_true(error.contains("--max-call-time"))
+    assert_true(elapsed < 1500)
+  }
+}
+
+///|
+/// TTFT 阶段的中断（Esc 在首字前）：end_request_guarded 的中断轮询生效，
+/// ~100ms 内回 aborted。
+async test "stream_completion TTFT 阶段中断秒级生效" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, _conn) => { return })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let state = stream_test_state()
+    let actions : Array[@action.AgentAction] = []
+    let dispatch : @runtime.Dispatch = { emit: action => actions.push(action), }
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 10000,
+    }
+    let hooks : ProviderHooks = { ..noop_hooks(), should_abort: fn() { true }, }
+    let started = @async.now()
+    // M3：外层硬超时（中断轮询一旦回归就要干等 idle 或永远挂死）。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        stream_completion(resolved, state, options, hooks, dispatch)
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    let failure = last_llm_failure(actions)
+    assert_true(finished)
+    assert_true(failure is Some(_))
+    let (kind, cause, _) = failure.unwrap()
+    assert_true(kind == @common.Aborted)
+    assert_true(cause == Some(@common.CauseUser))
+    assert_true(elapsed < 1500)
+  }
+}
+
+///|
+/// M2：压缩路径（summarization_call）与主调用同一套守卫 —— 网关上游死后
+/// 靠心跳保活时，idle 照常到点，报错带 provider/model 上下文与调参提示。
+async test "summarization_call 心跳保活不再无限挂起" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let done : @ref.Ref[Bool] = @ref.Ref(false)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{\"content\":\"partial \"}}]}\n\n",
+        )
+        conn.flush()
+        while !done.val {
+          @async.sleep(50)
+          conn.write_string(": ping\n\n")
+          conn.flush()
+        }
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 600,
+    }
+    let result : @ref.Ref[Result[SummaryResult, String]] = @ref.Ref(Err(""))
+    let started = @async.now()
+    // M3：外层硬超时，守卫回归时必然红而不是挂死。
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        result.val = summarization_call(
+          resolved,
+          "SYS",
+          "USER",
+          options,
+          512,
+          fn() { false },
+        )
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    done.val = true
+    assert_true(finished)
+    assert_true(elapsed < 1500)
+    match result.val {
+      Err(message) => {
+        assert_true(message.contains("空闲超时"))
+        assert_true(message.contains("demo/m1"))
+        assert_true(message.contains("--idle-timeout"))
+      }
+      Ok(_) => abort("expected idle timeout failure")
+    }
+  }
+}
+
+///|
+/// M2：压缩路径的 TTFT 守卫 —— 网关收下请求永不回头时报「响应头超时」。
+async test "summarization_call TTFT 挂起不再无限等" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, _conn) => {
+        // 收下请求，不 send_response：客户端挂在等响应头上。
+        return
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 600,
+    }
+    let result : @ref.Ref[Result[SummaryResult, String]] = @ref.Ref(Err(""))
+    let started = @async.now()
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        result.val = summarization_call(
+          resolved,
+          "SYS",
+          "USER",
+          options,
+          512,
+          fn() { false },
+        )
+      })
+      true
+    } catch {
+      _ => false
+    }
+    let elapsed = @async.now() - started
+    assert_true(finished)
+    assert_true(elapsed < 1500)
+    match result.val {
+      Err(message) => assert_true(message.contains("响应头超时"))
+      Ok(_) => abort("expected TTFT timeout failure")
+    }
+  }
+}
+
+///|
+/// M2：压缩路径正常流照常拿到摘要（守卫不影响健康流）。
+async test "summarization_call 正常流照常拿到摘要" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever() <| ((_request, _body, conn) => {
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "text/event-stream",
+        })
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{\"content\":\"摘要内容\"}}]}\n\n",
+        )
+        conn.write_string(
+          "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        conn.write_string("data: [DONE]\n\n")
+        conn.end_response()
+      })
+    }
+    group.add_defer(() => server.close())
+    let config = test_config(
+      "{\"providers\":{\"demo\":{\"baseUrl\":\"http://127.0.0.1:\{server.addr.port()}\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\"}]}}}",
+      "{}",
+      "{}",
+    )
+    let resolved = config.resolve(provider="demo", model="m1")
+    let options : ChatOptions = {
+      ..ChatOptions::defaults(),
+      idle_timeout_ms: 3000,
+    }
+    let result : @ref.Ref[Result[SummaryResult, String]] = @ref.Ref(Err(""))
+    let finished = try {
+      @async.with_timeout(8000, async fn() {
+        result.val = summarization_call(
+          resolved,
+          "SYS",
+          "USER",
+          options,
+          512,
+          fn() { false },
+        )
+      })
+      true
+    } catch {
+      _ => false
+    }
+    assert_true(finished)
+    match result.val {
+      Ok(summary) => assert_eq(summary.text, "摘要内容")
+      Err(message) => abort("expected Ok, got: " + message)
+    }
+  }
+}
+
+///|
+/// 测试公用：一个带 system prompt 的初始 state（ModelInit 指向 demo/m1）。
+fn stream_test_state() -> @state.AgentState {
+  let (state, _) = @loop.reduce(
+    @state.create_initial_state({
+      system_prompt: "",
+      provider_name: "demo",
+      model_id: "m1",
+      thinking_level: "off",
+      tool_names: [],
+      max_turns: None,
+      max_llm_attempts: 2,
+      llm_timeout_ms: 120000L,
+      session_id: "s-stream",
+      cwd: ".",
+      session_path: "",
+      trace: None,
+    }),
+    @action.ModelInit({
+      provider: "demo",
+      model_id: "m1",
+      thinking_level: "off",
+      reasoning: false,
+      capabilities: @action.no_capabilities,
+      context_window: 1000,
+    }),
+    1L,
+  )
+  state
+}
+
+///|
+/// 取最后一条 llm.failed 的 (kind, cause, error)；没有则 None。
+fn last_llm_failure(
+  actions : Array[@action.AgentAction],
+) -> (@common.LlmErrorKind, @common.StopCause?, String)? {
+  let mut found : (@common.LlmErrorKind, @common.StopCause?, String)? = None
+  for action in actions {
+    match action {
+      @action.LlmFailed(data) => found = Some((data.kind, data.cause, data.error))
+      _ => ()
+    }
+  }
+  found
 }

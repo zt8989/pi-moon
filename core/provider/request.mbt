@@ -13,8 +13,13 @@ pub(all) struct ChatOptions {
   thinking_level : String?
   temperature : Double?
   max_tokens : Int32?
-  /// 空闲超时：流上这么久没有一行数据就掐（毫秒）。
+  /// 空闲超时：流上这么久**没有任何模型事件**就掐（毫秒；CLI 单位为秒）。
+  /// 心跳（SSE 注释）、空行与无载荷 chunk 不算事件，不会续命（#62）。
   idle_timeout_ms : Int32
+  /// 单次 LLM 调用的总时长上限（毫秒；CLI 单位为秒），0 = 不限（默认）。
+  /// idle 被真实增量持续续命、用户又想要硬顶时的最后防线（#59）。
+  /// 按**每次尝试**计：重试后重新起算。
+  max_call_time_ms : Int32
 } derive(Eq, Debug)
 
 ///|
@@ -25,6 +30,7 @@ pub fn ChatOptions::defaults() -> ChatOptions {
     temperature: None,
     max_tokens: None,
     idle_timeout_ms: 120000,
+    max_call_time_ms: 0,
   }
 }
 
