@@ -1,10 +1,12 @@
 /* composer 模型位（ModelPicker）：胶囊触发器 + 两级菜单（模型 / 思考档位）。
- * 触发器样式对齐 ChatInput 的 .toggle（高 34px 胶囊），允许被压缩到只剩图标。 */
+ * 触发器样式对齐 ChatInput 的 .toggle（高 34px 胶囊）。宽度不足时只留图标：
+ * 标签挂 ChatInput 的 .toggleLabel，由容器级 collapsedToggles 统一折叠
+ * （判定基准恒为展开态，见 ModelPicker.tsx）；胶囊不自身吸收压缩（flex-shrink:0），
+ * 否则容器看不见溢出、折叠永不触发。 */
 
 .pill {
   display: inline-flex;
-  flex-shrink: 1;
-  min-width: 0;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   gap: 4px;
@@ -43,20 +45,7 @@
 
 .label {
   overflow: hidden;
-  min-width: 0;
-  text-overflow: clip;
   white-space: nowrap;
-}
-
-/* 空间不足：只留模型图标（ModelPicker.tsx 的 ResizeObserver 切换此类） */
-.collapsed {
-  padding: 0 9px;
-  border-radius: 17px;
-
-  .label,
-  .arrow {
-    display: none;
-  }
 }
 
 .arrow {

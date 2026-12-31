@@ -1037,14 +1037,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.add(controller)
   }
   // pi-moon：请求发出前把会话上的模型选择同步给服务端（请求头，issue #51）。
-  // 选择存在会话上并随会话持久化；未选（undefined）发空值，由服务端保持默认。
+  // 选择存在会话上并随会话持久化；未选（undefined）发空串，由服务端保持默认
+  // （协调口径：新会话默认 = 服务端默认，发空头）——不回退 localStorage 的 thinking
+  // 开关：它对应的「深度思考」toggle 已被模型位取代，成了用户无法修改的隐藏值，
+  // 回退会让默认模型（多不公布 off 档）每条消息刷一行忽略日志。
   // x-pi-moon-session 是页面会话 id，服务端据此把请求绑到对应的内核会话（issue #38）。
   const session = getSession(sessionId)
-  const { thinking } = useSettings.getState()
   setStreamReplyHeaders({
     'x-pi-moon-model': session?.model ?? '',
     'x-pi-moon-provider': session?.provider ?? '',
-    'x-pi-moon-thinking': session?.thinkingLevel ?? (thinking ? 'high' : 'off'),
+    'x-pi-moon-thinking': session?.thinkingLevel ?? '',
     'x-pi-moon-search': String(initial.search ?? false),
     'x-pi-moon-session': sessionId,
   })

@@ -1,6 +1,5 @@
 declare const styles: {
   readonly "pill": string;
-  readonly "collapsed": string;
   readonly "icon": string;
   readonly "label": string;
   readonly "arrow": string;

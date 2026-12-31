@@ -51,15 +51,15 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 
 - `Session` 新增可选字段 `model? / provider? / thinkingLevel?`（随 IndexedDB 持久化；不升 DB 版本）。
 - `createReply(session)` 从会话取模型与思考档位（未选回落旧的全局深度思考开关）；`AssistantMessage` 新增 `thinkingLevel?` 快照。
-- `streamReply` 每轮从会话现读选择组装请求头：`x-pi-moon-model`（未选发空串，服务端保持默认）、`x-pi-moon-provider`（同名 id 消歧，未选发空串）、`x-pi-moon-thinking`（档位名；未选发空串 = 服务端保持默认档位，避免对不公布 `off` 的默认模型每轮刷忽略日志）、`x-pi-moon-search`、`x-pi-moon-session`。
+- `streamReply` 每轮从会话现读选择组装请求头：`x-pi-moon-model`（未选发空串，服务端保持默认）、`x-pi-moon-provider`（同名 id 消歧，未选发空串）、`x-pi-moon-thinking`（档位名；未选恒发空串 = 服务端保持默认档位，不回退 localStorage 的 `thinking` 开关——它对应的「深度思考」toggle 已被模型位取代，成了用户无法修改的隐藏值，回退会让不公布 `off` 的默认模型每轮刷忽略日志）、`x-pi-moon-search`、`x-pi-moon-session`。
 - 新增 `setSessionModel(sessionId, { model?, provider?, thinkingLevel? })`：部分更新并持久化，下一轮发送生效；重新生成 / 编辑 / 续写 / 重试路径自动沿用会话值。
 - `sendMessage(null)` 建新会话时应用欢迎页的待定选择（`usePendingSelection`，见 §9）。
 
 ## 9. src/components/chatInput/ModelPicker.tsx + services/models.ts — 模型位
 
 - `services/models.ts`（新）：`useModelsStore`（清单 / 全局默认 / 各会话服务端默认）、`loadModels()` 解析 `GET /models`、`initModels()` App 启动调一次、`useServerDefault(sessionId)` 切会话时带 `x-pi-moon-session` 复取 `/models` 拿该会话默认、`usePendingSelection` 欢迎页（sessionId=null）待定选择。
-- `ModelPicker`：composer 胶囊触发器（`模型显示名 · 档位`，未选显示「默认模型」；宽度不足只留图标，ResizeObserver 监听触发器自身）。两级菜单（`useAnchoredPosition({ side: 'top', align: 'end', maxHeight: 320 })` 向上展开）：第一级「默认（服务端）」+ 按 `owned_by` 分组的模型列表；第二级为所选模型公布的 `thinking_levels`（≤1 档时跳过，`reasoning:false` 模型无二级菜单）。导出 `openModelPicker(sessionId)` 供阶段 2 的「+」菜单打开模型位。
-- `ChatInput` 的「深度思考」toggle 被模型位取代（全局 `thinking` localStorage 开关仅作未选会话的老值回退）；「智能搜索」保留不动。
+- `ModelPicker`：composer 胶囊触发器（`模型显示名 · 档位`，未选显示「默认模型」；宽度不足只留图标——标签挂 ChatInput 的 `.toggleLabel`，由容器级 `collapsedToggles` 统一折叠，判定基准恒为展开态容器自然宽度，胶囊自身 `flex-shrink:0` 不吸收压缩，无反馈环抖动）。两级菜单（`useAnchoredPosition({ side: 'top', align: 'end', maxHeight: 320 })` 向上展开）：第一级「默认（服务端）」+ 按 `owned_by` 分组的模型列表；第二级为所选模型公布的 `thinking_levels`（≤1 档时跳过，`reasoning:false` 模型无二级菜单）。导出 `openModelPicker(sessionId)` 供阶段 2 的「+」菜单打开模型位。
+- `ChatInput` 的「深度思考」toggle 被模型位取代（localStorage 的 `thinking` 开关不再是请求头来源：档位要么显式选在会话上，要么发空串跟随服务端默认）；「智能搜索」保留不动。
 
 ## 10. src/services/api/types.ts 等 — 类型放宽
 

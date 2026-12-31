@@ -21,6 +21,7 @@ import {
   type ChatModelInfo,
 } from '../../services/models.js'
 import { useTranslate, type TranslationKey } from '../../i18n/index.js'
+import chatInputStyles from './ChatInput.module.css'
 import styles from './ModelPicker.module.css'
 
 /** 思考档位 → i18n 键；全集之外的档位（未来服务端扩展）原样展示 */
@@ -71,7 +72,6 @@ export const ModelPicker = ({ sessionId }: { sessionId: string | null }) => {
   const [open, setOpen] = useState(false)
   const [panel, setPanel] = useState<Panel>('model')
   const [levelTarget, setLevelTarget] = useState<ChatModelInfo | null>(null)
-  const [collapsed, setCollapsed] = useState(false)
 
   const models = useModelsStore((state) => state.models)
   const session = useChatStore((state) =>
@@ -127,17 +127,34 @@ export const ModelPicker = ({ sessionId }: { sessionId: string | null }) => {
   )
   useDismiss(open, [anchorRef, floatingRef], close, { captureEscape: true })
 
+  // 宽度不足时只留图标：加入 ChatInput 的容器级折叠（collapsedToggles）。
+  // 判定基准恒为「全部标签展开」的容器自然宽度（先移除折叠类再测溢出），
+  // 不随折叠状态自身变化 → 无反馈环抖动；胶囊 flex-shrink:0，溢出能被容器看见。
+  // 自己也观察容器与胶囊：模型名 / 档位文案变化或 ChatInput 重渲染重置容器类后，
+  // 同口径重测（两处决策函数相同，结果一致，不互相打架）。
   useLayoutEffect(() => {
     const pill = anchorRef.current
-    if (!pill) {
+    const container = pill?.parentElement
+    if (
+      !pill ||
+      !container ||
+      !container.classList.contains(chatInputStyles.toggles)
+    ) {
       return
     }
-    const update = () => setCollapsed(pill.scrollWidth > pill.clientWidth)
+    const update = () => {
+      container.classList.remove(chatInputStyles.collapsedToggles)
+      container.classList.toggle(
+        chatInputStyles.collapsedToggles,
+        container.scrollWidth > container.clientWidth
+      )
+    }
     update()
     const observer = new ResizeObserver(update)
+    observer.observe(container)
     observer.observe(pill)
     return () => observer.disconnect()
-  }, [anchorRef, label])
+  })
 
   const update = (selection: {
     model?: string | null
@@ -195,7 +212,7 @@ export const ModelPicker = ({ sessionId }: { sessionId: string | null }) => {
       <button
         ref={anchorRef}
         type="button"
-        className={clsx(styles.pill, collapsed && styles.collapsed)}
+        className={styles.pill}
         aria-label={t('modelPicker')}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -204,7 +221,7 @@ export const ModelPicker = ({ sessionId }: { sessionId: string | null }) => {
         <span className={styles.icon}>
           <IconThinkOutline14 />
         </span>
-        <span className={styles.label}>{label}</span>
+        <span className={clsx(chatInputStyles.toggleLabel, styles.label)}>{label}</span>
         <span className={styles.arrow}>
           <IconChevronDownOutline14 />
         </span>
