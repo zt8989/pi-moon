@@ -57,9 +57,14 @@ pi-moon 的工具面只有 shell（默认 bash，Windows 下再加 powershell）
 对自己做查看与修改：
 
 ```bash
-pi-moon session get --session "$PI_MOON_SESSION"          # JSONL → transcript（中间态）
-pi-moon session patch --session "$PI_MOON_SESSION" --json '<patch>'
+pi-moon session get                                        # JSONL → transcript（中间态）
+pi-moon session patch --json '<patch>'
 ```
+
+省略 `--session` 时两条子命令读环境变量 `PI_MOON_SESSION`；显式
+`--session <file|id>` 优先于环境变量 —— 要看别的会话才传。目标可以是文件
+路径或会话 id（id 走 sessions/ 目录解析，`--agent-dir` 语义不变）；都没给
+就报用法错误，不猜。
 
 ### get：带 ref 的中间态
 
@@ -168,6 +173,10 @@ moon run cmd/pi-moon -- -s logs/today.jsonl -p "继续"
 
 # 按 id 恢复（退出提示给的那条命令；先在 cwd 目录扫，找不到再扫其它目录）
 pi-moon --session 01a17290-d39e-7e4f-a66a-1f3668ba612c
+
+# 模型自改会话（bash 里省略 --session 即读 PI_MOON_SESSION）
+pi-moon session get
+pi-moon session patch --json '{...}'
 
 # 恢复 sessions 目录里最新的那份
 moon run cmd/pi-moon -- -c -p "刚才说到哪了？"

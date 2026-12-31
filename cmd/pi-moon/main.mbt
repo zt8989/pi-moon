@@ -9,10 +9,11 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "\n" +
   "用法:\n" +
   "  pi-moon                      Web UI（浏览器打开提示的地址；默认落盘，可 -c 恢复）\n" +  "  pi-moon -p \"你的问题\"        跑一条就退出\n" +
-  "  pi-moon session get --session <file|id>\n" +
+  "  pi-moon session get [--session <file|id>] [--jsonpath '<expr>']\n" +
   "                             会话 JSONL → 带 ref 的 transcript（中间态）\n" +
-  "  pi-moon session patch --session <file|id> --json '<patch>'\n" +
+  "  pi-moon session patch [--session <file|id>] --json '<patch>'\n" +
   "                             追加投影（append-only）改会话，先校验完整性\n" +
+  "                             （省略 --session 时读环境变量 PI_MOON_SESSION）\n" +
   "  pi-moon --list-models          看 pi 配置里有什么 provider / model\n" +
   "  echo \"问题\" | pi-moon          从 stdin 读 prompt（不起 Web UI）\n" +
   "\n" +
@@ -1698,6 +1699,33 @@ async fn session_flag(
 }
 
 ///|
+/// get / patch 公用的会话目标解析，覆盖顺序：显式 `--session` >
+/// 环境变量 `PI_MOON_SESSION`（非空）> `MissingValue`。env 由调用方注入
+/// （`@env.get_env_vars()`），白盒测试不改进程环境就能覆盖三分支。
+/// 空串 env 视为未设（`--no-session` 会话不注入该变量；手工 export 空串
+/// 也不该被当成路径）。
+async fn session_target(
+  argv : Array[String],
+  env : Map[String, String],
+) -> String raise CliError {
+  let explicit = session_flag(argv, "--session") catch {
+    MissingValue(_) => ""
+    err => raise err
+  }
+  if !explicit.is_empty() {
+    return explicit
+  }
+  match env.get("PI_MOON_SESSION") {
+    Some(value) =>
+      if !value.is_empty() {
+        return value
+      }
+    None => ()
+  }
+  raise MissingValue(flag="--session")
+}
+
+///|
 async fn session_agent_dir(argv : Array[String]) -> String {
   let explicit = session_flag(argv, "--agent-dir") catch { _ => "" }
   if !explicit.is_empty() {
@@ -1712,9 +1740,9 @@ async fn session_agent_dir(argv : Array[String]) -> String {
 ///
 /// 把事实来源 JSONL 回放成 transcript（中间态，每条带 ref）打到 stdout。
 async fn session_get(argv : Array[String]) -> Unit raise {
-  let target = session_flag(argv, "--session") catch {
+  let target = session_target(argv, @env.get_env_vars()) catch {
     _ => {
-      usage_failure("session get 需要 --session <file|id>")
+      usage_failure("session get 需要 --session <file|id>（或设 PI_MOON_SESSION）")
       return
     }
   }
@@ -1736,9 +1764,9 @@ async fn session_get(argv : Array[String]) -> Unit raise {
 /// "message":{…},"by":"agent","reason":"…"}。追加投影前先校验完整性，
 /// 校验不过文件不动，错误清单打到 stderr、退出码非零。
 async fn session_patch(argv : Array[String]) -> Unit raise {
-  let target = session_flag(argv, "--session") catch {
+  let target = session_target(argv, @env.get_env_vars()) catch {
     _ => {
-      usage_failure("session patch 需要 --session <file|id>")
+      usage_failure("session patch 需要 --session <file|id>（或设 PI_MOON_SESSION）")
       return
     }
   }
@@ -1790,7 +1818,7 @@ fn cli_error_text(err : CliError) -> String {
 async fn main {
   let argv = @sys.cli_args()
   // 子命令：`pi-moon session get` / `pi-moon session patch`。
-  // 模型在 bash 里用注入的 $PI_MOON_SESSION 对自己运行这两条。
+  // 模型在 bash 里靠注入的 $PI_MOON_SESSION 跑这两条，不必显式传。
   if argv.length() >= 2 && argv[0] == "session" {
     match argv[1] {
       "get" => {
