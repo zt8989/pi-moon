@@ -49,3 +49,77 @@ test "parse_args：不带 --ext 时默认 None（不装载）" {
   let args = parse_args([])
   assert_eq(args.ext, @ext.ExtSelection::None)
 }
+
+// ─── drop_unexecutable（恢复会话里的扩展工具声明过滤） ──────────────
+
+///|
+/// 死双工：不出不被调用，只为构造出类型完整的会话。
+fn dead_duplex() -> @rpc.Duplex {
+  {
+    read: async fn(_max) { Ok(None) },
+    write: async fn(_text) { Ok(()) },
+    close: fn() { () },
+  }
+}
+
+///|
+fn ext_session_owning(names : Array[String]) -> @ext.ExtSession {
+  {
+    name: "t",
+    tools: names,
+    tool_definitions: [],
+    commands: [],
+    events: [],
+    unsupported: [],
+    denied: [],
+    built: true,
+    ms: 0,
+    rpc: @rpc.Session::new(dead_duplex()),
+  }
+}
+
+///|
+fn tool_def(name : String) -> @action.PromptToolDefinition {
+  { name, description: "", parameters: "{}" }
+}
+
+///|
+test "drop_unexecutable：空名册 / 无远程时，内置之外全剔除" {
+  let (kept, dropped) = drop_unexecutable(
+    [tool_def("bash"), tool_def("fusion_reason")],
+    @ext.ExtRuntime::new(),
+    None,
+  )
+  assert_eq(kept.map(fn(d) { d.name }), ["bash"])
+  assert_eq(dropped, ["fusion_reason"])
+}
+
+///|
+test "drop_unexecutable：扩展名册认领的名字保留" {
+  let runtime = @ext.ExtRuntime::new()
+  runtime.push(ext_session_owning(["fusion_reason"]))
+  let (kept, dropped) = drop_unexecutable(
+    [tool_def("bash"), tool_def("fusion_reason")],
+    runtime,
+    None,
+  )
+  assert_eq(kept.map(fn(d) { d.name }), ["bash", "fusion_reason"])
+  assert_eq(dropped, [])
+  runtime.close()
+}
+
+///|
+test "drop_unexecutable：远程名册认领的名字保留" {
+  let remote : @rtools.RemoteTools = {
+    address: "127.0.0.1:1",
+    rpc: @rpc.Session::new(dead_duplex()),
+    definitions: [tool_def("remote_tool")],
+  }
+  let (kept, dropped) = drop_unexecutable(
+    [tool_def("bash"), tool_def("fusion_reason"), tool_def("remote_tool")],
+    @ext.ExtRuntime::new(),
+    Some(remote),
+  )
+  assert_eq(kept.map(fn(d) { d.name }), ["bash", "remote_tool"])
+  assert_eq(dropped, ["fusion_reason"])
+}

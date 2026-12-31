@@ -375,6 +375,31 @@ fn with_ext_tools(
 }
 
 ///|
+/// 声明清单里内置 / 扩展名册 / 远程名册都不认的名字，剔除。
+fn drop_unexecutable(
+  tools : Array[@action.PromptToolDefinition],
+  ext_runtime : @ext.ExtRuntime,
+  remote : @rtools.RemoteTools?,
+) -> (Array[@action.PromptToolDefinition], Array[String]) {
+  let kept : Array[@action.PromptToolDefinition] = []
+  let dropped : Array[String] = []
+  for definition in tools {
+    let executable = @tools.is_builtin_tool(definition.name) ||
+      ext_runtime.owns(definition.name) ||
+      (match remote {
+        Some(session) => session.owns(definition.name)
+        None => false
+      })
+    if executable {
+      kept.push(definition)
+    } else {
+      dropped.push(definition.name)
+    }
+  }
+  (kept, dropped)
+}
+
+///|
 /// 描述的首行（system prompt 里只放一行）。
 fn first_line(text : String) -> String {
   match text.find("\n") {
@@ -1198,6 +1223,18 @@ async fn run(args : CliArgs) -> Unit {
         None => prompt_data.tools
       }
     None => prompt_data.tools
+  }
+  // 恢复的会话可能带着上次装载的扩展工具声明；本次没有能跑它们的宿主时，
+  // 这些名字没有任何执行位置会认领（路由链：扩展 → 远程 → 本地，本地只认
+  // 内置）。声明与可执行必须一致 —— 与 --remote-tools 连不上就退出是同一
+  // 条原则。从本次声明里去掉并说一声；会话文件不动。
+  let (current_tools, missing_ext) = drop_unexecutable(current_tools, ext_runtime, remote)
+  if !missing_ext.is_empty() {
+    eprintln(
+      "[ext] 会话里声明的扩展工具本次没有宿主，已不再声明：" +
+      missing_ext.join(", ") +
+      "（需要它们就用 --ext all 或名单启动）",
+    )
   }
   let model_spec = match loaded {
     Some(loaded) =>
