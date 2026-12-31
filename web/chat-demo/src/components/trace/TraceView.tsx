@@ -296,7 +296,7 @@ export const TraceView = ({
       }
       const rows = group.rows.filter((row) => matchKind(row.node, q))
       if (matchKind(group.turn, q) || rows.length > 0) {
-        filtered.push({ type: 'turn', turn: group.turn, rows })
+        filtered.push({ type: 'turn', turn: group.turn, rows, end: group.end })
       }
     }
     return filtered
