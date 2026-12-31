@@ -423,4 +423,7 @@ test "M-C：prompt guideline 交代会话自改的接法（PI_MOON_SESSION / PI_
   let pwsh = prompt_guidelines("powershell").join("\n")
   assert_true(pwsh.contains("PI_MOON_SESSION"))
   assert_true(pwsh.contains("PI_MOON_BIN"))
+  // 功能③：guideline 不再教显式传 --session —— 省略时读 PI_MOON_SESSION。
+  assert_false(bash.contains("--session \"$PI_MOON_SESSION\""))
+  assert_false(pwsh.contains("--session $env:PI_MOON_SESSION"))
 }

@@ -57,9 +57,14 @@ pi-moon 的工具面只有 shell（默认 bash，Windows 下再加 powershell）
 对自己做查看与修改：
 
 ```bash
-pi-moon session get --session "$PI_MOON_SESSION"          # JSONL → transcript（中间态）
-pi-moon session patch --session "$PI_MOON_SESSION" --json '<patch>'
+pi-moon session get                                        # JSONL → transcript（中间态）
+pi-moon session patch --json '<patch>'
 ```
+
+省略 `--session` 时两条子命令读环境变量 `PI_MOON_SESSION`；显式
+`--session <file|id>` 优先于环境变量 —— 要看别的会话才传。目标可以是文件
+路径或会话 id（id 走 sessions/ 目录解析，`--agent-dir` 语义不变）；都没给
+就报用法错误，不猜。
 
 ### get：带 ref 的中间态
 
@@ -67,6 +72,22 @@ pi-moon session patch --session "$PI_MOON_SESSION" --json '<patch>'
 带 `ref`（`{line, op, index}`）指回事实来源文件的具体一行，另有
 `projected_by`（哪些投影行覆盖过它）与 `deleted`（被投影删掉）。ref 是投影
 操作的定位手段 —— 没有它，覆盖就无从谈起。
+
+`--jsonpath '<expr>'`：表达式的根是**整份 transcript**（`transcript_json`
+输出的 `{session, file, model, entries}` 对象），输出**匹配节点**的 JSON
+数组（0 个 → `[]`）—— 可作 `--tail`（`entries[-2:]`）与 `--live`
+（`entries[?(@.deleted==false)]`）的替身。JSONPath 子集：`$` 可省、
+`.name`、`[n]`/负下标/切片、`[*]`、并集、`[?(@.k==v)]` 过滤器（含 `!`
+非，过滤器右值可字面量 / `@` 相对路径 / `$` 根路径）；不支持 `..`、函数、
+正则。查询串不合法报错退出（stderr 带位置与原因）；没有命中是空数组，
+不是错误。
+
+```bash
+pi-moon session get --jsonpath 'entries[-2:]'                                 # 最近两条
+pi-moon session get --jsonpath 'entries[?(@.deleted==false)].ref.line'        # 未删条目的行号
+pi-moon session get --jsonpath 'entries[?(@.message.role=="assistant")].ref.line'
+pi-moon session get --jsonpath 'entries[?(@.ref.line==5)].message.content[0].text'
+```
 
 ### patch：append-only 投影 + 先验证后落盘
 
@@ -98,6 +119,31 @@ target 按 `{line, op, index}` 三元组定位：line 必填；op / index 可选
 校验万一失败（磁盘 / 并发），返回 `ok:false` 且 **`written:true`** —— 此时
 不要盲目重试，先 `session get` 看现状。历史行永不改写 —— 覆盖在回放时由
 投影生效，原始记录始终保留在文件里。
+
+### 字段级寻址：path / value 打消息内部字段
+
+op 带 `path`（JSON Pointer，RFC 6901）时是**字段级**操作：`replace` /
+`delete` / `insert_after` 打到消息内部，不再动整条：
+
+```json
+{"target":{"line":12}, "action":"replace",
+ "path":"/content/0/text", "value":"改后的文本", "by":"agent"}
+```
+
+- `replace` / `insert_after` 必带 `value`（JSON 值），`delete` 禁带；
+  `path` 与 `message` 互斥 —— 不带 `path` 就是前文的整条消息操作；
+- 指针三语义：replace 覆盖既有键/元素（目标必须存在）、delete 删除
+  （数组右则左移）、insert_after 插到目标之后（`/content/-` 追加末尾、
+  对象新键落盘、已存在键拒 —— 覆盖请用 replace）；
+- 类型检查：replace 的旧值为 null（可选字段缺省）时任意类型放行，否则
+  新旧 JSON 类型必须一致；
+- `/role` 拒 —— role 是消息判别字段，换消息种类是整条 replace 的事；
+- 改写后的**整条消息**必须能严格解码（未知 content type / 空 content /
+  块必需字段缺失都拒），否则文件不动；
+- 落盘动作恒为整条 `replace`（规划 §4.3 关键决策），另带
+  `field:{action, path, value?}` 审计字段：回放忽略它，旧二进制读新文件
+  只见 replace + message，前向兼容；同一 ops[] 里多条 field op 按
+  overlay 逐条叠加，每条记录的 message 都是当时的累计结果。
 
 ### patch 的生效时机与压缩边界
 
@@ -168,6 +214,10 @@ moon run cmd/pi-moon -- -s logs/today.jsonl -p "继续"
 
 # 按 id 恢复（退出提示给的那条命令；先在 cwd 目录扫，找不到再扫其它目录）
 pi-moon --session 01a17290-d39e-7e4f-a66a-1f3668ba612c
+
+# 模型自改会话（bash 里省略 --session 即读 PI_MOON_SESSION）
+pi-moon session get
+pi-moon session patch --json '{...}'
 
 # 恢复 sessions 目录里最新的那份
 moon run cmd/pi-moon -- -c -p "刚才说到哪了？"

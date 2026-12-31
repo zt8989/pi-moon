@@ -23,7 +23,9 @@ pub async fn read_transcript(path : String) -> TranscriptFile? {
   }
   let text = @sys.read_text_lossy(path) catch { _ => return None }
   let id = session_id_from_path(path)
-  let acc = replay_file(text, id)
+  // 轻量回放（规划 §5.9）：transcript 只要消息条目 / 投影 / model.init，
+  // 轨迹行与装载段不解码。
+  let acc = replay_for_transcript(text, id)
   let entries = apply_projects(acc)
   Some({
     path,
@@ -69,29 +71,30 @@ pub(all) struct TranscriptFile {
 }
 
 ///|
-/// transcript → 中间态 JSON。每条带 `ref`（指回 JSONL 行），投影痕迹
-/// （`projected_by` / `deleted`）一并给出 —— 覆盖发生在哪一目了然。
-pub fn transcript_json(file : TranscriptFile) -> Json {
-  let items : Array[Json] = []
-  for entry in file.entries {
-    let projected : Array[Json] = []
-    for line in entry.projected_by {
-      projected.push(jint(line))
-    }
-    items.push(
-      jobj([
-        ("ref", jobj([
-          ("line", jint(entry.ref.line)),
-          ("op", jstr(entry.ref.op)),
-          ("index", jint(entry.ref.index)),
-        ])),
-        ("projected_by", jarr(projected)),
-        ("deleted", jbool(entry.deleted)),
-        ("message", encode_message(entry.message)),
-      ]),
-    )
+/// transcript 的一个条目 → JSON（ref / projected_by / deleted / message）。
+/// 独立拆出：session get 的过滤与输出拼接都以「逐条 stringify」为中间表示
+/// （规划 §3.4），不再从整份 JSON 里取。
+pub fn transcript_entry_json(entry : TranscriptEntry) -> Json {
+  let projected : Array[Json] = []
+  for line in entry.projected_by {
+    projected.push(jint(line))
   }
-  let model = match file.model {
+  jobj([
+    ("ref", jobj([
+      ("line", jint(entry.ref.line)),
+      ("op", jstr(entry.ref.op)),
+      ("index", jint(entry.ref.index)),
+    ])),
+    ("projected_by", jarr(projected)),
+    ("deleted", jbool(entry.deleted)),
+    ("message", encode_message(entry.message)),
+  ])
+}
+
+///|
+/// transcript 顶层键序共用的 model 字段（None → null）。
+fn transcript_model_json(model : @action.ModelSpec?) -> Json {
+  match model {
     Some(model) =>
       jobj([
         ("provider", jstr(model.provider)),
@@ -100,14 +103,51 @@ pub fn transcript_json(file : TranscriptFile) -> Json {
       ])
     None => Json::null()
   }
+}
+
+///|
+/// transcript（中间态）→ JSON。每条带 `ref`（指回 JSONL 行），投影痕迹
+/// （`projected_by` / `deleted`）一并给出 —— 覆盖发生在哪一目了然。
+pub fn transcript_json(file : TranscriptFile) -> Json {
+  let items : Array[Json] = []
+  for entry in file.entries {
+    items.push(transcript_entry_json(entry))
+  }
   jobj([
     ("session", jstr(file.session_id)),
     // 会话文件路径（就是 PI_MOON_SESSION 指的那份；键名从 trace 改成 file ——
     // 存储层最后一处 trace 命名，R4 m-6）。
     ("file", jstr(file.path)),
-    ("model", model),
+    ("model", transcript_model_json(file.model)),
     ("entries", jarr(items)),
   ])
+}
+
+///|
+/// 最终输出拼接：`entry_lines` 是每条条目逐个 stringify 好的 JSON 文本。
+/// 无过滤时直接拼（不再把 Json 重新序列化一遍）；有过滤时对解析后的结果
+/// 也走同一个顶层形状。键序与 `transcript_json` 一致
+/// （session, file, model, entries），输出逐字节相同 —— golden 用例锁定。
+pub fn transcript_output(
+  file : TranscriptFile,
+  entry_lines : Array[String],
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"session\":")
+  sb.write_string(jstr(file.session_id).stringify())
+  sb.write_string(",\"file\":")
+  sb.write_string(jstr(file.path).stringify())
+  sb.write_string(",\"model\":")
+  sb.write_string(transcript_model_json(file.model).stringify())
+  sb.write_string(",\"entries\":[")
+  for index, line in entry_lines {
+    if index > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(line)
+  }
+  sb.write_string("]}")
+  sb.to_string()
 }
 
 // ─── 完整性校验 ────────────────────────────────────────────────────────────────
@@ -247,12 +287,21 @@ fn patch_outcome_failed(
 ///|
 /// 一条 patch 操作。target 按 `{line, op, index}` 三元组定位：line 必填，
 /// op / index 可选但给了就必须匹配（compact 一行多条时 index 是唯一消歧手段）。
+/// 带 `target_path`（JSON Pointer，相对锚定消息）时是字段级 op：resolve_field_ops
+/// 会把它解析成整条 replace（action 改写为 "replace"，field_action 保留原词
+/// 供 field 审计字段用）；不带 path 时是一切照旧的消息级操作。
 pub(all) struct PatchOp {
   target_line : Int
   target_op : String
   target_index : Int
   action : String
   message : @message.Message?
+  /// 字段级寻址的原样 path；"" = 不带 path（消息级操作）。
+  target_path : String
+  /// 字段级动作原词（replace | delete | insert_after）；消息级 = action。
+  field_action : String
+  /// 字段级 replace / insert_after 的载荷；delete 与消息级为 None。
+  value : Json?
   by : String
   reason : String
 }
@@ -332,6 +381,53 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
       )
       continue
     }
+    // 字段级寻址（功能②，规划 §4.1 / §4.5 D）：path / value 与互斥规则。
+    // 结构性检查在这里；指针语法（/ 开头、~ 转义）在 resolve_field_ops 里
+    // 由 parse_pointer 报。
+    let has_path = obj.get("path") is Some(_)
+    let raw_path = field_string_or(obj, "path", "")
+    let has_value = obj.get("value") is Some(_)
+    let value = obj.get("value")
+    let has_message_key = obj.get("message") is Some(_)
+    if has_path {
+      if field_string(obj, "path") is None {
+        errors.push(where_op + "path 必须是字符串（JSON Pointer）")
+        continue
+      }
+      if raw_path.is_empty() {
+        errors.push(where_op + "path 不能为空串；整条消息操作请省略 path")
+        continue
+      }
+      if has_message_key {
+        errors.push(where_op + "path 与 message 二选一")
+        continue
+      }
+      if action != "delete" && !has_value {
+        errors.push(where_op + "带 path 的 " + action + " 需要 value")
+        continue
+      }
+      if action == "delete" && has_value {
+        errors.push(where_op + "delete 不带 value")
+        continue
+      }
+      ops.push({
+        target_line,
+        target_op,
+        target_index,
+        action,
+        message: None,
+        target_path: raw_path,
+        field_action: action,
+        value,
+        by: field_string_or(obj, "by", fallback_by),
+        reason: field_string_or(obj, "reason", fallback_reason),
+      })
+      continue
+    }
+    if has_value {
+      errors.push(where_op + "不带 path 时不需要 value")
+      continue
+    }
     let message = match action {
       "replace" | "insert_after" =>
         // 严格解码（m-3/m-7/m-8）：未知 content type、空 content、tool_call 的
@@ -343,7 +439,7 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
           None => {
             errors.push(
               where_op +
-              "message 缺失或无法严格解码（未知 content type / 空 content / tool_call 的 id、name、arguments 必须是非空字符串 / toolResult 的 tool_call_id 不能为空）",
+              "message 缺失或无法严格解码（未知 content type / 空 content / tool_call 的 id、name、arguments 必须是非空字符串 / text、thinking 块的 text 与 image 块的 url 必须是非空字符串 / toolResult 的 tool_call_id 不能为空）",
             )
             continue
           }
@@ -356,6 +452,9 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
       target_index,
       action,
       message,
+      target_path: "",
+      field_action: action,
+      value: None,
       by: field_string_or(obj, "by", fallback_by),
       reason: field_string_or(obj, "reason", fallback_reason),
     })
@@ -364,7 +463,9 @@ fn parse_patch_ops(json : Json) -> (Array[PatchOp], Array[String]) {
 }
 
 ///|
-/// 把一条 op 变成投影记录行（append-only，历史行不动）。
+/// 把一条 op 变成投影记录行（append-only，历史行不动）。字段级 op 的
+/// 记录：action 恒为 replace（落盘动作），另带 field:{action, path, value?}
+/// 审计字段（回放忽略它，旧二进制读新文件只见 replace + message，前向兼容）。
 fn project_record_line(op : PatchOp) -> Json {
   let target_fields : Array[(String, Json)] = [("line", jint(op.target_line))]
   if !op.target_op.is_empty() {
@@ -377,9 +478,6 @@ fn project_record_line(op : PatchOp) -> Json {
     ("op", jstr("project")),
     ("target", jobj(target_fields)),
     ("action", jstr(op.action)),
-    ("ts", jint64(@sys.now())),
-    ("by", jstr(op.by)),
-    ("reason", jstr(op.reason)),
   ]
   let fields = match op.message {
     Some(message) => {
@@ -389,7 +487,150 @@ fn project_record_line(op : PatchOp) -> Json {
     }
     None => fields
   }
+  let fields = if !op.target_path.is_empty() {
+    let audit : Array[(String, Json)] = [
+      ("action", jstr(op.field_action)),
+      ("path", jstr(op.target_path)),
+    ]
+    match op.value {
+      Some(value) => audit.push(("value", value))
+      None => ()
+    }
+    let fields = fields.copy()
+    fields.push(("field", jobj(audit)))
+    fields
+  } else {
+    fields
+  }
+  let fields = fields.copy()
+  fields.push(("ts", jint64(@sys.now())))
+  fields.push(("by", jstr(op.by)))
+  fields.push(("reason", jstr(op.reason)))
   jobj(fields)
+}
+
+///|
+/// 字段级 op → 整条 replace（规划 §4.3，关键决策）：patch 时解析，所有
+/// 寻址 / 类型 / 严格解码错误都在落盘前报出，文件不动。
+///
+/// 对每条带 path 的 op：base = 条目当前消息（同一 ops[] 里前序 op 改过则取
+/// 前序结果 —— overlay 逐条叠加）→ pointer 三语义改树 → 整条严格解码 →
+/// op 改写为 replace + message。at[i] 是 ops[i] 已定位的条目下标。
+/// 多条 field op 打同一条目：每条记录的 message 是累计结果，回放按文件
+/// 顺序逐条 replace，终态与模拟一致（现有等价比对覆盖）。
+fn resolve_field_ops(
+  file : TranscriptFile,
+  ops : Array[PatchOp],
+  at : Array[Int],
+) -> Result[Array[PatchOp], Array[String]] {
+  let errors : Array[String] = []
+  // 条目下标 → 当前消息（前序 op 改过则取前序结果）。
+  let overlay : Map[Int, @message.Message] = Map([])
+  let resolved : Array[PatchOp] = []
+  for index in 0..<ops.length() {
+    let op = ops[index]
+    if op.target_path.is_empty() {
+      // 消息级 replace 改写了消息：后续 field op 以改写结果为 base。
+      match op.message {
+        Some(message) => overlay.set(at[index], message)
+        None => ()
+      }
+      resolved.push(op)
+      continue
+    }
+    let where_op = if ops.length() > 1 {
+      "ops[" + index.to_string() + "]: "
+    } else {
+      ""
+    }
+    let line_desc = "line " + op.target_line.to_string()
+    // /role 是消息判别字段（规划 §4.5 D）：改 role = 换消息种类，那是
+    // 整条 replace 的事。
+    if op.target_path == "/role" {
+      errors.push(
+        where_op + line_desc + ": role 是消息判别字段；要换整条消息请不带 path",
+      )
+      continue
+    }
+    let tokens = match parse_pointer(op.target_path) {
+      Ok(tokens) => tokens
+      Err(err) => {
+        errors.push(where_op + line_desc + ": " + err.message)
+        continue
+      }
+    }
+    let base = match overlay.get(at[index]) {
+      Some(message) => message
+      None => file.entries[at[index]].message
+    }
+    let root = encode_message(base)
+    let edited = match op.action {
+      "replace" =>
+        match op.value {
+          Some(value) =>
+            pointer_set(root, op.target_path, tokens, value, line_desc)
+          None =>
+            Err({
+              kind: Malformed,
+              path: op.target_path,
+              message: "带 path 的 replace 需要 value",
+            })
+        }
+      "delete" => pointer_remove(root, op.target_path, tokens, line_desc)
+      "insert_after" =>
+        match op.value {
+          Some(value) =>
+            pointer_insert_after(root, op.target_path, tokens, value, line_desc)
+          None =>
+            Err({
+              kind: Malformed,
+              path: op.target_path,
+              message: "带 path 的 insert_after 需要 value",
+            })
+        }
+      _ =>
+        Err({
+          kind: Malformed,
+          path: op.target_path,
+          message: "action 必须是 replace | delete | insert_after",
+        })
+    }
+    let edited_root = match edited {
+      Ok(root) => root
+      Err(err) => {
+        errors.push(where_op + err.message)
+        continue
+      }
+    }
+    let message = match decode_message_strict(edited_root) {
+      Some(message) => message
+      None => {
+        errors.push(
+          where_op +
+          line_desc +
+          ": 改写后的整条消息无法严格解码（未知 content type / 空 content / 块的必需字段不全）",
+        )
+        continue
+      }
+    }
+    overlay.set(at[index], message)
+    resolved.push({
+      target_line: op.target_line,
+      target_op: op.target_op,
+      target_index: op.target_index,
+      action: "replace",
+      message: Some(message),
+      target_path: op.target_path,
+      field_action: op.field_action,
+      value: op.value,
+      by: op.by,
+      reason: op.reason,
+    })
+  }
+  if !errors.is_empty() {
+    return Err(errors)
+  }
+  Ok(resolved)
 }
 
 ///|
@@ -415,10 +656,13 @@ pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
   // 前面的 op 把目标删了，后面的 op 再 replace/delete 同一条目是顺序错误，
   // 必须明确报错而不是让回放静默跳过（回放对已删条目的 replace 是 no-op）。
   // `[delete X, insert_after X]` 仍是合法用法（插入是合成条目，不受删除影响）。
+  // 字段级 op 的落盘动作是 replace，沿用既有顺序预检（规划 §4.5 E）：
+  // [整条 delete L, field-* L] 拒、[field-* L, 整条 delete L] 放行。
   let deleted_by_ops : Array[Bool] = []
   for _ in 0..<file.entries.length() {
     deleted_by_ops.push(false)
   }
+  let at : Array[Int] = []
   for op in ops {
     let matches : Array[Int] = []
     for index in 0..<file.entries.length() {
@@ -450,21 +694,29 @@ pub async fn apply_patch(path : String, patch : Json) -> PatchOutcome {
         " 条），必须给 target.index 消歧",
       ])
     }
-    let at = matches[0]
-    let target = file.entries[at]
+    let index = matches[0]
+    at.push(index)
+    let target = file.entries[index]
     // replace 对已删目标（文件或前面的 op 删的）是顺序错误，明确报错；
     // delete 幂等（回放会再记一次 projected_by），重复删放行。
-    if op.action == "replace" && (target.deleted || deleted_by_ops[at]) {
+    // 字段级 op 不管原词是什么，落盘都是整条 replace，同 replace 口径。
+    let acts_as_replace = op.action == "replace" || !op.target_path.is_empty()
+    if acts_as_replace && (target.deleted || deleted_by_ops[index]) {
       return patch_outcome_failed([
         "target.line=" +
         op.target_line.to_string() +
-        " 已被投影删除（文件或前面的 op），不能再对它执行 " +
-        op.action,
+        " 已被投影删除（文件或前面的 op），不能再对它执行 replace",
       ])
     }
-    if op.action == "delete" {
-      deleted_by_ops[at] = true
+    if op.action == "delete" && op.target_path.is_empty() {
+      deleted_by_ops[index] = true
     }
+  }
+  // 字段级 op → 整条 replace（规划 §4.3）：寻址 / 类型 / 严格解码错误
+  // 全部在这里报出，文件不动。
+  let ops = match resolve_field_ops(file, ops, at) {
+    Ok(ops) => ops
+    Err(errors) => return patch_outcome_failed(errors)
   }
   // 拼投影记录行（ops 顺序 = 文件顺序）。
   let records : Array[String] = []

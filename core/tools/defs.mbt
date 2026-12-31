@@ -229,14 +229,16 @@ pub fn prompt_guidelines(name : String) -> Array[String] {
     "bash" =>
       [
         "You can inspect PI_* environment variables for current model and session details.",
-        "If PI_MOON_SESSION is set, it points to this conversation's session file (JSONL, the single source of truth). Inspect your own session with: \"$PI_MOON_BIN\" session get --session \"$PI_MOON_SESSION\" (intermediate JSON; each entry carries ref:{line,op,index} pointing at that file).",
-        "Edit your own session append-only with: \"$PI_MOON_BIN\" session patch --session \"$PI_MOON_SESSION\" --json '<patch>' where patch is {\"target\":{\"line\":N,\"index\":K},\"action\":\"replace|delete|insert_after\",\"message\":{...}} or {\"ops\":[...]}; combine call+result removal into one ops array. Targets must come from a fresh session get.",
+        "If PI_MOON_SESSION is set, it points to this conversation's session file (JSONL, the single source of truth). Inspect your own session with: \"$PI_MOON_BIN\" session get (intermediate JSON; each entry carries ref:{line,op,index} pointing at that file). Filter with session get --jsonpath '<expr>' — JSONPath subset (.name, [n], slices, [*], unions, [?(@.k==v)], !; evaluated against the whole transcript {session,file,model,entries}; prints the matched nodes as a JSON array, 0 → []), e.g. 'entries[?(@.ref.line==12)].message.content[*].text'.",
+        "PI_MOON_SESSION points at this session's file — omit --session and session get/patch read it; pass --session <file|id> only to inspect another session.",
+        "Edit your own session append-only with: \"$PI_MOON_BIN\" session patch --json '<patch>' where patch is {\"target\":{\"line\":N,\"index\":K},\"action\":\"replace|delete|insert_after\",\"message\":{...}} or {\"ops\":[...]}; combine call+result removal into one ops array. Targets must come from a fresh session get.",
+        "Field-level edits: add \"path\":\"/content/0/text\" (JSON Pointer) plus \"value\" to a patch op — replace/insert_after require value, delete forbids it, path and message are mutually exclusive, /role is rejected. Field ops land as whole-message replace with a field audit; same fresh-session-get rule applies.",
         "patch validates integrity before writing and prints a JSON verdict. On failure (exit 1) do not blindly retry: if the JSON says written:true the file already changed — run session get first.",
       ]
     "powershell" =>
       [
         "You can inspect PI_* environment variables for current model and session details.",
-        "If PI_MOON_SESSION is set, inspect and edit your own session file (JSONL) with: $env:PI_MOON_BIN session get --session $env:PI_MOON_SESSION and $env:PI_MOON_BIN session patch (see the bash guideline for the patch JSON shape; same rules apply).",
+        "If PI_MOON_SESSION is set, inspect and edit your own session file (JSONL) with: $env:PI_MOON_BIN session get and $env:PI_MOON_BIN session patch (see the bash guideline for the patch JSON shape; same rules apply). PI_MOON_SESSION points at this session's file — omit --session and both commands read it; pass --session <file|id> only to inspect another session.",
       ]
     _ => []
   }
