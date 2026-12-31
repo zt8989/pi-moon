@@ -1,0 +1,163 @@
+/* Overview 时间轴：44px 标签列 + 3 条彩色条带（输入 / 模型 / 工具）。
+ * 形态与交互照 deepseek-harness ui-trajectory 的 TrajectoryTimeline：
+ * 条带按记录种类着色、回合边界竖线、拖选聚焦（选区外压暗）、右键清除。 */
+
+.root {
+  flex: none;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  user-select: none;
+}
+
+.plot {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  height: 50px;
+  overflow: hidden;
+}
+
+.labels {
+  position: relative;
+  border-right: 0.5px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-caption);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.labels span {
+  position: absolute;
+  right: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: 8px;
+  text-align: right;
+}
+
+.labels span:nth-child(1) {
+  top: 7px;
+}
+
+.labels span:nth-child(2) {
+  top: 21px;
+}
+
+.labels span:nth-child(3) {
+  top: 35px;
+}
+
+.track {
+  position: relative;
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.track[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+.track:focus-visible {
+  outline: 1px solid var(--dsw-alias-brand-primary);
+  outline-offset: -1px;
+}
+
+/* 回合边界竖线 */
+.boundary {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  width: 1px;
+  background: var(--dsw-alias-border-l2);
+  pointer-events: none;
+}
+
+/* 记录条带：按种类着色；pending / 点事件最小 2px（开始刻度，不虚构耗时） */
+.span {
+  position: absolute;
+  top: calc(7px + var(--lane, 0) * 14px);
+  height: 8px;
+  min-width: 2px;
+  border-radius: 1px;
+  background: var(--span-color, var(--dsw-alias-label-secondary));
+  opacity: 0.85;
+}
+
+.span[data-kind='input'] {
+  --span-color: var(--dsw-alias-brand-primary);
+}
+
+.span[data-kind='context'] {
+  --span-color: color-mix(
+    in srgb,
+    var(--dsw-static-green-500) 68%,
+    var(--dsw-alias-label-secondary)
+  );
+}
+
+.span[data-kind='message'] {
+  --span-color: color-mix(
+    in srgb,
+    var(--dsw-alias-brand-primary) 60%,
+    var(--dsw-alias-state-error-secondary)
+  );
+  opacity: 1;
+}
+
+.span[data-kind='tool'] {
+  --span-color: var(--dsw-static-amber-600);
+  opacity: 1;
+}
+
+.span[data-error='true'] {
+  --span-color: var(--dsw-alias-state-error-primary);
+  opacity: 1;
+}
+
+/* 选区外条带压暗 */
+.span[data-outside='true'] {
+  opacity: 0.14;
+}
+
+/* 拖选聚焦：选区高亮，选区外整段压暗（box-shadow 外扩） */
+.selection {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 1px;
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-brand-primary) 12%,
+    transparent
+  );
+  box-shadow:
+    -100vw 0 0 100vw color-mix(in srgb, var(--dsw-alias-bg-layer-2) 58%, transparent),
+    100vw 0 0 100vw color-mix(in srgb, var(--dsw-alias-bg-layer-2) 58%, transparent);
+  pointer-events: none;
+}
+
+.selectionEdges {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 1px;
+  pointer-events: none;
+}
+
+.selectionEdges::before,
+.selectionEdges::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--dsw-alias-brand-primary);
+  content: '';
+}
+
+.selectionEdges::before {
+  left: 0;
+}
+
+.selectionEdges::after {
+  right: 0;
+}
