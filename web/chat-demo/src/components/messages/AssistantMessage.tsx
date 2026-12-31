@@ -147,7 +147,9 @@ export const AssistantMessage = memo(function AssistantMessage({
                 className={styles.modelTag}
                 title={message.model}
               >
-                {message.model}
+                {message.thinkingLevel
+                  ? `${message.model} · ${message.thinkingLevel}`
+                  : message.model}
               </span>
             ) : null}
             {copyText ? <CopyButton text={copyText} /> : null}

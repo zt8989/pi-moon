@@ -1,7 +1,6 @@
 import type { TranslationMessage } from '../../i18n/index.js'
 import type { ApiErrorKind } from '../api/client.js'
 import type {
-  ChatModel,
   MessageUsage,
   ServerToolBlock,
   StopDetails,
@@ -77,8 +76,10 @@ export type AssistantMessage = MessageBranch & {
   id: string
   role: 'assistant'
   createdAt: number
-  /** 未记录模型时为 null，续写使用当前默认模型。 */
-  model: ChatModel | null
+  /** 未记录模型时为 null，续写使用当前默认模型。pi-moon：模型 id 由 /models 下发，任意字符串。 */
+  model: string | null
+  /** 本轮请求的思考档位（off/minimal/low/medium/high/xhigh/max）；未记录档位时缺省。 */
+  thinkingLevel?: string
   /** 请求时是否开启深度思考 */
   thinking?: boolean
   /** 请求时是否声明 deepseek_web_search；关闭时仍声明 deepseek_read_url */
@@ -116,6 +117,12 @@ export type Session = {
   messages: Message[]
   /** undefined 表示线性消息列表；null 表示空会话。 */
   rootMessageId?: string | null
+  /** pi-moon：本会话选定的模型；undefined = 未选（跟随服务端默认），null = 显式选回默认。 */
+  model?: string | null
+  /** 模型的 provider 名，同名 id 多 provider 时随请求头发给服务端消歧。 */
+  provider?: string | null
+  /** 本会话选定的思考档位；undefined = 未选（跟随服务端默认档位）。 */
+  thinkingLevel?: string
 }
 
 /** 会话列表元数据；消息只在打开会话时加载。 */

@@ -1,0 +1,161 @@
+/* composer 模型位（ModelPicker）：胶囊触发器 + 两级菜单（模型 / 思考档位）。
+ * 触发器样式对齐 ChatInput 的 .toggle（高 34px 胶囊）。宽度不足时只留图标：
+ * 标签挂 ChatInput 的 .toggleLabel，由容器级 collapsedToggles 统一折叠
+ * （判定基准恒为展开态，见 ModelPicker.tsx）；胶囊不自身吸收压缩（flex-shrink:0），
+ * 否则容器看不见溢出、折叠永不触发。 */
+
+.pill {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 18px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background-color: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition-property: border, background;
+  transition-duration: 0.2s;
+
+  &:hover {
+    background-color: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  &[aria-expanded='true'] {
+    background-color: var(--dsw-alias-button-ghost-active-fill);
+    color: var(--dsw-alias-brand-text);
+    border-color: var(--dsw-alias-button-ghost-active-border);
+  }
+}
+
+.icon {
+  display: flex;
+  flex-shrink: 0;
+  color: inherit;
+}
+
+.label {
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.arrow {
+  display: flex;
+  flex-shrink: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.menu {
+  position: fixed;
+  z-index: 1050;
+  box-sizing: border-box;
+  min-width: 180px;
+  max-width: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-inverted);
+  background: var(--dsw-specific-menu);
+  box-shadow:
+    0 0 1px 0 rgba(0, 0, 0, 0.2),
+    0 0 4px 0 rgba(0, 0, 0, 0.02),
+    0 12px 32px 0 rgba(0, 0, 0, 0.08);
+}
+
+.option {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 10px;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--ds-transition-duration) var(--ds-ease-in-out);
+
+  &:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  svg {
+    flex-shrink: 0;
+    color: var(--dsw-alias-brand-text);
+  }
+}
+
+.optionText {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+/* 「默认（服务端）」行右侧的当前默认模型名 */
+.optionSub {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+.group {
+  padding: 8px 10px 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  user-select: none;
+}
+
+.empty {
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+
+  &:hover {
+    background: transparent;
+  }
+}
+
+/* 档位面板顶部的返回行：右向箭头旋转 180° 作「返回」 */
+.back {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--ds-transition-duration) var(--ds-ease-in-out);
+
+  &:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.backIcon {
+  display: flex;
+  flex-shrink: 0;
+  color: var(--dsw-alias-label-secondary);
+  transform: rotate(180deg);
+}

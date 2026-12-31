@@ -1,7 +1,7 @@
 import clsx from 'clsx'
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
-import { useAnchoredPosition, useDismiss } from './anchored.js'
+import { useAnchoredPosition, useDismiss, type Side } from './anchored.js'
 import { IconCheckOutline16, IconChevronDownOutline14 } from './icons.js'
 import styles from './Select.module.css'
 
@@ -10,6 +10,7 @@ export type SelectOption<T extends string> = { value: T; label: string; lang?: s
 /**
  * 胶囊形选择器：触发器高 36px、圆角 18px、浅灰底，下拉菜单选中项右侧打勾；
  * 点外部或 Esc 关闭。value 不匹配任何选项时触发器显示 placeholder。
+ * side 控制菜单优先展开的一侧（默认向下；composer 里的选择器传 'top'）。
  */
 export const Select = <T extends string>({
   value,
@@ -19,6 +20,7 @@ export const Select = <T extends string>({
   ariaLabel,
   className,
   disabled = false,
+  side = 'bottom',
 }: {
   value: T
   options: SelectOption<T>[]
@@ -27,6 +29,7 @@ export const Select = <T extends string>({
   ariaLabel?: string
   className?: string
   disabled?: boolean
+  side?: Side
 }) => {
   const [open, setOpen] = useState(false)
   const current = options.find((option) => option.value === value)
@@ -34,7 +37,7 @@ export const Select = <T extends string>({
   const { anchorRef, floatingRef, position } = useAnchoredPosition<
     HTMLButtonElement,
     HTMLDivElement
-  >(open, { align: 'end', maxHeight: 320, minSpace: 160 })
+  >(open, { align: 'end', maxHeight: 320, minSpace: 160, side })
   // Esc 只关菜单，不让外层弹窗一起关闭
   useDismiss(open, [anchorRef, floatingRef], () => setOpen(false), { captureEscape: true })
 

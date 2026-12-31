@@ -4,7 +4,8 @@
  * 声明 deepseek_web_search / deepseek_read_url 或设置 safety_check.level 为 high 时进入扩展模式。
  */
 
-export type ChatModel = 'deepseek-flash' | 'deepseek-v4-pro'
+/** pi-moon：模型 id 由服务端 GET /models 下发（任意字符串），不再是两档字面量 */
+export type ChatModel = string
 
 // ---------- 响应：内容块 ----------
 
