@@ -537,6 +537,33 @@ fn web_restore_data(
 }
 
 ///|
+/// 轨迹只读查找（阶段 3「轨迹」标签页）：注册表命中 → 绑定索引盘装兑底，两级。
+/// 只查不建：看轨迹不该有建条目的副作用（与 web_default_model 同口径），所以
+/// 注册表未命中（LRU 淘汰 / 重启后）时直接按索引盘装，不动注册表。
+/// page_id 不合格 / 无绑定 / 盘装失败 → None（调用方 404）。
+async fn web_trace_for(shared : WebShared, page_id : String) -> @trace.TraceTree? {
+  if !web_id_ok(page_id) {
+    return None
+  }
+  match web_registry_find(shared, page_id) {
+    Some(entry) => Some(entry.agent.state.trace)
+    None =>
+      // 盘装兑底：0 号永不淘汰，它的 cwd 是索引里旧行（无 cwd 记录）会话的
+      // 归属桶。先同步捕获 cwd 再 await，注册表中途怎么变都不影响这次读。
+      match (shared.session_root, web_registry_lookup_binding(shared, page_id)) {
+        (Some(root), Some(kernel_id)) => {
+          let cwd = shared.sessions.val[0].agent.state.cwd
+          match web_load_bound(root, cwd, kernel_id) {
+            Some((_, loaded)) => Some(loaded.trace)
+            None => None
+          }
+        }
+        _ => None
+      }
+  }
+}
+
+///|
 /// 从 state 快照拼 SessionRestoredData（预算回收 / seed_data 用）。
 /// persisted_seq 由调用方给（写游标里记着已经 add 过的最大节点序号）。
 fn web_saved_data(

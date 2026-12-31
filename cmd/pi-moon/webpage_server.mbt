@@ -13,6 +13,9 @@
 //                                             无头中断全部在跑的条目（脚本兜底）
 //   DELETE    /api/sessions/{id}            → 页面删会话 = 解绑（#38）：移出注册表 +
 //                                             索引墓碑，内核文件保留
+//   GET       /api/sessions/{id}/trace      → 轨迹 JSON（阶段 3，?detail=<n> 截断，
+//                                             默认 200；内存优先、索引盘装兑底，只查不建）
+//   GET       /api/sessions/{id}/trace/node/{nid} → 单节点全文（detail 不截断）
 //   GET       /api/skills                   → 技能清单（页面「+」菜单「插入技能」的
 //                                             列表源，Cache-Control: no-store）
 //   其他                                     → 404
@@ -256,9 +259,10 @@ async fn web_handle(
     return
   }
   // 页面删会话 = 解绑（owner 决策）：移出注册表 + 索引墓碑，内核文件保留。
+  // GET 同前缀是轨迹接口（阶段 3）：…/trace 列表、…/trace/node/{nid} 全文。
   if path.has_prefix("/api/sessions/") {
+    let raw = path["/api/sessions/".length():].to_owned()
     if verb == "DELETE" {
-      let raw = path["/api/sessions/".length():].to_owned()
       match web_session_key(Some(raw)) {
         Some(id) => {
           let ok = web_unbind_entry(shared, id)
@@ -270,6 +274,10 @@ async fn web_handle(
         }
         None => bridge_fail(conn, 400, "Bad Request", "invalid session id")
       }
+      return
+    }
+    if verb == "GET" {
+      web_handle_session_get(shared, conn, raw)
       return
     }
     bridge_fail(conn, 405, "Method Not Allowed", "DELETE /api/sessions/{id}")
@@ -312,4 +320,110 @@ async fn web_json_ok(conn : @http.ServerConnection) -> Unit raise {
   })
   conn.write_string("{\"ok\":true}")
   conn.end_response()
+}
+
+///|
+/// GET /api/sessions/{id}/… 的 GET 分流：…/trace/node/{nid} 全文、…/trace 列表。
+/// request.path 是请求行原样（含 ?query），先拆掉再认路由。未知形状 → 404。
+async fn web_handle_session_get(
+  shared : WebShared,
+  conn : @http.ServerConnection,
+  raw : String,
+) -> Unit raise {
+  let route = match raw.find("?") {
+    Some(at) => raw[:at].to_owned()
+    None => raw
+  }
+  let node_mark = "/trace/node/"
+  match route.find(node_mark) {
+    Some(at) => {
+      let id = route[:at].to_owned()
+      let nid = route[at + node_mark.length():].to_owned()
+      web_handle_trace_node(shared, conn, id, nid)
+      return
+    }
+    None => ()
+  }
+  let trace_mark = "/trace"
+  if route.has_suffix(trace_mark) && route.length() > trace_mark.length() {
+    let id = route[:route.length() - trace_mark.length()].to_owned()
+    web_handle_trace(shared, conn, id, raw)
+    return
+  }
+  bridge_fail(conn, 404, "Not Found", "unknown session endpoint")
+}
+
+///|
+/// 轨迹列表：注册表命中 → 索引盘装兑底（web_trace_for）；都没有 → 404。
+/// detail 截断默认 200 字（owner 口径），上限 100 万字防滥用；响应 no-store
+///（流式期间页面每秒轮询，缓存没有意义）。
+async fn web_handle_trace(
+  shared : WebShared,
+  conn : @http.ServerConnection,
+  id : String,
+  raw : String,
+) -> Unit raise {
+  match web_session_key(Some(id)) {
+    None => {
+      bridge_fail(conn, 400, "Bad Request", "invalid session id")
+      return
+    }
+    Some(pid) =>
+      match web_trace_for(shared, pid) {
+        None => {
+          bridge_fail(conn, 404, "Not Found", "no such session: " + pid)
+          return
+        }
+        Some(tree) => {
+          let mut detail = web_query_int(raw, "detail", 200)
+          if detail > 1_000_000 {
+            detail = 1_000_000
+          }
+          conn.send_response(200, "OK", extra_headers={
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          })
+          conn.write_string(web_trace_json(tree, detail))
+          conn.end_response()
+        }
+      }
+  }
+}
+
+///|
+/// 单节点全文：detail 不截断（web_trace_node_json 的 detail_max<0 口径）。
+/// 会话不存在 / 节点不存在都 → 404（错误体形状同 bridge_fail）。
+async fn web_handle_trace_node(
+  shared : WebShared,
+  conn : @http.ServerConnection,
+  id : String,
+  nid : String,
+) -> Unit raise {
+  match web_session_key(Some(id)) {
+    None => {
+      bridge_fail(conn, 400, "Bad Request", "invalid session id")
+      return
+    }
+    Some(pid) =>
+      match web_trace_for(shared, pid) {
+        None => {
+          bridge_fail(conn, 404, "Not Found", "no such session: " + pid)
+          return
+        }
+        Some(tree) =>
+          match @trace.get_node(tree, nid) {
+            Some(node) => {
+              conn.send_response(200, "OK", extra_headers={
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              })
+              conn.write_string(web_trace_node_json(node, -1))
+              conn.end_response()
+            }
+            None => {
+              bridge_fail(conn, 404, "Not Found", "no such trace node: " + nid)
+            }
+          }
+      }
+  }
 }

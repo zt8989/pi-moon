@@ -1085,3 +1085,225 @@ async test "webpage/F4：已淘汰条目解绑补写墓碑" {
     @sys.remove_dir(root) catch { _ => () }
   })
 }
+
+// ── 轨迹接口（阶段 3「对话 / 轨迹」标签页）──
+
+///|
+/// 节点 / 整树 JSON 形状：字段、截断（200 字 + has_more）、detail=0 不下发、
+/// meta 对象、pending 无耗时、stats 数开口。3+ 节点树经 append/patch 造出。
+test "webpage/轨迹：JSON 形状与截断" {
+  let long_detail = StringBuilder()
+  long_detail.write_string("HEAD>")
+  for _ in 0..<195 {
+    long_detail.write_string("x")
+  }
+  long_detail.write_string("<CUT>TAIL")
+  let detail = long_detail.to_string()
+  // "HEAD>" + 195 个 x = 恰好 200 字。
+  let head = detail[0:200].to_owned()
+  let (head_check, more_check) = web_head(detail, 200)
+  assert_eq(head, head_check)
+  assert_true(more_check)
+  let tree0 = @trace.create_trace_tree("s-trace")
+  let (tree1, user) = @trace.append_node(
+    tree0,
+    None,
+    @trace.User,
+    @trace.Ok,
+    "今天天气怎么样？",
+    1000L,
+    detail="今天天气怎么样？",
+    message=@message.user_message("今天天气怎么样？", 1000L),
+    ended_at=1000L,
+  )
+  let _ = user
+  let (tree2, turn) = @trace.append_node(tree1, None, @trace.TurnStart, @trace.Pending, "回合 1", 1001L)
+  let (tree3, step) = @trace.append_node(
+    tree2,
+    Some(turn.id),
+    @trace.StepStart,
+    @trace.Pending,
+    "第 1 步",
+    1002L,
+    meta=[("provider", "demo"), ("model", "demo-1")],
+  )
+  let (tree4, llm) = @trace.append_node(
+    tree3,
+    Some(step.id),
+    @trace.LlmResult,
+    @trace.Ok,
+    "回答摘要",
+    1003L,
+    detail~,
+    message=@message.assistant_message("回答全文", "stop", 1003L),
+    ended_at=1500L,
+  )
+  let tree = @trace.patch_node(tree4, step.id, status=@trace.Ok, ended_at=1600L)
+  // ── 默认截断（200 字）──
+  let json = web_trace_json(tree, 200)
+  assert_true(json.contains("\"session_id\":\"s-trace\""))
+  assert_true(json.contains("\"tip_id\":\"" + llm.id + "\""))
+  assert_true(json.contains("\"next_seq\":5"))
+  // stats 数开口：turn.start/step.start 各 1；耗时 = user(0) + llm(497) + step(598)。
+  assert_true(json.contains("\"stats\":{\"turns\":1,\"steps\":1,\"tool_calls\":0,\"errors\":0,\"duration_ms\":1095}"))
+  // user 节点：closed、带消息。
+  assert_true(json.contains("\"kind\":\"user\""))
+  assert_true(json.contains("\"kind_name\":\"user\""))
+  assert_true(json.contains("\"has_message\":true"))
+  assert_true(json.contains("\"message_head\":\"今天天气怎么样？\""))
+  // turn.start：pending 无耗时。
+  assert_true(json.contains("\"kind\":\"turn.start\",\"kind_name\":\"turn\",\"status\":\"pending\",\"label\":\"回合 1\""))
+  assert_true(json.contains("\"ended_at\":null,\"duration_ms\":null"))
+  // step.start：meta 是对象、parent 指向 turn。
+  assert_true(json.contains("\"parent_id\":\"" + turn.id + "\""))
+  assert_true(json.contains("\"meta\":{\"provider\":\"demo\",\"model\":\"demo-1\"}"))
+  // llm.result：detail 截到 200 字 + has_more；耗时 = 1500-1003。
+  assert_true(json.contains("\"kind\":\"llm.result\",\"kind_name\":\"llm\",\"status\":\"ok\""))
+  assert_true(json.contains("\"detail\":\"" + head + "\""))
+  assert_true(json.contains("\"has_more\":true"))
+  assert_true(json.contains("\"parent_id\":\"" + step.id + "\""))
+  assert_true(json.contains("\"created_at\":1003,\"ended_at\":1500,\"duration_ms\":497"))
+  // 截断处之后的内容不下发。
+  assert_false(json.contains("<CUT>"))
+  // ── detail=0：连 detail / has_more 字段都不下发 ──
+  let json0 = web_trace_json(tree, 0)
+  assert_false(json0.contains("\"detail\""))
+  assert_false(json0.contains("has_more"))
+  // 但 label / stats 等其它字段照旧。
+  assert_true(json0.contains("\"label\":\"回答摘要\""))
+  // ── 全文（node/{nid} 口径，detail_max<0）：不截断、has_more=false ──
+  let full = web_trace_node_json(@trace.get_node(tree, llm.id).unwrap(), -1)
+  assert_true(full.contains("\"detail\":\"" + detail + "\""))
+  assert_true(full.contains("\"has_more\":false"))
+  // ── 缺失节点（HTTP 层 404 的判定点）──
+  assert_true(@trace.get_node(tree, "n999") is None)
+  // 上下文族 / 模型族 / 压缩等粗分类名（kind_name 供前端选图标）。
+  let (tree5, prompt) = @trace.append_node(tree, None, @trace.PromptBase, @trace.Ok, "系统提示", 1005L, ended_at=1005L)
+  let (tree6, model) = @trace.append_node(tree5, None, @trace.ModelChanged, @trace.Ok, "换模型", 1006L, ended_at=1006L)
+  let (tree7, compact) = @trace.append_node(tree6, None, @trace.CompactNode, @trace.Pending, "手动压缩", 1007L)
+  let (tree8, tool) = @trace.append_node(tree7, None, @trace.ToolCallNode, @trace.Ok, "读文件", 1008L, meta=[("tool", "read")], ended_at=1008L)
+  let kinds_json = web_trace_json(tree8, 0)
+  assert_true(kinds_json.contains("\"kind\":\"prompt.base\",\"kind_name\":\"context\""))
+  assert_true(kinds_json.contains("\"kind\":\"model.changed\",\"kind_name\":\"model\""))
+  assert_true(kinds_json.contains("\"kind\":\"compact\",\"kind_name\":\"compact\""))
+  assert_true(kinds_json.contains("\"kind\":\"tool.call\",\"kind_name\":\"tool_call\""))
+  assert_true(kinds_json.contains("\"meta\":{\"tool\":\"read\"}"))
+  let _ = (prompt, model, compact, tool)
+  ()
+}
+
+///|
+/// web_head 截断与 web_query_int 查询串解析：默认值、数字、?detail=0、坏值、
+/// 多参数、无查询串、溢出封顶。
+test "webpage/轨迹：查询串解析与截断" {
+  assert_eq(web_head("", 0), ("", false))
+  assert_eq(web_head("x", 0), ("", true))
+  assert_eq(web_head("abc", 3), ("abc", false))
+  assert_eq(web_head("abc", 5), ("abc", false))
+  assert_eq(web_head("abcdef", 3), ("abc", true))
+  assert_eq(web_head("abcdef", -1), ("", true))
+  let no_query = "/api/sessions/p-1/trace"
+  assert_eq(web_query_int(no_query, "detail", 200), 200)
+  assert_eq(web_query_int(no_query + "?detail=50", "detail", 200), 50)
+  assert_eq(web_query_int(no_query + "?detail=0", "detail", 200), 0)
+  assert_eq(web_query_int(no_query + "?detail=", "detail", 200), 200)
+  assert_eq(web_query_int(no_query + "?detail", "detail", 200), 200)
+  assert_eq(web_query_int(no_query + "?detail=abc", "detail", 200), 200)
+  assert_eq(web_query_int(no_query + "?detail=1.5", "detail", 200), 200)
+  assert_eq(web_query_int(no_query + "?detail=-5", "detail", 200), 200)
+  assert_eq(web_query_int(no_query + "?OTHER=1", "detail", 200), 200)
+  assert_eq(web_query_int(no_query + "?x=1&detail=7", "detail", 200), 7)
+  assert_eq(web_query_int(no_query + "?detail=7&x=1", "detail", 200), 7)
+  assert_eq(web_query_int(no_query + "?detail= 8", "detail", 200), 8)
+  assert_eq(web_query_int(no_query + "?detail=99999999999", "detail", 200), 100000000)
+}
+
+///|
+/// 回合后可取到轨迹（注册表命中），重启「进程」后按索引盘装兑底也能取到；
+/// 未知 / 非法 page id → None。全文节点 JSON 里带完整 detail 与 message_head。
+async test "webpage/轨迹：回合后可取到 turn.start/llm.result" {
+  let root = "_build/webpage-test/trace"
+  @sys.remove_dir(root) catch { _ => () }
+  // 第一「进程」：收养 + 一回合。
+  @async.with_task_group(group => {
+    let shared = web_test_shared(Some(root), group)
+    web_test_zero(shared, Some(root), group)
+    let entry = web_entry_for(shared, Some("page-T")).unwrap()
+    let _ = web_dispatch(shared, entry, "记住 42")
+    while entry.running.val {
+      @async.sleep(20)
+    }
+    // 等价 janitor 的一笔落盘：不落盘，第二个进程读到的文件里没有轨迹记录。
+    web_persist_entry(entry)
+    // 注册表命中：链路 user → turn.start → step.start → llm.result → step.end → turn.end。
+    let tree = web_trace_for(shared, "page-T").unwrap()
+    let kinds : Array[String] = []
+    for id in tree.order {
+      match tree.nodes.get(id) {
+        Some(node) => kinds.push(node.kind.name())
+        None => ()
+      }
+    }
+    assert_true(
+      kinds.contains("user") &&
+      kinds.contains("turn.start") &&
+      kinds.contains("step.start") &&
+      kinds.contains("llm.result") &&
+      kinds.contains("turn.end"),
+    )
+    // tip 指向 turn.end（最后一个闭合且推进 tip 的节点）。
+    match tree.tip_id {
+      Some(tip) =>
+        match tree.nodes.get(tip) {
+          Some(node) => assert_eq(node.kind.name(), "turn.end")
+          None => assert_true(false)
+        }
+      None => assert_true(false)
+    }
+    // 全文接口口径：llm.result 单节点 JSON 带 message_head（假工厂的回复文本）。
+    let mut llm_id = ""
+    for id in tree.order {
+      match tree.nodes.get(id) {
+        Some(node) => if node.kind.name() == "llm.result" { llm_id = node.id }
+        None => ()
+      }
+    }
+    let full = web_trace_node_json(@trace.get_node(tree, llm_id).unwrap(), -1)
+    assert_true(full.contains("完成"))
+    assert_true(full.contains("\"has_message\":true"))
+    assert_true(full.contains("\"message_head\":\""))
+    // 非法 page id 不查索引（None，HTTP 层 404）。
+    assert_true(web_trace_for(shared, "../evil") is None)
+    assert_true(web_trace_for(shared, "no-such-page") is None)
+    ()
+  })
+  // 第二「进程」：注册表里没有 page-T（只有全新 0 号），按索引盘装兜底。
+  @async.with_task_group(group => {
+    let shared = web_test_shared(Some(root), group)
+    web_test_zero(shared, Some(root), group)
+    shared.bindings.val = web_bindings_load(root)
+    assert_true(web_registry_find(shared, "page-T") is None)
+    let tree = web_trace_for(shared, "page-T").unwrap()
+    // 盘装回来的轨迹带完整节点（与第一进程同一棵树）。
+    let mut has_llm = false
+    let mut has_turn_end = false
+    for id in tree.order {
+      match tree.nodes.get(id) {
+        Some(node) => {
+          if node.kind.name() == "llm.result" {
+            has_llm = true
+          }
+          if node.kind.name() == "turn.end" {
+            has_turn_end = true
+          }
+        }
+        None => ()
+      }
+    }
+    assert_true(has_llm && has_turn_end)
+    // 索引里也没有的 page：None。
+    assert_true(web_trace_for(shared, "page-never") is None)
+    @sys.remove_dir(root) catch { _ => () }
+    ()
+  })
+}
