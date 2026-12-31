@@ -69,7 +69,8 @@ reducer 里没有一个 `await`、没有一个 `fetch`、也没有 while。真�
   （根路径 `/` 302 过去）。页面是 vendor 的 [DeepSeek chat-demo](https://github.com/deepseek-ai/chat-demo)
   （源码补丁见 [web/chat-demo/PI_MOON_PATCHES.md](web/chat-demo/PI_MOON_PATCHES.md)），
   经 Anthropic 协议桥接到内核（`/models`、`/anthropic/v1/messages`、`/anthropic/v1/files`）：
-  流式回复、思考折叠、附件上传、`/skill:<名字>` 技能展开都可用；composer 的模型位
+  流式回复、思考折叠、内核工具卡片（执行中 spinner / 成功 / 失败，可展开，issue #41）、
+  附件上传、`/skill:<名字>` 技能展开都可用；composer 的模型位
   可选模型与思考档位（按 provider 分组、按会话持久化，issue #51，服务端按目标模型
   公布的档位校验请求头）；composer 左下角的「+」菜单（取代回形针）可上传文件、
   插入技能（列 `GET /api/skills`，插入后草稿以 `/skill:<名字> ` 开头）、选择模型、
@@ -343,7 +344,7 @@ fs（发现与渲染都不碰环）；`core/tools` 只依赖 `action` / `message
 
 ## 下一步（按顺序）
 
-1. **Web UI 迭代**：工具卡片（#41）、页面「停止生成」接内核中断（#46）等，详见 issue #40–#44（#37 / #38 已落地）。
+1. **Web UI 迭代**：页面「停止生成」接内核中断（#46）等，详见 issue #40–#44（#37 / #38 / #41 已落地）。
 2. **Web 界面**：rabbita 与终端共用同一份 state；跨包只碰 `Agent` 的
    `state` / `send`。
 3. **pi 扩展**：钩子的改写 / 阻断语义（`tool_call` 改参数、`tool_result` 改输出、

@@ -68,6 +68,12 @@ export const en = {
   toolFindIntro: 'Find keyword',
   toolFindFailTooltip: 'No related content found',
   readingLink: 'Reading',
+  groupTitleToolRun: 'Running tool',
+  piToolRunning: 'Running...',
+  piToolInterrupted: 'Interrupted',
+  piToolFailed: 'Tool call failed',
+  piToolArgs: 'Arguments',
+  piToolOutput: 'Output',
   commonNetworkErrorToast: 'Network Error. Please check your network status.',
   replyInvalidApiKey:
     'The API Key is invalid or has been deleted. Please replace it and try again.',

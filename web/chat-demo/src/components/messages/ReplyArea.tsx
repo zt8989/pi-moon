@@ -32,6 +32,7 @@ import { Tooltip } from '../base/Tooltip.js'
 import { Markdown } from '../markdown/Markdown.js'
 import { SiteThumbnails } from '../search/SiteLogo.js'
 import { toggleSearchPanel, useSearchPanel } from '../search/searchPanelState.js'
+import { PiToolCard } from '../tools/PiToolCard.js'
 import styles from './ReplyArea.module.css'
 import './thinking.markdown.css'
 
@@ -105,7 +106,10 @@ export const ReplyArea = memo(function ReplyArea({
 })
 
 const stepKey = (step: Step, index: number) =>
-  step.type === 'thinking' || step.type === 'text' || step.type === 'search'
+  step.type === 'thinking' ||
+  step.type === 'text' ||
+  step.type === 'search' ||
+  step.type === 'pi_tool'
     ? step.key
     : `${step.type}-${index}`
 
@@ -158,6 +162,18 @@ const StepItem = ({
       return <FindRow step={step} isLast={isLast} />
     case 'read_link':
       return <ReadLinkRow step={step} isLast={isLast} />
+    case 'pi_tool':
+      return (
+        <div className={clsx(styles.piToolStep, !isLast && styles.withLine)}>
+          <PiToolCard
+            name={step.name}
+            args={step.args}
+            status={step.status}
+            text={step.text}
+            interrupted={step.interrupted}
+          />
+        </div>
+      )
     default:
       return null
   }

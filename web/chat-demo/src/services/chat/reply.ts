@@ -45,6 +45,7 @@ const toReplyBlock = (block: OutputBlockStart, now: number): ReplyBlock | null =
     case 'server_tool_use':
     case 'web_search_tool_result':
     case 'web_fetch_tool_result':
+    case 'pi_tool':
       return block
     default:
       return null
@@ -113,6 +114,14 @@ export const applyEvent = (
         }
         if (block.type === 'text' && delta.type === 'citations_delta') {
           return { ...block, citations: [...(block.citations ?? []), delta.citation] }
+        }
+        if (block.type === 'pi_tool' && delta.type === 'pi_tool_delta') {
+          // pi-moon 工具卡片：text 是整段摘录（不是增量），字段缺省时保持原值。
+          return {
+            ...block,
+            status: delta.status ?? block.status,
+            text: delta.text ?? block.text,
+          }
         }
         return block
       })
@@ -222,7 +231,8 @@ const toUserParam = ({ content, files }: UserMessage): MessageParam => {
  * - 历史思考及其签名不回传；开启思考时续写只保留本轮非空白思考及其签名；
  * - 文本块去掉 citations（服务端忽略）。相邻文本直接拼接，被思考或工具隔开的文本用空行连接；
  *   省略历史思考后仍保留其前后正文的空行；
- * - 工具调用和结果只保留 kind 为 read_link 的块，其他历史工具块不回传；
+ * - 工具调用和结果只保留 kind 为 read_link 的块，其他历史工具块不回传
+ *   （含 pi-moon 的 pi_tool 工具卡片：只用于展示，不进请求上下文）；
  * - 阅读链接结果原样回传，保留 signature：服务端解密后将页面拼回该轮提问末尾；
  */
 const toAssistantParam = (

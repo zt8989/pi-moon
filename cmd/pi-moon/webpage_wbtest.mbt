@@ -96,6 +96,148 @@ test "webpage/桥：SSE 帧" {
 }
 
 ///|
+/// 工具卡片：pi_tool 块的 start / delta 载荷（字段、转义）。
+test "webpage/桥：工具卡片 SSE 载荷" {
+  assert_eq(
+    bridge_tool_start_json(3, "c1", "bash", "{\"command\":\"echo hi\"}"),
+    "{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"pi_tool\",\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{\\\"command\\\":\\\"echo hi\\\"}\",\"status\":\"wip\",\"text\":\"\"}}",
+  )
+  // id / 名字里的引号与换行按 JSON 转义。
+  let escaped = bridge_tool_start_json(1, "c\"1\n", "a\"b\nc", "")
+  assert_true(escaped.contains("\"id\":\"c\\\"1\\n\""))
+  assert_true(escaped.contains("\"name\":\"a\\\"b\\nc\""))
+  assert_true(escaped.contains("\"status\":\"wip\""))
+  assert_eq(
+    bridge_tool_delta_json(3, "ok", "line1\nline2"),
+    "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"pi_tool_delta\",\"status\":\"ok\",\"text\":\"line1\\nline2\"}}",
+  )
+  assert_eq(
+    bridge_tool_stop_json(3),
+    "{\"type\":\"content_block_stop\",\"index\":3}",
+  )
+}
+
+///|
+/// 工具卡片摘录：参数留头部、输出留尾部，超长时带省略号且有上限。
+test "webpage/桥：工具卡片摘录" {
+  assert_eq(bridge_args_excerpt("{\"command\":\"ls\"}"), "{\"command\":\"ls\"}")
+  let args = bridge_args_excerpt("x".repeat(500))
+  assert_eq(args.length(), 401)
+  assert_true(args.has_suffix("…"))
+  assert_eq(bridge_output_excerpt("short"), "short")
+  let output = bridge_output_excerpt("a".repeat(1999) + "TAIL")
+  assert_eq(output.length(), 2001)
+  assert_true(output.has_prefix("…"))
+  assert_true(output.has_suffix("TAIL"))
+  // 多字节字符按字符计数，不劈开代理对（1 个 emoji 占 2 个 UTF-16 单元）。
+  let clipped = bridge_output_excerpt("😀".repeat(2500))
+  assert_eq(clipped.length(), 4001)
+  assert_true(clipped.has_prefix("…"))
+  let clipped_args = bridge_args_excerpt("😀".repeat(500))
+  assert_eq(clipped_args.length(), 801)
+  assert_true(clipped_args.has_suffix("…"))
+}
+
+///|
+/// 工具事件 → 帧序列：Start → Progress → Result → TurnEnd；并发工具各自一卡，
+/// 没有 ToolStart 的结果补开卡片，没出结果的卡片在 TurnEnd 时收口。
+test "webpage/桥：工具卡片帧序列" {
+  let open : Map[String, Int] = Map([])
+  let call = fn(id : String, name : String, args : String) -> @message.ToolCall {
+    { id: id, name: name, arguments: args }
+  }
+  // Start：块序号 0 → 1，开卡（id / name / 头部摘录的 args）。
+  let (index, frames) = pi_tool_event_frames(
+    0,
+    open,
+    @action.ToolStart(call("c1", "bash", "{\"command\":\"ls\"}")),
+  )
+  assert_eq(index, 1)
+  assert_eq(frames.length(), 1)
+  assert_eq(frames[0].0, "content_block_start")
+  assert_true(frames[0].1.contains("\"id\":\"c1\""))
+  assert_eq(open.get("c1"), Some(1))
+  // 进度：同一个 index 上整体替换的 wip delta。
+  let (index2, frames2) = pi_tool_event_frames(
+    1,
+    open,
+    @action.ToolProgress({ tool_call_id: "c1", content: [@message.Text("50%")] }),
+  )
+  assert_eq(index2, 1)
+  assert_eq(frames2.length(), 1)
+  assert_true(frames2[0].1.contains("\"status\":\"wip\""))
+  assert_true(frames2[0].1.contains("\"text\":\"50%\""))
+  // 结果：ok delta + stop，卡片出表。
+  let (index3, frames3) = pi_tool_event_frames(
+    1,
+    open,
+    @action.ToolResult({
+      tool_call_id: "c1",
+      tool_name: "bash",
+      content: [@message.Text("done")],
+      is_error: false,
+      timestamp: 0L,
+    }),
+  )
+  assert_eq(index3, 1)
+  assert_eq(frames3.length(), 2)
+  assert_eq(frames3[0].0, "content_block_delta")
+  assert_true(frames3[0].1.contains("\"status\":\"ok\""))
+  assert_eq(frames3[1].0, "content_block_stop")
+  assert_eq(frames3[1].1, "{\"type\":\"content_block_stop\",\"index\":1}")
+  assert_eq(open.get("c1"), None)
+  // 并发工具：两张卡各自一个 index，交错的进度 / 结果按 id 归位。
+  let open2 : Map[String, Int] = Map([])
+  let (_, a) = pi_tool_event_frames(1, open2, @action.ToolStart(call("a", "read", "{}")))
+  let (_, b) = pi_tool_event_frames(2, open2, @action.ToolStart(call("b", "bash", "{}")))
+  assert_eq(a.length(), 1)
+  assert_eq(b.length(), 1)
+  assert_true(b[0].1.contains("\"index\":3"))
+  // a 的结果落在 index 2，b 还开着。
+  let (after_a, fa) = pi_tool_event_frames(
+    3,
+    open2,
+    @action.ToolResult({
+      tool_call_id: "a",
+      tool_name: "read",
+      content: [@message.Text("A")],
+      is_error: false,
+      timestamp: 0L,
+    }),
+  )
+  assert_eq(after_a, 3)
+  assert_eq(fa.length(), 2)
+  assert_true(fa[0].1.contains("\"index\":2"))
+  assert_eq(open2.get("b"), Some(3))
+  // b 没出结果就收尾：TurnEnd 给 index 3 一帧 stop。
+  let closing = pi_tool_close_frames(open2)
+  assert_eq(closing.length(), 1)
+  assert_eq(closing[0].1, "{\"type\":\"content_block_stop\",\"index\":3}")
+  assert_eq(open2.length(), 0)
+  // 没有 ToolStart 的结果（中断时剩余调用补的失败结果）：补开卡片 + error delta + stop。
+  let open3 : Map[String, Int] = Map([])
+  let (index4, orphan) = pi_tool_event_frames(
+    5,
+    open3,
+    @action.ToolResult({
+      tool_call_id: "c9",
+      tool_name: "bash",
+      content: [@message.Text("用户中断，未执行")],
+      is_error: true,
+      timestamp: 0L,
+    }),
+  )
+  assert_eq(index4, 6)
+  assert_eq(orphan.length(), 3)
+  assert_eq(orphan[0].0, "content_block_start")
+  assert_true(orphan[0].1.contains("\"index\":6"))
+  assert_true(orphan[0].1.contains("\"id\":\"c9\""))
+  assert_true(orphan[1].1.contains("\"status\":\"error\""))
+  assert_eq(orphan[2].1, "{\"type\":\"content_block_stop\",\"index\":6}")
+  assert_eq(open3.length(), 0)
+}
+
+///|
 /// 附件 → 内核块：图片变 data URL，文本带文件名前缀。
 test "webpage/桥：附件还原" {
   let image : WebFile = {
