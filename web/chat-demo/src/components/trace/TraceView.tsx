@@ -77,12 +77,16 @@ type TurnModel = {
   loose: Cell[]
 }
 
-type Ledger = { context: Cell[]; turns: TurnModel[] }
+type Ledger = { context: Cell[]; turns: TurnModel[]; trailing: Cell[] }
 
 /** 单遍折叠成 段 → 步 → 行：user 开新段，turn/step 容器收敛为段头/组头 */
 const buildLedger = (nodes: TraceNode[]): Ledger => {
   const context: Cell[] = []
   const turns: TurnModel[] = []
+  // 回合闭合后到达、排在下一条 user 之前的上下文格（如 model.changed）：先入
+  // 待归属缓冲，并入下一个非 steer user 开的段的段首；没有下一段就留在尾部
+  // 的「上下文」节（否则会错误地挂在上一段的段尾）。
+  let pendingContext: Cell[] = []
   let current: TurnModel | null = null
   let step: StepModel | null = null
   for (const node of nodes) {
@@ -92,6 +96,8 @@ const buildLedger = (nodes: TraceNode[]): Ledger => {
         if (current === null || current.turn !== null) {
           current = { turn: null, end: null, head: [], steps: [], loose: [] }
           turns.push(current)
+          current.head.push(...pendingContext)
+          pendingContext = []
         }
         current.turn = node
         break
@@ -122,7 +128,8 @@ const buildLedger = (nodes: TraceNode[]): Ledger => {
       }
       case 'user': {
         if (node.meta.queued !== 'steer') {
-          // 新输入开新段：user 在 turn.start 之前落盘，放段首
+          // 新输入开新段：user 在 turn.start 之前落盘，缓冲的上下文格与 user
+          // 一起放段首（内核顺序 model.changed → user → turn.start）
           if (current !== null && current.turn !== null) {
             step = null
             current = null
@@ -131,6 +138,8 @@ const buildLedger = (nodes: TraceNode[]): Ledger => {
             current = { turn: null, end: null, head: [], steps: [], loose: [] }
             turns.push(current)
           }
+          current.head.push(...pendingContext)
+          pendingContext = []
           current.head.push({ node, badge: 'user', index: 0 })
         } else if (current === null) {
           current = { turn: null, end: null, head: [], steps: [], loose: [] }
@@ -153,6 +162,9 @@ const buildLedger = (nodes: TraceNode[]): Ledger => {
             turns.push(current)
             current.loose.push(cell)
           }
+        } else if (cell.badge === 'context' && current.end !== null) {
+          // 回合已闭合（下一段还没开）：待归属，并入下一段段首
+          pendingContext.push(cell)
         } else if (step !== null) {
           step.cells.push(cell)
         } else {
@@ -177,7 +189,9 @@ const buildLedger = (nodes: TraceNode[]): Ledger => {
     }
     number(turn.loose)
   }
-  return { context, turns }
+  const trailing = pendingContext
+  number(trailing)
+  return { context, turns, trailing }
 }
 
 /** 搜索命中分类：label 直接命中或 body（detail / message_head / meta）命中 */
@@ -417,7 +431,14 @@ export const TraceView = ({
           head: model.head.filter(cellVisible),
           steps: model.steps
             .map((group) => ({ group, cells: group.cells.filter(cellVisible) }))
-            .filter((entry) => entry.cells.length > 0 || (entry.group.end !== null && inRange(entry.group.end) && (q === '' || matchKind(entry.group.end, q) !== false))),
+            .filter(
+              (entry) =>
+                entry.cells.length > 0 ||
+                // 流式中的步（step.start pending、尚无 cells/end）：组头必须可见，
+                // 否则最新回合只剩用户行没有「第 1 步 进行中」（5935498 回归 A）
+                (entry.group.end === null && entry.group.step.status === 'pending') ||
+                (entry.group.end !== null && inRange(entry.group.end) && (q === '' || matchKind(entry.group.end, q) !== false))
+            ),
           loose: model.loose.filter(cellVisible),
         }))
         .filter(
@@ -432,6 +453,12 @@ export const TraceView = ({
   )
   const visibleContext = useMemo(
     () => ledger.context.filter(cellVisible),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ledger, q, families, selection]
+  )
+  // 尾部上下文：无下一段可归属的缓冲格（会话末尾换模型后没再发言）
+  const visibleTrailing = useMemo(
+    () => ledger.trailing.filter(cellVisible),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger, q, families, selection]
   )
@@ -525,7 +552,7 @@ export const TraceView = ({
           <button type="button" className={styles.retry} onClick={() => void refreshTrace(sessionId).catch(() => {})}>
             {t('traceLoadFailed')}
           </button>
-        ) : visibleContext.length === 0 && visibleTurns.length === 0 ? (
+        ) : visibleContext.length === 0 && visibleTurns.length === 0 && visibleTrailing.length === 0 ? (
           <div className={styles.empty}>{q || filtersActive ? t('messageSearchNoResult') : t('traceEmpty')}</div>
         ) : (
           <div className={styles.lane}>
@@ -576,6 +603,14 @@ export const TraceView = ({
                 </section>
               )
             })}
+            {visibleTrailing.length > 0 ? (
+              <section>
+                <div className={styles.groupRow}>
+                  <span className={styles.groupTitle}>{t('traceContext')}</span>
+                </div>
+                {visibleTrailing.map(renderRow)}
+              </section>
+            ) : null}
           </div>
         )}
       </div>

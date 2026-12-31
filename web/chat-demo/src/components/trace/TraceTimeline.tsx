@@ -48,6 +48,9 @@ const buildSpans = (nodes: TraceNode[]): { spans: Span[]; boundaries: number[] }
       spans.push({ lane: 0, kind: 'context', error: isError, startAt: node.created_at, endAt })
     } else if (node.kind === 'llm.result' || node.kind === 'error') {
       spans.push({ lane: 1, kind: 'message', error: node.kind === 'error' || isError, startAt: node.created_at, endAt })
+    } else if (node.kind === 'step.start' && node.status === 'pending') {
+      // 流式中的步：模型道画起点刻度，不虚构耗时（与 pending 只画开始刻度同口径）
+      spans.push({ lane: 1, kind: 'message', error: false, startAt: node.created_at, endAt: node.created_at })
     } else if (node.kind === 'tool.call') {
       const result = node.id !== null ? nodes.find((n) => n.kind === 'tool.result' && n.parent_id === node.id) : undefined
       spans.push({ lane: 2, kind: 'tool', error: isError, startAt: node.created_at, endAt: result?.created_at ?? endAt })
