@@ -26,7 +26,8 @@ import {
 
 supported_targets = "js+native"
 
-warnings = "-29-implicit_impl_as_method-unused_async"
+// 临时关 27/33（0027 弃用语法、0033 字面量段超长）：全仓统一压制渲染，B2 derive 迁移后移除本行
+warnings = "-29-implicit_impl_as_method-unused_async-27-33"
 
 options(
   "native-stub": [ "tty.c" ],
