@@ -58,7 +58,15 @@ pub fn new_session_path(String, Int64) -> String
 
 pub fn new_session_paths(String, String, Int64) -> SessionPaths
 
+pub fn parse_pointer(String) -> Result[Array[String], PointerError]
+
 pub fn patch_outcome_json(PatchOutcome) -> @json.Json
+
+pub fn pointer_insert_after(@json.Json, String, Array[String], @json.Json, String) -> Result[@json.Json, PointerError]
+
+pub fn pointer_remove(@json.Json, String, Array[String], String) -> Result[@json.Json, PointerError]
+
+pub fn pointer_set(@json.Json, String, Array[String], @json.Json, String) -> Result[@json.Json, PointerError]
 
 pub async fn read_transcript(String) -> TranscriptFile?
 
@@ -108,6 +116,9 @@ pub(all) struct PatchOp {
   target_index : Int32
   action : String
   message : @message.Message?
+  target_path : String
+  field_action : String
+  value : @json.Json?
   by : String
   reason : String
 }
@@ -119,6 +130,23 @@ pub(all) struct PatchOutcome {
   line : Int32?
   entry_count : Int32?
   message_count : Int32?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PointerError {
+  kind : PointerErrorKind
+  path : String
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum PointerErrorKind {
+  NotFound
+  NotContainer
+  BadIndex
+  OutOfRange
+  TypeMismatch
+  Malformed
 }
 
 #derive(@debug.Debug)

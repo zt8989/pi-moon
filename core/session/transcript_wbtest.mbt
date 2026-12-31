@@ -1292,3 +1292,588 @@ async test "m-块字段：严格解码拒绝缺 text/url 的块，整条 replace
   }
   remove_file(path)
 }
+
+// ─── 功能②：字段级寻址（target.path × replace / delete / insert_after）──────
+
+///|
+/// 写一份自定 JSONL 夹具（header + 若干记录行）。
+async fn write_session_file(
+  path : String,
+  records : Array[String],
+) -> Unit {
+  let mut text = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"t\",\"cwd\":\".\"}\n"
+  for record in records {
+    text = text + record + "\n"
+  }
+  @fs.write_file(path, text) catch {
+    err => abort(err.to_string())
+  }
+}
+
+///|
+/// user 消息记录行（测试夹具用）。
+fn user_record(text : String, ts : Int) -> String {
+  "{\"op\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+  text +
+  "\"}],\"timestamp\":" +
+  ts.to_string() +
+  ",\"compaction_summary\":false,\"tokens_before\":0}"
+}
+
+///|
+/// 字段级 op 的 patch JSON（测试夹具用）。
+fn field_patch(
+  line : Int,
+  action : String,
+  path : String,
+  value_json : String,
+) -> Json {
+  let value_part = if value_json.is_empty() {
+    ""
+  } else {
+    ",\"value\":" + value_json
+  }
+  @json.parse(
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"" +
+    action +
+    "\",\"path\":\"" +
+    path +
+    "\"" +
+    value_part +
+    ",\"by\":\"agent\",\"reason\":\"测试\"}",
+  ) catch {
+    _ => abort("field patch json broken")
+  }
+}
+
+///|
+async test "field replace：/content/0/text 落整条 replace 投影 + field 审计" {
+  let path = session_test_path("field-replace-basic")
+  remove_file(path)
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-field")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let before = @utf8.decode_lossy(
+    (@fs.read_file(path) catch { _ => abort("missing") }).binary(),
+  )
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a1_line = file.entries[1].ref.line
+  let outcome = apply_patch(
+    path,
+    field_patch(a1_line, "replace", "/content/0/text", "\"改过的文本\""),
+  )
+  assert_true(outcome.ok)
+  // append-only：历史行字节不动。
+  let after = @utf8.decode_lossy(
+    (@fs.read_file(path) catch { _ => abort("missing") }).binary(),
+  )
+  assert_true(after.has_prefix(before))
+  // 回放：A1 文本变了，projected_by 有记录。
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(file2.entries[1].projected_by.length(), 1)
+  assert_eq(
+    @message.contents_text(file2.entries[1].message.content()),
+    "改过的文本",
+  )
+  // 记录行含 field:{action, path, value}（action 原词、原样 path）。
+  assert_true(
+    after.contains(
+      "\"field\":{\"action\":\"replace\",\"path\":\"/content/0/text\",\"value\":\"改过的文本\"}",
+    ),
+  )
+  let _ = writer
+  remove_file(path)
+}
+
+///|
+async test "field delete：数组左移 / 删空 content 拒 / tool_call_id 拒 / 删空块字段拒" {
+  let path = session_test_path("field-delete-matrix")
+  remove_file(path)
+  write_session_file(path, [
+    user_record("问题", 1),
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"说明\"},{\"type\":\"thinking\",\"text\":\"想想\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2,\"cost_total\":0.0},\"timestamp\":2}}",
+    "{\"op\":\"message\",\"message\":{\"role\":\"toolResult\",\"tool_call_id\":\"c1\",\"tool_name\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"结果\"}],\"is_error\":false,\"timestamp\":3}}",
+  ])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a_line = file.entries[1].ref.line
+  let r_line = file.entries[2].ref.line
+  // delete /content/1（thinking 块）→ 数组左移，thinking 消失。
+  assert_true(apply_patch(path, field_patch(a_line, "delete", "/content/1", "")).ok)
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  match file2.entries[1].message {
+    @message.AssistantMsg(part) =>
+      assert_eq(part.content.length(), 1)
+    _ => abort("not assistant")
+  }
+  // 删空 content：改写后消息无法严格解码 → 拒，文件不动。
+  let empty_outcome = apply_patch(
+    path,
+    field_patch(a_line, "delete", "/content/0", ""),
+  )
+  assert_false(empty_outcome.ok)
+  assert_eq(empty_outcome.written, false)
+  assert_true(empty_outcome.errors[0].contains("无法严格解码"))
+  // delete /tool_call_id：toolResult 缺 id 无法严格解码 → 拒。
+  let id_outcome = apply_patch(
+    path,
+    field_patch(r_line, "delete", "/tool_call_id", ""),
+  )
+  assert_false(id_outcome.ok)
+  assert_true(id_outcome.errors[0].contains("无法严格解码"))
+  // 删掉块内 text：留下 {"type":"text"} 空块 → 严格块字段检查拒（commit 4 规则）。
+  let block_outcome = apply_patch(
+    path,
+    field_patch(a_line, "delete", "/content/0/text", ""),
+  )
+  assert_false(block_outcome.ok)
+  assert_true(block_outcome.errors[0].contains("无法严格解码"))
+  remove_file(path)
+}
+
+///|
+async test "field insert_after：数组追加 / 中间插入 / 对象新键 / 已存在键拒" {
+  let path = session_test_path("field-insert-matrix")
+  remove_file(path)
+  write_session_file(path, [
+    user_record("问题", 1),
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"说明\"},{\"type\":\"thinking\",\"text\":\"想想\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2,\"cost_total\":0.0},\"timestamp\":2}}",
+  ])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a_line = file.entries[1].ref.line
+  // insert_after /content/- → 追加末尾。
+  assert_true(
+    apply_patch(
+      path,
+      field_patch(a_line, "insert_after", "/content/-", "{\"type\":\"text\",\"text\":\"补充\"}"),
+    ).ok,
+  )
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  match file2.entries[1].message {
+    @message.AssistantMsg(part) => {
+      assert_eq(part.content.length(), 3)
+      assert_eq(
+        @message.contents_text([part.content[2]]),
+        "补充",
+      )
+    }
+    _ => abort("not assistant")
+  }
+  // insert_after /content/0 → 新块落 1，右侧右移。
+  assert_true(
+    apply_patch(
+      path,
+      field_patch(a_line, "insert_after", "/content/0", "{\"type\":\"text\",\"text\":\"插队\"}"),
+    ).ok,
+  )
+  let file3 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  match file3.entries[1].message {
+    @message.AssistantMsg(part) => {
+      assert_eq(part.content.length(), 4)
+      assert_eq(
+        @message.contents_text([part.content[1]]),
+        "插队",
+      )
+    }
+    _ => abort("not assistant")
+  }
+  // 对象新键：/usage/cost_display（usage 是对象）→ 落盘成功。
+  assert_true(
+    apply_patch(
+      path,
+      field_patch(a_line, "insert_after", "/usage/cost_display", "\"~0.01\""),
+    ).ok,
+  )
+  // 已存在键 → 拒：覆盖请用 replace。
+  let dup = apply_patch(path, field_patch(a_line, "insert_after", "/stop_reason", "\"length\""))
+  assert_false(dup.ok)
+  assert_true(dup.errors[0].contains("/stop_reason 已存在；覆盖请用 replace"))
+  remove_file(path)
+}
+
+///|
+async test "field replace：类型不符精确文案；旧值 null 放任意类型" {
+  let path = session_test_path("field-type-matrix")
+  remove_file(path)
+  write_session_file(path, [
+    user_record("问题", 1),
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"答\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}",
+  ])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a_line = file.entries[1].ref.line
+  // text 字段给 number：精确文案。
+  let mismatch = apply_patch(path, field_patch(a_line, "replace", "/content/0/text", "42"))
+  assert_false(mismatch.ok)
+  assert_eq(
+    mismatch.errors[0],
+    "/content/0/text 值类型不符（现值 string，给了 number）",
+  )
+  // 旧值 null（error_message）：任意类型放行（给 string / number 都行）。
+  assert_true(
+    apply_patch(path, field_patch(a_line, "replace", "/error_message", "\"出错了\"")).ok,
+  )
+  assert_true(
+    apply_patch(path, field_patch(a_line, "replace", "/error_message", "7")).ok,
+  )
+  // number 字段给 string：拒。
+  let ts_bad = apply_patch(path, field_patch(a_line, "replace", "/timestamp", "\"昨天\""))
+  assert_false(ts_bad.ok)
+  assert_true(ts_bad.errors[0].contains("值类型不符（现值 number，给了 string）"))
+  remove_file(path)
+}
+
+///|
+async test "field 约束：/role 拒；空 path / 无斜杠 / 非法转义拒；载荷互斥拒" {
+  let path = session_test_path("field-constraints")
+  remove_file(path)
+  write_session_file(path, [user_record("问题", 1)])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let line = file.entries[0].ref.line
+  // /role：判别字段。
+  let role = apply_patch(path, field_patch(line, "replace", "/role", "\"assistant\""))
+  assert_false(role.ok)
+  assert_true(role.errors[0].contains("role 是消息判别字段；要换整条消息请不带 path"))
+  // path 空串。
+  let blank = apply_patch(path, field_patch(line, "replace", "", "\"x\""))
+  assert_false(blank.ok)
+  assert_true(blank.errors[0].contains("path 不能为空串"))
+  // 无斜杠开头。
+  let noslash = apply_patch(path, field_patch(line, "replace", "content/0", "\"x\""))
+  assert_false(noslash.ok)
+  assert_true(noslash.errors[0].contains("不是合法 JSON Pointer"))
+  // 非法转义 ~2。
+  let tilde = apply_patch(path, field_patch(line, "replace", "/content~2", "\"x\""))
+  assert_false(tilde.ok)
+  assert_true(tilde.errors[0].contains("不是合法 JSON Pointer"))
+  // path 与 message 并存。
+  let both = @json.parse(
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"replace\",\"path\":\"/content/0/text\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let both_outcome = apply_patch(path, both)
+  assert_false(both_outcome.ok)
+  assert_true(both_outcome.errors[0].contains("path 与 message 二选一"))
+  // 不带 path 时给 value。
+  let stray = @json.parse(
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"replace\",\"value\":\"x\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"timestamp\":1,\"compaction_summary\":false,\"tokens_before\":0}}",
+  ) catch {
+    _ => abort("json")
+  }
+  let stray_outcome = apply_patch(path, stray)
+  assert_false(stray_outcome.ok)
+  assert_true(stray_outcome.errors[0].contains("不带 path 时不需要 value"))
+  // delete 带 value。
+  let del_value = apply_patch(
+    path,
+    field_patch(line, "delete", "/compaction_summary", "false"),
+  )
+  assert_false(del_value.ok)
+  assert_true(del_value.errors[0].contains("delete 不带 value"))
+  remove_file(path)
+}
+
+///|
+async test "field ops 叠加：同条目两条 field op 累计；与整条 delete 的顺序预检" {
+  let path = session_test_path("field-ops-stacking")
+  remove_file(path)
+  write_session_file(path, [user_record("初版", 1)])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let line = file.entries[0].ref.line
+  // 两条 field op 同一条目：终态 = 最后一条；两条记录的 message 为累计值。
+  let stacked = @json.parse(
+    "{\"ops\":[" +
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"replace\",\"path\":\"/content/0/text\",\"value\":\"第二版\"}," +
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"insert_after\",\"path\":\"/content/-\",\"value\":{\"type\":\"text\",\"text\":\"附注\"}}]," +
+    "\"by\":\"agent\",\"reason\":\"叠加\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, stacked).ok)
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(
+    @message.contents_text(file2.entries[0].message.content()),
+    "第二版附注",
+  )
+  assert_eq(file2.entries[0].projected_by.length(), 2)
+  // [整条 delete L, field-* L]：field 落盘是 replace，顺序错误。
+  let del_first = @json.parse(
+    "{\"ops\":[" +
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"delete\"}," +
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"replace\",\"path\":\"/content/0/text\",\"value\":\"x\"}]," +
+    "\"by\":\"agent\",\"reason\":\"顺序\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  let del_first_outcome = apply_patch(path, del_first)
+  assert_false(del_first_outcome.ok)
+  assert_true(del_first_outcome.errors[0].contains("已被投影删除"))
+  // [field-* L, 整条 delete L]：先改后删，放行。
+  let field_then_del = @json.parse(
+    "{\"ops\":[" +
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"replace\",\"path\":\"/content/0/text\",\"value\":\"临终遗言\"}," +
+    "{\"target\":{\"line\":" +
+    line.to_string() +
+    "},\"action\":\"delete\"}]," +
+    "\"by\":\"agent\",\"reason\":\"先改后删\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, field_then_del).ok)
+  let file3 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_true(file3.entries[0].deleted)
+  remove_file(path)
+}
+
+///|
+async test "field 做差：改 call id 悬空拒；同 ops 内对调两个 tool_call_id 放行" {
+  let path = session_test_path("field-dangling")
+  remove_file(path)
+  write_session_file(path, [
+    "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"tool_call\",\"id\":\"c2\",\"name\":\"ls\",\"arguments\":\"{}\"}],\"stop_reason\":\"tool_use\",\"error_message\":null,\"usage\":null,\"timestamp\":2}}",
+    "{\"op\":\"message\",\"message\":{\"role\":\"toolResult\",\"tool_call_id\":\"c1\",\"tool_name\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"r1\"}],\"is_error\":false,\"timestamp\":3}}",
+    "{\"op\":\"message\",\"message\":{\"role\":\"toolResult\",\"tool_call_id\":\"c2\",\"tool_name\":\"ls\",\"content\":[{\"type\":\"text\",\"text\":\"r2\"}],\"is_error\":false,\"timestamp\":4}}",
+  ])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let call_line = file.entries[0].ref.line
+  let r1_line = file.entries[1].ref.line
+  let r2_line = file.entries[2].ref.line
+  // 把 c1 改名 c9：call c1 悬空 → 做差拒（严格解码放行非空 id，做差兜底）。
+  let dangling = apply_patch(
+    path,
+    field_patch(call_line, "replace", "/content/0/id", "\"c9\""),
+  )
+  assert_false(dangling.ok)
+  assert_true(dangling.errors[0].contains("tool call"))
+  // 同一 ops[] 内对调两个 toolResult 的 tool_call_id：终态无悬空 → 放行。
+  let swap = @json.parse(
+    "{\"ops\":[" +
+    "{\"target\":{\"line\":" +
+    r1_line.to_string() +
+    "},\"action\":\"replace\",\"path\":\"/tool_call_id\",\"value\":\"c2\"}," +
+    "{\"target\":{\"line\":" +
+    r2_line.to_string() +
+    "},\"action\":\"replace\",\"path\":\"/tool_call_id\",\"value\":\"c1\"}]," +
+    "\"by\":\"agent\",\"reason\":\"对调\"}",
+  ) catch {
+    _ => abort("json")
+  }
+  assert_true(apply_patch(path, swap).ok)
+  remove_file(path)
+}
+
+///|
+async test "field 前向兼容：去掉 field 键的记录被旧回放逻辑应用后结果相同" {
+  let path = session_test_path("field-forward-compat")
+  remove_file(path)
+  write_session_file(path, [user_record("初版", 1)])
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let line = file.entries[0].ref.line
+  assert_true(
+    apply_patch(path, field_patch(line, "replace", "/content/0/text", "\"新版\"")).ok,
+  )
+  let before_text = @utf8.decode_lossy(
+    (@fs.read_file(path) catch { _ => abort("missing") }).binary(),
+  )
+  // 取最后一行（投影记录），模拟旧二进制：忽略 field 键。
+  let raw_lines : Array[String] = []
+  for raw in before_text.split("\n") {
+    let owned = raw.to_owned()
+    if !owned.is_empty() {
+      raw_lines.push(owned)
+    }
+  }
+  let record_line = raw_lines[raw_lines.length() - 1]
+  let record = @json.parse(record_line) catch { _ => abort("record json") }
+  match record {
+    Object(map) => map.remove("field")
+    _ => abort("record not object")
+  }
+  // 同前缀 + 无 field 的记录行 → 回放结果一致。
+  let mut prefix = ""
+  let mut index = 0
+  while index < raw_lines.length() - 1 {
+    prefix = prefix + raw_lines[index] + "\n"
+    index = index + 1
+  }
+  let path2 = session_test_path("field-forward-compat-old")
+  remove_file(path2)
+  @fs.write_file(path2, prefix + record.stringify() + "\n") catch {
+    err => abort(err.to_string())
+  }
+  let old_view = match read_transcript(path2) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let new_view = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  assert_eq(
+    @message.contents_text(old_view.entries[0].message.content()),
+    @message.contents_text(new_view.entries[0].message.content()),
+  )
+  assert_eq(old_view.entries[0].projected_by, new_view.entries[0].projected_by)
+  remove_file(path)
+  remove_file(path2)
+}
+
+///|
+async test "field R7-m2：同条目两次 field replace → compact 合并不误告警" {
+  let path = session_test_path("field-r7m2")
+  remove_file(path)
+  // 回合 1：[U1, A1] 落盘；field replace A1（resume 时已进内存的旧投影）。
+  let state = session_state_after_turn()
+  let writer = SessionWriter::new(path, "s-field-r7m2")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let file = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a1_line = file.entries[1].ref.line
+  assert_true(
+    apply_patch(
+      path,
+      field_patch(a1_line, "replace", "/content/0/text", "\"一改\""),
+    ).ok,
+  )
+  // 回合 2：追加 [U2, A2]。
+  let u2 : @message.Message = @message.UserMsg({
+    content: [@message.Text("第二问")],
+    timestamp: 20,
+    compaction_summary: false,
+    tokens_before: 0,
+  })
+  let a2 : @message.Message = @message.AssistantMsg({
+    content: [@message.Text("第二答")],
+    stop_reason: "stop",
+    error_message: None,
+    usage: None,
+    timestamp: 21,
+  })
+  let turn2 = {
+    ..state,
+    messages: [state.messages[0], state.messages[1], u2, a2],
+  }
+  let (writer, _) = writer.flush(turn2) catch {
+    err => abort(err.to_string())
+  }
+  // resume：内存 = 投影后视图（A1 = 一改）。
+  let resumed = match load_session(path, "s-field-r7m2") {
+    Some(loaded) => loaded
+    None => abort("reload failed")
+  }
+  assert_eq(@message.contents_text(resumed.messages[1].content()), "一改")
+  // 对同一条目再 field replace（本回合只写文件，内存不带）。
+  let file2 = match read_transcript(path) {
+    Some(file) => file
+    None => abort("transcript missing")
+  }
+  let a1_line2 = file2.entries[1].ref.line
+  assert_eq(a1_line2, a1_line)
+  assert_true(
+    apply_patch(
+      path,
+      field_patch(a1_line2, "replace", "/content/0/text", "\"二改\""),
+    ).ok,
+  )
+  // 压缩形状：kept = resume 后内存的后缀。合并判定：两次 field replace
+  // 都是 slot_same 认得的 replace 记录 → 不误告警。
+  let summary : @message.Message = @message.UserMsg({
+    content: [@message.Text("<summary>摘要</summary>")],
+    timestamp: 100,
+    compaction_summary: true,
+    tokens_before: 10,
+  })
+  let compacted : Array[@message.Message] = [summary]
+  for message in resumed.messages {
+    compacted.push(message)
+  }
+  let outcome = projection_merge(path, compacted)
+  assert_false(outcome.unmerged)
+  assert_false(outcome.dropped)
+  let compacted_state = {
+    ..turn2,
+    session_path: path,
+    compaction_epoch: 1,
+    messages: outcome.messages,
+  }
+  let (writer2, _) = writer.flush(compacted_state) catch {
+    err => abort(err.to_string())
+  }
+  let _ = writer2
+  // 回放：最新字段级投影活着（二改），旧的两版都不复活。
+  let reloaded = match load_session(path, "s-field-r7m2") {
+    Some(loaded) => loaded
+    None => abort("reload failed")
+  }
+  let texts : Array[String] = []
+  for message in reloaded.messages {
+    texts.push(@message.contents_text(message.content()))
+  }
+  assert_true(texts.contains("二改"))
+  assert_false(texts.contains("一改"))
+  assert_false(texts.contains("你好呀"))
+  remove_file(path)
+}
