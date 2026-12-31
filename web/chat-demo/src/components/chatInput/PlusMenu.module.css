@@ -1,0 +1,19 @@
+/* composer 的「+」菜单（PlusMenu）：触发器复用 IconButton；菜单本体样式在
+ * base/Menu.module.css，这里只放二级技能面板的返回箭头与 20px 图标的 16px 收口。 */
+
+.backIcon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--dsw-alias-label-secondary);
+  transform: rotate(180deg);
+}
+
+/* 新会话条目只有 20px 的图标，收口到 16px 与其余条目对齐 */
+.iconFit {
+  display: inline-flex;
+
+  svg {
+    width: 16px;
+    height: 16px;
+  }
+}

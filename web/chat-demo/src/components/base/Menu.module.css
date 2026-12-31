@@ -45,3 +45,12 @@
     background-color: var(--dsw-alias-interactive-bg-hover-danger);
   }
 }
+
+.disabled {
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+
+  &:hover {
+    background-color: unset;
+  }
+}

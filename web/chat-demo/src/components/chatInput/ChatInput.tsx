@@ -2,7 +2,6 @@ import clsx from 'clsx'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import {
   IconGlobeLanguageOutline14,
-  IconPaperclipOutline16,
   IconSendOutline16,
   IconStopFill16,
 } from '../base/icons.js'
@@ -20,7 +19,6 @@ import {
   useDrafts,
 } from '../../services/chat/drafts.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
-import { IconButton } from '../base/IconButton.js'
 import { Tooltip } from '../base/Tooltip.js'
 import { ensureApiKey } from '../settings/settingsDialogState.js'
 import { DragMask, useFileDrop } from './DragMask.js'
@@ -28,13 +26,14 @@ import { showToast } from '../base/toastState.js'
 import { ACCEPT, useUploads } from '../../services/attachments.js'
 import { DraftAttachments } from './DraftAttachments.js'
 import { ModelPicker } from './ModelPicker.js'
+import { PlusMenu } from './PlusMenu.js'
 import { useVoiceInput } from './useVoiceInput.js'
 import { VoiceButton } from './VoiceButton.js'
 import { Spectrum } from './Spectrum.js'
 import { useTranslate } from '../../i18n/index.js'
 import styles from './ChatInput.module.css'
 
-/** 输入框：自适应高度的文本框 + 文件 + 深度思考与智能搜索开关 + 语音输入 + 发送 / 停止 */
+/** 输入框：自适应高度的文本框 + 文件 + 「+」菜单（上传/技能/模型/新会话）+ 模型位与智能搜索开关 + 语音输入 + 发送 / 停止 */
 export const ChatInput = memo(function ChatInput({ sessionId }: { sessionId: string | null }) {
   // 切换目标时释放录音、转写和 DOM 状态；文字与附件由草稿服务保留。
   return <Input key={sessionId === null ? 'new' : `session:${sessionId}`} sessionId={sessionId} />
@@ -95,6 +94,22 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
       if (!useChatStore.getState().importingHistory) {
         removeDraftAttachment(sessionId, id)
       }
+    },
+    [sessionId]
+  )
+  // 「+」菜单「插入技能」：内核 expand_skill_input 只认草稿开头的 /skill: 前缀，
+  // 所以插在最前面；插入后光标移到前缀之后并聚焦 textarea。
+  const insertSkill = useCallback(
+    (name: string) => {
+      const current = getDraft(sessionId).text
+      setDraftText(sessionId, `/skill:${name} ${current}`)
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus({ preventScroll: true })
+        textareaRef.current?.setSelectionRange(
+          `/skill:${name} `.length,
+          `/skill:${name} `.length
+        )
+      })
     },
     [sessionId]
   )
@@ -199,6 +214,17 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
         </div>
       </div>
       <div className={styles.functionRow}>
+        {/* 「+」菜单（阶段 2）：取代回形针，移到行首；拖放/粘贴路径不变 */}
+        <PlusMenu
+          sessionId={sessionId}
+          disabled={importingHistory}
+          onPickFiles={() => {
+            if (!useChatStore.getState().importingHistory && ensureApiKey()) {
+              fileInputRef.current?.click()
+            }
+          }}
+          onInsertSkill={insertSkill}
+        />
         {/* 模型位（issue #51）+ 智能搜索开关，tooltip 在按钮上方 */}
         <div ref={togglesRef} className={styles.toggles}>
           <ModelPicker sessionId={sessionId} />
@@ -228,14 +254,6 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                 void voice.toggle()
               }
             }}
-          />
-          <IconButton
-            size="m"
-            tone="primary"
-            icon={<IconPaperclipOutline16 />}
-            tooltip={t('uploadFile')}
-            disabled={importingHistory}
-            onClick={() => ensureApiKey() && fileInputRef.current?.click()}
           />
           <input
             ref={fileInputRef}
