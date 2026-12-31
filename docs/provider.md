@@ -178,19 +178,26 @@ system prompt（state.prompt.system_prompt，放在最前）
 
 **空闲是「无模型事件」语义**（#62）：`idle_timeout_ms` 卡的不是「多久没收到
 一行」，而是「多久没有模型事件」。SSE 注释（`: ping` 这类 keepalive）、空行、
-非 data 行、空载荷与无 choices 载荷也无 usage 的空包 chunk 都**不算**事件，
+非 data 行、空载荷与无 choices 载荷也无非零 usage 的空包 chunk 都**不算**事件，
 不会续命 —— 网关在上游死后靠这类字节保活时，idle 照常到点（修前「每读到
-一行就重置 idle」，回合循环无限挂起）。真实增量（文本 / 思考 / usage /
-finish / tool_calls / role 片）照常续命，长生成跑多久都不受限；真被持续
-增量拖长又想要硬顶时，用 `--max-call-time <毫秒>`（0 = 不限，默认）。
-中断不走这些闸，见 `read_line_guarded` 的并行轮询（`core/provider/effect.mbt`）。
+一行就重置 idle」，回合循环无限挂起）。真实增量（文本 / 思考增量 —— 含
+`reasoning` / `reasoning_text` 这类字段，进度判定 fail-open、未知新字段也算 /
+usage / finish / tool_calls / role 片）照常续命，长生成跑多久都不受限；真被
+持续增量拖长又想要硬顶时，用 `--max-call-time <秒>（可小数）`（0 = 不限，
+默认；**按每次尝试计**，重试后重新起算，受 `max_llm_attempts` 约束不会死
+循环，但硬顶过低时每次尝试都会被同样的方式挥掉）。流中
+`data: {"error":{…}}` 立即转失败，不等 idle 到点。中断不走这些闸，见
+`read_line_guarded` 的并行轮询（`core/provider/effect.mbt`）。
+
+进度判定与工具分片 / usage 记账共用一次载荷解析（`ApplyOutcome`，
+`core/provider/sse.mbt`）。
 
 ## 错误分类
 
 | 来源 | kind | 可重试 |
 | --- | --- | --- |
-| `@async.TimeoutError` | `Timeout` | ✓ |
-| 连接 / TLS / 流中断 | `Network` | ✓ |
+| 守卫到点（TTFT / 流上空闲 / 总时长） | `Timeout` | ✓ |
+| 连接 / TLS / 流中断 / 流中 `error` 事件 | `Network` | ✓ |
 | HTTP 429 / 5xx | `Network` | ✓ |
 | HTTP 401 / 403 | `Auth` | ✗ |
 | HTTP 404 / 400 / 422 | `Model` | ✗ |
@@ -211,6 +218,11 @@ echo "总结这段日志" | pi-moon --no-trace
 - **stdout 只有模型回答**（流式逐字），诊断（banner / 轨迹 / tokens）全在 stderr；
   所以 `pi-moon -p ... > answer.txt` 拿到的是干净的回答。
 - `--thinking` 的级别会进请求（见上面的思考参数表）。
+- `--idle-timeout <秒>`：流上多久没有任何模型事件算超时（可小数，默认 120；
+  心跳 / 空包不续命）。TTFT（等响应头）与流上空闲**共用这一预算**；连接
+  存活但没有模型事件的阶段超过它就判超时。
+- `--max-call-time <秒>`：单次 LLM 调用总时长硬顶（可小数，0 = 不限，默认；
+  **按每次尝试计**）。
 - `--show-thinking` 把思考增量打到 stderr（默认不显示）。
 - `--show-tool-progress` 把 shell 工具的中间输出（只取最后一行）原地刷到 stderr；
   `ToolProgress` action 本身无论开不开都会回环（见 [tools](tools.md)）。
@@ -249,5 +261,22 @@ Elm 架构是一种把界面程序拆成 Model、View、Update 三部分、以�
 - **价格**：`models.json` 的模型没写 `cost` 时，`tokens` 照常显示，`cost` 不显示。
 - **不读系统代理环境变量**：`@http` 客户端不会自动用 `HTTPS_PROXY`。需要走代理时
   目前只能直连；加 `--proxy` 是后续的事。
+- **静默但存活的阶段会被 idle 掐（设计取舍，不是 bug）**：连接活着但
+  **没有模型事件**的阶段 —— 上游排队只发 `: ping` / 空包（#59 的 12 分钟
+  排队正是此类）、服务端工具执行（OpenRouter web-search 的
+  `: OPENROUTER PROCESSING`）、隐藏推理的模型（无思考增量、只有空 delta
+  保活）—— 超过 `--idle-timeout` 即判超时走重试。这是 #62 的修法本身：
+  心跳/空包不续命。重 prompt / 慢模型请调大（如 `--idle-timeout 300`）。
+- **TTFT 与首个事件共用一个空闲窗口**：响应头在 100s 到、首事件在 125s 到时，
+  会在 120s 处判「空闲超时」（`--idle-timeout` 默认 120）。另外空闲预算从
+  **连接建立之前**起算：连接 / TLS / 写请求体的耗时也计入（守卫从请求发出
+  时刻起跑）。
+- **请求体写入与连接建立无上限**：守卫包的是「等响应头」与「读行」；
+  `client.write(body)`（大 body + 对端不读）与 `post_stream` 的连接 / TLS
+  目前没有独立上限，出错或挂起时靠上面的空闲预算兜底（错误体读取已套
+  idle 上限）。
+- **守卫的回归测试仅 native 后端**：mock server 用例（wbtest）只在 native
+  跑；js 后端同一份守卫代码，但只有 `moon check --target js` 的编译门禁，
+  没有 mock 测试入口。
 - **`moon` 的一条依赖警告**：`rabbita → hackwaly/moonback@0.8.1` 已弃用。这是
   上游依赖链，来自 vendored tui 的传递依赖，不影响构建。

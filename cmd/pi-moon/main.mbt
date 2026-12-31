@@ -27,8 +27,8 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "                             PI_CODING_AGENT_DIR 或 ~/.pi-moon）\n" +
   "      --max-tokens <n>     请求里的 max_tokens（默认取模型目录里的 maxTokens）\n" +
   "      --temperature <f>    采样温度\n" +
-  "      --idle-timeout <ms>  流上多久没有任何模型事件算超时（默认 120000；心跳/空包不续命）\n" +
-  "      --max-call-time <ms> 单次 LLM 调用总时长硬顶（0 = 不限，默认 0）\n" +
+  "      --idle-timeout <s>   流上多久没有任何模型事件算超时（秒，可小数；默认 120；心跳/空包不续命）\n" +
+  "      --max-call-time <s>  单次 LLM 调用总时长硬顶（秒，可小数；0 = 不限，默认 0；按每次尝试计）\n" +
   "      --show-thinking      把思考增量打到 stderr\n" +
   "  -t, --tools <list>       替换默认工具选择（逗号分隔，例如 read,grep,ls）\n" +
   "  -xt, --exclude-tools <list>  从选择里去掉几个工具（逗号分隔）\n" +
@@ -59,6 +59,8 @@ pub suberror CliError {
   BadNumber(value~ : String)
   /// `--ext` 的值不是 all / none / 非空名单。
   BadExt(value~ : String)
+  /// `--idle-timeout` / `--max-call-time` 不是正数秒（可小数）。
+  BadTimeout(flag~ : String, value~ : String)
 }
 
 ///|
@@ -68,6 +70,8 @@ pub fn CliError::to_string(self : CliError) -> String {
     UnknownFlag(flag~) => "unknown flag: " + flag
     BadNumber(value~) => "not a number: " + value
     BadExt(value~) => "--ext 的值不对：" + value + "（写 all、none 或逗号分隔的扩展名）"
+    BadTimeout(flag~, value~) =>
+      flag + " 必须是正数秒（可小数），收到：" + value
   }
 }
 
@@ -148,6 +152,27 @@ fn parse_number(value : String) -> Double raise CliError {
 ///|
 fn parse_int(value : String) -> Int32 raise CliError {
   parse_number(value).to_int()
+}
+
+///|
+/// 秒（可小数）→ 毫秒。B1：CLI 单位从毫秒改为秒（owner 在 #59 拍板），
+/// `--idle-timeout 1.5` 这类小数不能被 parse_int 截成 1。库内部仍是毫秒。
+/// idle 必须大于 0（0 等于关掉超时）；max-call-time 允许 0（= 不限）。
+fn parse_seconds_ms(
+  flag : String,
+  value : String,
+  allow_zero~ : Bool,
+) -> Int32 raise CliError {
+  let seconds = parse_double(value)
+  if seconds < 0.0 || (seconds == 0.0 && !allow_zero) {
+    raise BadTimeout(flag~, value~)
+  }
+  let ms = (seconds * 1000.0).to_int()
+  if ms < 1 && !allow_zero {
+    // 0.0001s → 0ms：等于关掉超时，拒。
+    raise BadTimeout(flag~, value~)
+  }
+  ms
 }
 
 ///|
@@ -240,12 +265,12 @@ fn parse_args(argv : Array[String]) -> CliArgs raise CliError {
       }
       "--idle-timeout" => {
         let (value, next) = option_value(argv, index, inline, flag)
-        args.idle_timeout_ms = parse_int(value)
+        args.idle_timeout_ms = parse_seconds_ms(flag, value, allow_zero=false)
         index = next
       }
       "--max-call-time" => {
         let (value, next) = option_value(argv, index, inline, flag)
-        args.max_call_time_ms = parse_int(value)
+        args.max_call_time_ms = parse_seconds_ms(flag, value, allow_zero=true)
         index = next
       }
       "-t" | "--tools" => {
@@ -1931,6 +1956,8 @@ fn cli_error_text(err : CliError) -> String {
     UnknownFlag(flag~) => "unknown flag: " + flag
     BadNumber(value~) => "not a number: " + value
     BadExt(value~) => "--ext 的值不对：" + value + "（写 all、none 或逗号分隔的扩展名）"
+    BadTimeout(flag~, value~) =>
+      flag + " 必须是正数秒（可小数），收到：" + value
   }
 }
 

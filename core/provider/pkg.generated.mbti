@@ -52,6 +52,13 @@ pub fn ProviderError::to_string(Self) -> String
 
 // Types and methods
 #derive(Eq, @debug.Debug)
+pub(all) struct ApplyOutcome {
+  delta : StreamDelta
+  progress : Bool
+  upstream_error : String?
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) struct ChatOptions {
   api_key : String?
   thinking_level : String?
@@ -176,7 +183,7 @@ pub(all) struct StreamAccumulator {
   mut finish_reason : String?
   mut done : Bool
 }
-pub fn StreamAccumulator::apply_line(Self, String) -> StreamDelta
+pub fn StreamAccumulator::apply_line(Self, String) -> ApplyOutcome
 pub fn StreamAccumulator::is_truncated(Self) -> Bool
 pub fn StreamAccumulator::new() -> Self
 pub fn StreamAccumulator::text(Self) -> String
