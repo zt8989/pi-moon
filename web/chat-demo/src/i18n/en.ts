@@ -200,9 +200,11 @@ export const en = {
   tabTrace: 'Trace',
   traceTabs: 'Session views',
   traceEmpty: 'No trace yet in this session. Send a message first.',
+  traceSearchPlaceholder: 'Search trace (label / detail, includes collapsed)',
   traceShowFull: 'Show full text',
   traceLoadingFull: 'Loading full text…',
   tracePending: 'running',
   traceContext: 'Context',
+  traceTimeline: 'Timeline overview',
   traceLoadFailed: 'Failed to load trace. Click to retry.',
 } satisfies Record<keyof typeof zh, string>

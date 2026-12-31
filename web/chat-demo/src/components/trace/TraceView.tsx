@@ -13,9 +13,11 @@ import {
   IconChevronRightOutline14,
   IconCloseOutline16,
   IconLoadingOutline16,
+  IconSearchOutline16,
   IconWarningOutline16,
 } from '../base/icons.js'
 import { Markdown } from '../markdown/Markdown.js'
+import { TraceTimeline } from './TraceTimeline.js'
 import styles from './TraceView.module.css'
 
 /**
@@ -23,7 +25,6 @@ import styles from './TraceView.module.css'
  * 分组沿用内核 `trace_rows` 的四条收口规则（闭合关作用域 / turn.start 清栈 /
  * step.start 先关旧 step / 非 steer 的 user 清整栈），深度最多两级。
  * detail 默认是服务端截断的摘要（200 字），展开时对 has_more 行拉全文接口。
- 
  */
 
 type TraceRow = { node: TraceNode; depth: number }
@@ -89,6 +90,21 @@ const buildGroups = (nodes: TraceNode[]): TraceGroup[] => {
     }
   }
   return groups
+}
+
+/** 搜索命中分类：label 直接命中或 body（detail / message_head / meta）命中 */
+const matchKind = (node: TraceNode, q: string): 'label' | 'body' | false => {
+  if (!q) {
+    return false
+  }
+  if (node.label.toLowerCase().includes(q) || node.kind.toLowerCase().includes(q)) {
+    return 'label'
+  }
+  const body =
+    node.detail?.toLowerCase().includes(q) ||
+    node.message_head?.toLowerCase().includes(q) ||
+    Object.values(node.meta).some((value) => value.toLowerCase().includes(q))
+  return body ? 'body' : false
 }
 
 /** 耗时文案：ms → 1.2s → 2m05s（内核 format_duration 的近似口径） */
@@ -244,6 +260,7 @@ export const TraceView = ({
   const t = useTranslate()
   const entry = useTraceStore((state) => state.bySession[sessionId])
   const tree = entry?.tree
+  const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [fullDetails, setFullDetails] = useState<Record<string, string>>({})
   const [loadingFull, setLoadingFull] = useState<Record<string, boolean>>({})
@@ -260,7 +277,30 @@ export const TraceView = ({
     return () => clearInterval(timer)
   }, [sessionId, streaming])
 
-  const groups = useMemo(() => buildGroups(tree?.nodes ?? []), [tree])
+  const nodes = useMemo(() => tree?.nodes ?? [], [tree])
+  const q = query.trim().toLowerCase()
+
+  const groups = useMemo(() => {
+    const all = buildGroups(nodes)
+    if (!q) {
+      return all
+    }
+    // 搜索含已折叠项：detail / message_head / meta 命中的行保留（body 命中的行自动展开）
+    const filtered: TraceGroup[] = []
+    for (const group of all) {
+      if (group.type === 'row') {
+        if (matchKind(group.row.node, q)) {
+          filtered.push(group)
+        }
+        continue
+      }
+      const rows = group.rows.filter((row) => matchKind(row.node, q))
+      if (matchKind(group.turn, q) || rows.length > 0) {
+        filtered.push({ type: 'turn', turn: group.turn, rows })
+      }
+    }
+    return filtered
+  }, [nodes, q])
 
   const onToggle = (node: TraceNode) => {
     setExpanded((prev) => ({ ...prev, [node.id]: !prev[node.id] }))
@@ -279,7 +319,8 @@ export const TraceView = ({
 
   const renderRow = (row: TraceRow) => {
     const node = row.node
-    const isOpen = expanded[node.id] === true
+    const hit = matchKind(node, q)
+    const isOpen = expanded[node.id] === true || hit === 'body'
     const body = isOpen && (node.detail !== undefined || node.message_head !== undefined)
     return (
       <div key={node.id} className={depthClass(row.depth)}>
@@ -333,6 +374,21 @@ export const TraceView = ({
 
   return (
     <div className={styles.view}>
+      <div className={styles.toolbar}>
+        <div className={styles.searchRow}>
+          <span className={clsx(styles.icon, styles.searchIcon)}>
+            <IconSearchOutline16 />
+          </span>
+          <input
+            className={styles.search}
+            type="text"
+            value={query}
+            placeholder={t('traceSearchPlaceholder')}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </div>
+        <TraceTimeline nodes={nodes} />
+      </div>
       <div className={styles.scroll} role="log" aria-label={t('tabTrace')}>
         {tree === undefined && entry?.status !== 'error' ? (
           <div className={clsx(styles.empty, styles.pendingIcon)}>
@@ -343,7 +399,7 @@ export const TraceView = ({
             {t('traceLoadFailed')}
           </button>
         ) : groups.length === 0 ? (
-          <div className={styles.empty}>{t('traceEmpty')}</div>
+          <div className={styles.empty}>{q ? t('messageSearchNoResult') : t('traceEmpty')}</div>
         ) : (
           <div className={styles.list}>{groups.map(renderGroup)}</div>
         )}
