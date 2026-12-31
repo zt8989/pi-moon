@@ -73,6 +73,22 @@ pi-moon session patch --json '<patch>'
 `projected_by`（哪些投影行覆盖过它）与 `deleted`（被投影删掉）。ref 是投影
 操作的定位手段 —— 没有它，覆盖就无从谈起。
 
+`--jsonpath '<expr>'`：表达式的根是**整份 transcript**（`transcript_json`
+输出的 `{session, file, model, entries}` 对象），输出**匹配节点**的 JSON
+数组（0 个 → `[]`）—— 可作 `--tail`（`entries[-2:]`）与 `--live`
+（`entries[?(@.deleted==false)]`）的替身。JSONPath 子集：`$` 可省、
+`.name`、`[n]`/负下标/切片、`[*]`、并集、`[?(@.k==v)]` 过滤器（含 `!`
+非，过滤器右值可字面量 / `@` 相对路径 / `$` 根路径）；不支持 `..`、函数、
+正则。查询串不合法报错退出（stderr 带位置与原因）；没有命中是空数组，
+不是错误。
+
+```bash
+pi-moon session get --jsonpath 'entries[-2:]'                                 # 最近两条
+pi-moon session get --jsonpath 'entries[?(@.deleted==false)].ref.line'        # 未删条目的行号
+pi-moon session get --jsonpath 'entries[?(@.message.role=="assistant")].ref.line'
+pi-moon session get --jsonpath 'entries[?(@.ref.line==5)].message.content[0].text'
+```
+
 ### patch：append-only 投影 + 先验证后落盘
 
 patch 形状（单条，或用 `ops` 数组一次做多条 —— 组合操作如成对删掉

@@ -10,7 +10,8 @@ let usage : String = "pi-moon — Elm architecture agent core in MoonBit\n" +
   "用法:\n" +
   "  pi-moon                      Web UI（浏览器打开提示的地址；默认落盘，可 -c 恢复）\n" +  "  pi-moon -p \"你的问题\"        跑一条就退出\n" +
   "  pi-moon session get [--session <file|id>] [--jsonpath '<expr>']\n" +
-  "                             会话 JSONL → 带 ref 的 transcript（中间态）\n" +
+  "                             会话 JSONL → 带 ref 的 transcript（中间态）；\n" +
+  "                             --jsonpath 对整份 transcript 求值，输出命中节点数组（0 个 → []）\n" +
   "  pi-moon session patch [--session <file|id>] --json '<patch>'\n" +
   "                             追加投影（append-only）改会话，先校验完整性\n" +
   "                             （省略 --session 时读环境变量 PI_MOON_SESSION）\n" +
@@ -1671,10 +1672,24 @@ async fn session_file_of(
 ///|
 /// 子命令公用的选项解析：`--session/-s <路径|id>`（必填），
 /// `--agent-dir <dir>`（id 解析用，默认 PI_MOON_AGENT_DIR / PI_CODING_AGENT_DIR 或 ~/.pi-moon）。
+/// 可选 flag 用 session_flag_opt；本函数在 flag 缺席时才报错。
 async fn session_flag(
   argv : Array[String],
   name : String,
 ) -> String raise CliError {
+  match session_flag_opt(argv, name) {
+    Some(value) => value
+    None => raise MissingValue(flag=name)
+  }
+}
+
+///|
+/// 可选 flag：给了返回值（内联 `--x=v` 或下一参数），没给返回 None，
+/// 给了但缺值报 MissingValue。
+async fn session_flag_opt(
+  argv : Array[String],
+  name : String,
+) -> String? raise CliError {
   let mut index = 2
   while index < argv.length() {
     let arg = argv[index]
@@ -1684,18 +1699,55 @@ async fn session_flag(
     }
     if flag == name {
       match inline {
-        Some(value) => return value
+        Some(value) => return Some(value)
         None => {
           if index + 1 >= argv.length() {
             raise MissingValue(flag~)
           }
-          return argv[index + 1]
+          return Some(argv[index + 1])
         }
       }
     }
     index = index + 1
   }
-  raise MissingValue(flag=name)
+  None
+}
+
+///|
+/// 子命令参数严格化（返回错误文案，None = 通过；由调用方决定怎么报）：
+/// argv[2:] 里每个参数必须是已知 flag（`--x value` 或 `--x=value`）。
+/// 未知 flag / 重复 flag / 位置参数都拒 —— 静默忽略拼错的 flag
+/// （如 --jsonpth）会让过滤悄悄失效，比报错更糟。
+fn session_args_check(
+  argv : Array[String],
+  allowed : Array[String],
+) -> String? {
+  let mut index = 2
+  let seen : Array[String] = []
+  while index < argv.length() {
+    let arg = argv[index]
+    let (flag, inline) = match arg.find("=") {
+      Some(at) => (arg[:at].to_owned(), true)
+      None => (arg, false)
+    }
+    if !flag.has_prefix("--") {
+      return Some("session 子命令不接受位置参数：" + arg)
+    }
+    if !allowed.contains(flag) {
+      return Some("未知参数 " + flag + "（可用：" + allowed.join(" ") + "）")
+    }
+    if seen.contains(flag) {
+      return Some("参数重复：" + flag)
+    }
+    seen.push(flag)
+    // 裸 flag（无内联值）按 session_flag 的语义吃掉下一个 token 当值 ——
+    // 值本身不是位置参数。
+    if !inline {
+      index = index + 1
+    }
+    index = index + 1
+  }
+  None
 }
 
 ///|
@@ -1736,15 +1788,29 @@ async fn session_agent_dir(argv : Array[String]) -> String {
 }
 
 ///|
-/// `pi-moon session get --session <file|id>`
+/// `pi-moon session get --session <file|id> [--jsonpath '<expr>']`
 ///
 /// 把事实来源 JSONL 回放成 transcript（中间态，每条带 ref）打到 stdout。
+/// `--jsonpath` 给出时按规划 §3.3/§3.4：表达式的根是整份 transcript
+/// （transcript_json 输出的 {session,file,model,entries} 对象），求值
+/// 输出**匹配节点**的 JSON 数组（0 个 → []）打到 stdout；查询串不合法
+/// 则报错退出（stderr 带位置与原因）。
 async fn session_get(argv : Array[String]) -> Unit raise {
+  match session_args_check(argv, ["--session", "--agent-dir", "--jsonpath"]) {
+    Some(error) => {
+      usage_failure(error)
+      return
+    }
+    None => ()
+  }
   let target = session_target(argv, @env.get_env_vars()) catch {
     _ => {
       usage_failure("session get 需要 --session <file|id>（或设 PI_MOON_SESSION）")
       return
     }
+  }
+  let filter : String? = session_flag_opt(argv, "--jsonpath") catch {
+    err => raise err
   }
   let path = session_file_of(session_agent_dir(argv), target)
   let file = match @session.read_transcript(path) {
@@ -1754,13 +1820,41 @@ async fn session_get(argv : Array[String]) -> Unit raise {
       return
     }
   }
-  // 逐条 stringify 的中间表示（规划 §3.4）：无过滤直接拼，有过滤
-  // （commit 7 起）parse 后查询再走同一个顶层形状。
-  let lines : Array[String] = []
-  for entry in file.entries {
-    lines.push(@session.transcript_entry_json(entry).stringify())
+  match filter {
+    // 无过滤：逐条 stringify 拼顶层形状（规划 §3.4 原意，golden 锁）。
+    None => {
+      let lines : Array[String] = []
+      for entry in file.entries {
+        lines.push(@session.transcript_entry_json(entry).stringify())
+      }
+      println(@session.transcript_output(file, lines))
+    }
+    Some(query) =>
+      match session_get_filtered(file, query) {
+        Ok(values) => println(values.stringify())
+        Err(err) =>
+          runtime_failure(
+            "--jsonpath 表达式非法（位置 " +
+            err.at.to_string() +
+            "）：" +
+            err.message,
+          )
+      }
   }
-  println(@session.transcript_output(file, lines))
+}
+
+///|
+/// get 的 --jsonpath（规划 §3.3/§3.4）：对 transcript_json(file) 整体
+/// 求值，输出匹配节点数组（0 个 → []）；查询串本身不合法返回 Err
+/// （JsonPathError.at 是出错处字符下标，stderr 文案要带上）。
+fn session_get_filtered(
+  file : @session.TranscriptFile,
+  query : String,
+) -> Result[Json, @session.JsonPathError] {
+  match @session.eval_jsonpath(@session.transcript_json(file), query) {
+    Ok(values) => Ok(Json::array(values))
+    Err(err) => Err(err)
+  }
 }
 
 ///|
@@ -1773,6 +1867,13 @@ async fn session_get(argv : Array[String]) -> Unit raise {
 /// 追加投影前先校验完整性，校验不过文件不动，错误清单打到 stderr、
 /// 退出码非零。
 async fn session_patch(argv : Array[String]) -> Unit raise {
+  match session_args_check(argv, ["--session", "--agent-dir", "--json"]) {
+    Some(error) => {
+      usage_failure(error)
+      return
+    }
+    None => ()
+  }
   let target = session_target(argv, @env.get_env_vars()) catch {
     _ => {
       usage_failure("session patch 需要 --session <file|id>（或设 PI_MOON_SESSION）")
