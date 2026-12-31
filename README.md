@@ -86,11 +86,15 @@ moon run cmd/pi-moon -- -p "用一句话说明什么是 Elm 架构"   # 一次�
 moon run cmd/pi-moon -- --list-models
 moon run cmd/pi-moon -- -P deepseek -m deepseek-chat --thinking low -p "..."
 
-# 工具开关：与 pi 的 -t / -xt / --no-tools 同一套语义
+# 工具开关：与 pi 的 -t / -xt / --no-tools 同一套语义（扩展默认不装载，见下节）
 moon run cmd/pi-moon -- -p "读 README.md 的前 3 行"
 moon run cmd/pi-moon -- -t read,grep,ls -p "..."
 moon run cmd/pi-moon -- -xt bash,powershell -p "..."
 moon run cmd/pi-moon -- --no-tools -p "..."
+
+# 扩展开关：默认不装载；--ext all 全量，--ext 名单 按需
+moon run cmd/pi-moon -- --ext all -p "..."
+moon run cmd/pi-moon -- --ext magpie,pi-subagents:bundle -p "..."
 
 # 看长命令边跑边输出
 moon run cmd/pi-moon -- -t bash --show-tool-progress \
@@ -180,6 +184,27 @@ moon 自身升级的迁移点（隐式 trait 方法调用被移除、`json.Json`
 │  │  ○  n8 llm.result: 重试之后成功了。 0ms
 │  └─ n9 step.end: 第 1 步结束（0 个工具调用） 0ms
 ```
+
+## 升级：扩展默认关闭
+
+**此前**：pi-moon 启动时自动发现并装载 `<agent dir>/extensions`、`<cwd>/.pi/extensions`
+与 settings.json `packages` 里的全部扩展（每个扩展起一个常驻 bun 宿主），并把它们注册的
+工具交给模型。
+
+**现在**：这些都不发生 —— 默认只有内置的 bash（Windows 另有 powershell）：不发现、
+不起宿主、不写缓存，启动更快、零 bun 进程。需要扩展时显式打开：
+
+- `--ext all`：全部装载（与旧行为等价）；
+- `--ext magpie,pi-subagents:bundle`：只装名单里的 —— 名字是**文件去后缀 / 目录名 /
+  `包名:相对路径`**（横幅标签），精确匹配、区分大小写；
+- `--ext none`：与缺省相同（给 alias 一个显式写法）。
+
+名字写错会启动失败并列出全部可用项；`--ext all --no-tools` 可以只要扩展的钩子
+（事件照常派发）而不要任何工具。已装载的扩展工具照旧默认进模型声明，`-t` 只替换
+内置那份、不移除扩展工具（详见 [docs/extensions.md](docs/extensions.md)）。
+
+settings.json 持久化暂未提供（CLI 优先），依赖扩展的启动命令请把 `--ext` 写进
+alias 或脚本。
 
 ## 目录
 

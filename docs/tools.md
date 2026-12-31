@@ -23,6 +23,8 @@ reducer ──► Cmd::RunTools(calls)
 扩展注册的工具（`pi.registerTool`）走**同一条 effect**：名字归扩展就交给扩展
 宿主跑，内置工具照旧（见 [extensions](extensions.md)）。两者对中断、`ToolStart` /
 `ToolResult` 的语义完全一致 —— 区别只在于扩展工具没有 `ToolProgress` 流。
+扩展进程是否存在由 `--ext` 决定（默认不装载，见 [extensions](extensions.md)），
+声明面由 `-t` / `-xt` / `--no-tools` 决定。
 
 ## 远程工具（RemoteReActAgent）
 
@@ -117,6 +119,10 @@ moon run cmd/pi-moon -- -xt bash,powershell -p "..."
 
 # 全关
 moon run cmd/pi-moon -- --no-tools -p "..."
+
+# 扩展：默认不装载；all 全量，名单按需（名字 = 文件去后缀 / 目录名 / 包名:相对路径）
+moon run cmd/pi-moon -- --ext all -p "..."
+moon run cmd/pi-moon -- --ext demo -p "..."
 ```
 
 启动时的 stderr 会打出本次实际开着的工具：
