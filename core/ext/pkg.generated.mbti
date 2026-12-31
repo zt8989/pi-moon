@@ -108,6 +108,15 @@ pub fn ExtRuntime::new() -> Self
 pub fn ExtRuntime::owns(Self, String) -> Bool
 pub fn ExtRuntime::push(Self, ExtSession) -> Unit
 
+#derive(Eq, @debug.Debug)
+pub(all) enum ExtSelection {
+  None
+  All
+  Named(Array[String])
+}
+pub fn ExtSelection::matches(Self, ExtSource) -> Bool
+pub fn ExtSelection::parse(String) -> Result[Self, String]
+
 pub(all) struct ExtSession {
   name : String
   mut tools : Array[String]

@@ -11,6 +11,53 @@
 //     文件系统访问按 cwd / agent 目录 / 配置目录 / 临时目录白名单卡（见 docs/extensions.md）。
 
 ///|
+/// 本次启动装载哪些扩展。
+pub(all) enum ExtSelection {
+  /// 默认：不装载 —— 不发现、不起宿主、不写缓存。
+  None
+  /// `--ext all`：发现到的全部装载。
+  All
+  /// `--ext a,b`：只装载名或标签对得上的。
+  Named(Array[String])
+} derive(Eq, Debug)
+
+///|
+/// `--ext` 的值 → 选择。`all` / `none` 字面匹配（区分大小写，真有扩展叫
+/// `all` 就用标签 `all.ts` 点它）；名单 trim、去空、去重、保序；空名单是
+/// 错误（与「缺值」区分开，那边是参数没带值）。
+pub fn ExtSelection::parse(text : String) -> Result[ExtSelection, String] {
+  let trimmed = text.trim(chars=" \t")
+  if trimmed == "all" {
+    return Ok(All)
+  }
+  if trimmed == "none" {
+    return Ok(None)
+  }
+  let names : Array[String] = []
+  for item in trimmed.split(",") {
+    let name = item.trim(chars=" \t").to_owned()
+    if !name.is_empty() && !names.contains(name) {
+      names.push(name)
+    }
+  }
+  if names.is_empty() {
+    return Err("--ext 需要至少一个扩展名，或 all / none")
+  }
+  Ok(Named(names))
+}
+
+///|
+/// 这个扩展在不在选择里：名（`demo`）或横幅标签（`demo.ts`、
+/// `pi-subagents:bundle`）精确相等即命中，区分大小写，不做前缀 / 通配匹配。
+pub fn ExtSelection::matches(self : ExtSelection, source : ExtSource) -> Bool {
+  match self {
+    None => false
+    All => true
+    Named(names) => names.contains(source.name) || names.contains(ext_label(source))
+  }
+}
+
+///|
 /// 扩展从哪儿来。决定诊断信息里的标签，也决定重名时的排序。
 pub(all) enum ExtOrigin {
   /// `<agent dir>/extensions`（用户级）。
