@@ -108,7 +108,7 @@ pub fn ProviderError::to_string(self : ProviderError) -> String {
       provider +
       "` uses api `" +
       api +
-      "`; this port only speaks OpenAI-compatible `openai-completions`"
+      "`; this port speaks `openai-completions` and `anthropic-messages`"
     MissingBaseUrl(provider~) =>
       "provider `" + provider + "` has no baseUrl (set it in models.json)"
     Config(message~) => "config error: " + message
@@ -759,8 +759,9 @@ pub fn PiConfig::resolve(
     Some(info) => info
     None => raise UnknownModel(provider=provider_info.name, model=model_id)
   }
-  if !model_info.api.has_prefix("openai-completions") {
-    raise UnsupportedApi(api=model_info.api, provider=provider_info.name)
+  let protocol = match Protocol::from_api(model_info.api) {
+    Ok(protocol) => protocol
+    Err(api) => raise UnsupportedApi(api~, provider=provider_info.name)
   }
   // provider 没写 baseUrl 时允许回落到内置表（pi 里覆盖内置 provider 的
   // models.json 条目常常只写 apiKey + models）。
@@ -792,6 +793,7 @@ pub fn PiConfig::resolve(
     provider_name: provider_info.name,
     base_url,
     api: model_info.api,
+    protocol,
     model: model_info,
     api_key: resolve_api_key(self, provider_info, api_key),
     thinking_level,
@@ -804,6 +806,8 @@ pub(all) struct ResolvedProvider {
   provider_name : String
   base_url : String
   api : String
+  /// 解析后的协议（URL / 头 / 请求体 / 流解码 / 错误信封按它分派）。
+  protocol : Protocol
   model : PiModelInfo
   api_key : String
   thinking_level : String

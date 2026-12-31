@@ -185,6 +185,7 @@ fn test_resolved(thinking_level : String) -> ResolvedProvider {
     provider_name: "demo",
     base_url: "http://gw/v1",
     api: "openai-completions",
+    protocol: OpenaiCompletions,
     model: {
       id: "m1",
       name: "M1",
@@ -798,6 +799,58 @@ async test "默认目录语义等价：无环境变量时读 <HOME>/.pi-moon/age
   @fs.remove(dir + "/models.json") catch {
     _ => ()
   }
+}
+
+///|
+test "URL：openai 尾斜杠容忍；anthropic /v1 归一四例" {
+  // openai：现逻辑字节不变。
+  assert_eq(
+    Protocol::url(OpenaiCompletions, "http://gw/v1"),
+    "http://gw/v1/chat/completions",
+  )
+  assert_eq(
+    Protocol::url(OpenaiCompletions, "http://gw/v1/"),
+    "http://gw/v1/chat/completions",
+  )
+  // anthropic：无 /v1 → 拼 /v1/messages；有 /v1 → 只拼 /messages；尾斜杠归一。
+  assert_eq(
+    Protocol::url(AnthropicMessages, "http://h"),
+    "http://h/v1/messages",
+  )
+  assert_eq(
+    Protocol::url(AnthropicMessages, "http://h/"),
+    "http://h/v1/messages",
+  )
+  assert_eq(
+    Protocol::url(AnthropicMessages, "http://h/v1"),
+    "http://h/v1/messages",
+  )
+  assert_eq(
+    Protocol::url(AnthropicMessages, "http://h/v1/"),
+    "http://h/v1/messages",
+  )
+}
+
+///|
+test "headers：anthropic 用 x-api-key + anthropic-version；openai 用 Bearer" {
+  // anthropic：x-api-key + 钉死的版本头；不发 Authorization。
+  let headers = request_headers(AnthropicMessages, "k-anthropic")
+  assert_eq(headers.get("x-api-key"), Some("k-anthropic"))
+  assert_eq(headers.get("anthropic-version"), Some("2023-06-01"))
+  assert_eq(headers.get("Authorization"), None)
+  assert_eq(headers.get("Content-Type"), Some("application/json"))
+  assert_eq(headers.get("Accept"), Some("text/event-stream"))
+  // 空 key：认证头不发（与 openai 同口径）。
+  let no_key = request_headers(AnthropicMessages, "")
+  assert_eq(no_key.get("x-api-key"), None)
+  assert_eq(no_key.get("anthropic-version"), Some("2023-06-01"))
+  // openai：Authorization: Bearer；不发 x-api-key / 版本头（字节不变）。
+  let openai = request_headers(OpenaiCompletions, "k-openai")
+  assert_eq(openai.get("Authorization"), Some("Bearer k-openai"))
+  assert_eq(openai.get("x-api-key"), None)
+  assert_eq(openai.get("anthropic-version"), None)
+  let openai_no_key = request_headers(OpenaiCompletions, "")
+  assert_eq(openai_no_key.get("Authorization"), None)
 }
 
 ///|

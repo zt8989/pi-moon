@@ -63,20 +63,14 @@ async fn stream_completion(
 ) -> Unit {
   dispatch.send(@action.LlmStarted)
   let body = build_request_body(resolved, state, options, true).stringify()
-  let settings = resolved.endpoint_settings(state.prompt.system_prompt)
-  let url = settings.chat_completions_url()
-  let headers : @http.Headers = Map([])
-  headers["Content-Type"] = "application/json"
-  headers["Accept"] = "text/event-stream"
-  if !resolved.api_key.is_empty() {
-    headers["Authorization"] = "Bearer " + resolved.api_key
-  }
   // 两张截止表从请求发出起算（#62）：TTFT 与读行共用，报错文案也用它算耗时。
   let clock : CallClock = {
     started_at: @async.now(),
     idle_ms: options.idle_timeout_ms,
     total_ms: options.max_call_time_ms,
   }
+  let url = resolved.protocol.url(resolved.base_url)
+  let headers = request_headers(resolved.protocol, resolved.api_key)
   let client = @http.post_stream(url, headers~) catch {
     err => {
       dispatch.send(
@@ -155,18 +149,14 @@ async fn stream_completion(
       options.idle_timeout_ms,
       async fn() { client.read_all().text() },
     ) catch { _ => "" }
-    let kind = classify_status(response.code, text)
+    let (failure, kind) = http_failure(resolved.protocol, response.code, text)
     dispatch.send(
       @action.LlmFailed({
         error: llm_error_context(
           resolved,
           clock.started_at,
           attempts=state_attempts(state),
-        ) +
-        "http " +
-        response.code.to_string() +
-        ": " +
-        truncate(text, 400),
+        ) + failure,
         kind,
         node_id: None,
         cause: None,
@@ -719,6 +709,53 @@ fn truncate(text : String, width : Int32) -> String {
 }
 
 ///|
+/// 接缝 ②：一次对话 / 摘要请求的 HTTP 头。
+///
+/// - openai：`Authorization: Bearer`（key 空不发，与既有行为字节一致）；
+/// - anthropic：`x-api-key` + 钉死的 `anthropic-version`（pi / SDK 现行口径），
+///   **不发** `Authorization`。
+fn request_headers(
+  protocol : Protocol,
+  api_key : String,
+) -> @http.Headers {
+  let headers : @http.Headers = Map([])
+  headers["Content-Type"] = "application/json"
+  headers["Accept"] = "text/event-stream"
+  match protocol {
+    OpenaiCompletions =>
+      if !api_key.is_empty() {
+        headers["Authorization"] = "Bearer " + api_key
+      }
+    AnthropicMessages => {
+      headers["anthropic-version"] = "2023-06-01"
+      if !api_key.is_empty() {
+        headers["x-api-key"] = api_key
+      }
+    }
+  }
+  headers
+}
+
+///|
+/// 接缝 ⑤：非 2xx → （报错文案，错误类别）。
+///
+/// openai 分支 = 现文案原样：`"http N: <body 前 400 字>"` + `classify_status`；
+/// anthropic 分支（接通协议时）解 `error.type` / `error.message` 信封。
+fn http_failure(
+  protocol : Protocol,
+  code : Int32,
+  body : String,
+) -> (String, @common.LlmErrorKind) {
+  let kind = classify_status(code, body)
+  let text = "http " + code.to_string() + ": " + truncate(body, 400)
+  match protocol {
+    OpenaiCompletions => (text, kind)
+    // anthropic 信封解析在接通协议时落地；此前与 openai 同文案。
+    AnthropicMessages => (text, kind)
+  }
+}
+
+///|
 /// HTTP 状态码 → 错误类别。429 与 5xx 按可重试的网络错误处理（与 pi 的 retry 口径一致）。
 fn classify_status(code : Int32, body : String) -> @common.LlmErrorKind {
   if code == 401 || code == 403 {
@@ -1110,19 +1147,13 @@ async fn summarization_call(
     [message],
     max_tokens,
   ).stringify()
-  let settings = resolved.endpoint_settings(system_prompt)
-  let url = settings.chat_completions_url()
-  let headers : @http.Headers = Map([])
-  headers["Content-Type"] = "application/json"
-  headers["Accept"] = "text/event-stream"
-  if !resolved.api_key.is_empty() {
-    headers["Authorization"] = "Bearer " + resolved.api_key
-  }
   let clock : CallClock = {
     started_at: @async.now(),
     idle_ms: options.idle_timeout_ms,
     total_ms: options.max_call_time_ms,
   }
+  let url = resolved.protocol.url(resolved.base_url)
+  let headers = request_headers(resolved.protocol, resolved.api_key)
   let client = @http.post_stream(url, headers~) catch {
     err =>
       return Err(
@@ -1173,13 +1204,8 @@ async fn summarization_call(
       clock.idle_ms,
       async fn() { client.read_all().text() },
     ) catch { _ => "" }
-    return Err(
-      llm_error_context(resolved, clock.started_at) +
-      "http " +
-      response.code.to_string() +
-      ": " +
-      truncate(text, 400),
-    )
+    let (failure, _kind) = http_failure(resolved.protocol, response.code, text)
+    return Err(llm_error_context(resolved, clock.started_at) + failure)
   }
   let accumulator = StreamAccumulator::new()
   let mut progress_deadline = clock.initial_progress_deadline()

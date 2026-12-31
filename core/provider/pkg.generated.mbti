@@ -12,6 +12,8 @@ import {
 }
 
 // Values
+pub const DEFAULT_MAX_TOKENS : Int32 = 8192
+
 pub fn build_request_body(ResolvedProvider, @state.AgentState, ChatOptions, Bool) -> @json.Json
 
 pub fn build_summary_request_body(ResolvedProvider, String, Array[@message.Message], Int32) -> @json.Json
@@ -124,6 +126,15 @@ pub(all) struct PiProviderInfo {
   models : Array[PiModelInfo]
 }
 
+#derive(Eq, @debug.Debug)
+pub(all) enum Protocol {
+  OpenaiCompletions
+  AnthropicMessages
+}
+pub fn Protocol::from_api(String) -> Result[Self, String]
+pub fn Protocol::name(Self) -> String
+pub fn Protocol::url(Self, String) -> String
+
 pub(all) struct ProviderHooks {
   on_content : async (String) -> Unit
   on_thinking : async (String) -> Unit
@@ -141,6 +152,7 @@ pub(all) struct ResolvedProvider {
   provider_name : String
   base_url : String
   api : String
+  protocol : Protocol
   model : PiModelInfo
   api_key : String
   thinking_level : String
