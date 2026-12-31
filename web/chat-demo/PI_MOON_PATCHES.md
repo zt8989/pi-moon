@@ -67,6 +67,24 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 - `AssistantMessage.model : string | null`、新增 `thinkingLevel?`；回复标注文案 `model · thinkingLevel`（§7 的 `.modelTag`）。
 - `Select` 新增可选 `side`（菜单优先展开侧，默认 `'bottom'` 不改既有调用）。
 
+## 11. src/components/chatInput/PlusMenu.tsx + services/server.ts — composer「+」菜单（阶段 2）
+
+- `services/server.ts`（新）：`useServerStore { skills, status }`、`loadSkills()` 解析
+  `GET /api/skills`、`ensureSkills()` 打开菜单时按需拉取（已就绪不重复拉，失败后下次
+  打开重试）。
+- `PlusMenu`：`Menu` 包 `IconButton(IconPlusOutline16)`，向上展开（`side: 'top'`），
+  取代回形针并移到 functionRow 行首（toggles 之前）。四项：上传文件（回调打开
+  ChatInput 持有的 hidden file input）/ 插入技能（二级列表 = `/api/skills`，行 title =
+  description；服务端无技能时禁用并提示；拉取失败给重试行）/ 选择模型（调阶段 1
+  导出的 `openModelPicker(sessionId)`）/ 新会话（`newChat()`）。
+- `base/Menu.tsx`：新增可选 `side`（默认 `'bottom'` 不改既有调用）、`MenuOption` 新增
+  `disabled / keepOpen / title`（二级面板切换与禁用提示用）。
+- `ChatInput`：回形针 IconButton 删除；hidden `<input type=file>` 保留在 `.right`，
+  经回调共享给 PlusMenu；「插入技能」在草稿**开头**插 `/skill:<name> `（内核
+  `expand_skill_input` 只认前缀）并聚焦 textarea；拖放 / 粘贴附件路径不变。
+- i18n：`plusMenu / plusInsertSkill / plusPickModel / plusNewChat / plusNoSkills /
+  plusSkillsLoadFailed`（中英；「上传文件」沿用既有 `uploadFile`）。
+
 ## 未改动的部分（服务端约定）
 
 服务端路由表（按匹配顺序，见 `cmd/pi-moon/webpage_server.mbt` 的 `web_handle`）：
@@ -81,6 +99,7 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 | `DELETE /anthropic/v1/files/{id}` | 删附件 |
 | `POST/GET /v1/tools/asr`、`/v1/tools/tts` | 501（语音未接） |
 | `POST /api/abort` | 中断：带 `x-pi-moon-session` 只中断该会话在跑的回合；无头中断全部（脚本兜底） |
+| `GET /api/skills` | 技能清单：`[{name,description,disable_model_invocation}]`（启动时装载的那份，不暴露路径；`Cache-Control: no-store`）。页面「+」菜单「插入技能」的列表源 |
 | `DELETE /api/sessions/{id}` | 解绑页面会话（issue #38）：移出注册表 + 索引墓碑，内核文件保留；忙时 409 |
 | 其他 | 404 |
 
