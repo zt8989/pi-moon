@@ -141,6 +141,7 @@ moon run cmd/pi-moon -- --ext demo -p "..."
 | `find` 用 `rg --files` + 本地 glob 匹配器 | 不依赖 fd；`*` / `?` / `**` / `[...]` 都支持。没有 `rg` 时退回 `@sys.glob`（两端同一份实现，此时**不读** .gitignore）。 |
 | `read` 的图片不做缩放 | pi 会把大图重新编码；这里原样转成 `data:` URL 发给模型。 |
 | `ToolProgress` 的快照是**尾部截断后的全文** | 与 pi 的 accumulator 口径一致；超过 50KB 时早期内容会被裁掉。 |
+| shell 结果**头尾截断**（与 pi 的差异） | pi 只留尾部；这里保留开头（启动信息）与末尾（报错），中间插入一行 `[... ]` 标记：省略行数 / 字节、完整输出文件路径、现成的 `grep` / `sed` 命令。格式只在 `core/tools` 的 `truncate_middle` 一处定义。 |
 
 ## 流式输出（ToolProgress）
 
@@ -160,7 +161,7 @@ spawn 进程（stdout / stderr → 同一个管道）
 
 - 输出**顺序**就是命令实际写的顺序（stdout / stderr 合并到一根管道，与 pi 同形）。
 - 超时会保留已经产生的输出：`Command timed out after N seconds` 追加在 partial 输出后面。
-- 完整输出最多留 8MB（`max_stream_bytes`），模型看到的仍是尾部 2000 行 / 50KB。
+- 完整输出最多留 8MB（`max_stream_bytes`），模型看到的仍是头尾各一份（头 1/3、尾 2/3，50KB / 2000 行上限）。超过 8MB 时留存的是**前** 8MB，截断标记会注明「尾」止于第 8388608 字节。
 - 进度不是状态：`ToolProgress` 只写 `state.tool_progress`，终值才进 `messages`。
 
 CLI 里可以直接看到：
@@ -217,8 +218,8 @@ REPL 命令：
   `execute(enabled=...)`，所以没暴露的工具（比如非 Windows 平台的
   `powershell`）即使被模型硬调，也只会拿到「未知工具」—— 与 pi 的
   `getTool()` 同口径。
-- 输出上限与 pi 一致：头截断（read / grep / find / ls）或尾截断（bash /
-  powershell）2000 行 / 50KB；`bash` 超限时把完整输出写到临时文件并在结果里给出路径。
+- 输出上限与 pi 一致的上限值：2000 行 / 50KB，但 shell 工具（bash /
+  powershell）是**头尾截断**：保留开头与末尾，中间插入 `[... ]` 标记并给出完整输出的临时文件路径；read / grep / find / ls 仍是头部截断。
 - 图片（jpg / png / gif / webp / bmp）读成两段内容：一段文本说明，一段
   `data:<mime>;base64,...` 的 image 块。
 - shell 工具会拿到 `PI_SESSION_ID` / `PI_PROVIDER` / `PI_MODEL` /
