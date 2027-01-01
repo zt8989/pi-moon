@@ -2,6 +2,10 @@
 //
 // `OutputPipe` 把「读端 + 写端」收成一个值：调用方只需要把它交给 `spawn`，
 // 子进程的 stdout / stderr 就都落到同一根管道上（与 pi 的 merged 输出同形）。
+//
+// `spawn_to_file` 是另一条接法：stdout / stderr 直写同一个文件 —— 子进程继承
+// 的是文件句柄，调用返回后后台任务继续往同一文件追加，永不 SIGPIPE、永不
+// 因管道满而阻塞；`TailReader` 负责增量读。
 
 ///|
 pub(all) struct OutputPipe {
@@ -97,6 +101,106 @@ pub async fn[X] spawn(
     err => raise SysError(err.to_string())
   }
   { inner: process }
+}
+
+///|
+/// shell 输出目录（每进程一个）：`<OS 临时目录>/pi-moon-bash.<pid>.<rand>`。
+/// `@fs.tmpdir` 每次调用都建新目录，必须缓存 —— 不然频繁调 shell 会在临时目录
+/// 里留下一堆空壳。
+let shell_output_dir_cache : @ref.Ref[String?] = @ref.Ref(None)
+
+///|
+pub async fn shell_output_dir() -> String raise SysError {
+  match shell_output_dir_cache.val {
+    Some(dir) => return dir
+    None => ()
+  }
+  let dir = @fs.tmpdir(prefix="pi-moon-bash") catch {
+    err => raise SysError(err.to_string())
+  }
+  shell_output_dir_cache.val = Some(dir)
+  dir
+}
+
+///|
+/// spawn 一个 stdout / stderr 直写同一文件的子进程。文件必须已经存在（
+/// `redirect_to_file` 按 CreateOrTruncate 打开它，不负责「存在性」的约定）；
+/// 库在子进程起来后关掉父进程的句柄副本，之后父子各持一份 fd。
+pub async fn[X] spawn_to_file(
+  group : @async.TaskGroup[X],
+  program : String,
+  args : Array[String],
+  extra_env? : Map[String, String] = Map([]),
+  cwd? : String = ".",
+  output_path~ : String,
+) -> Process raise SysError {
+  let w = @process.redirect_to_file(output_path) catch {
+    err => raise SysError(err.to_string())
+  }
+  let process = @process.spawn(
+    group,
+    program,
+    args,
+    extra_env~,
+    stdout=w,
+    stderr=w,
+    cwd~,
+  ) catch {
+    err => raise SysError(err.to_string())
+  }
+  { inner: process }
+}
+
+///|
+/// 输出文件的增量读端：从「上次读到的位置」读到「当前文件大小」的增量，
+/// 没有新字节返回空。offset 只在读成功后推进，调用方可以与写端并发用
+/// （Windows 上库以 FILE_SHARE_READ|WRITE|DELETE 打开，无共享冲突）。
+pub(all) struct TailReader {
+  file : @fs.File
+  mut offset : Int64
+}
+
+///|
+pub async fn TailReader::open(path : String) -> TailReader raise {
+  let file = @fs.open(path, mode=ReadOnly)
+  { file, offset: 0L, }
+}
+
+///|
+pub async fn TailReader::read_more(
+  self : TailReader,
+  max_len~ : Int = 65536,
+) -> Bytes raise {
+  let size = self.file.size()
+  if size <= self.offset {
+    return b""
+  }
+  let want : Int = if size - self.offset > max_len.to_int64() {
+    max_len
+  } else {
+    (size - self.offset).to_int()
+  }
+  let buf : FixedArray[Byte] = FixedArray::make(want, b'\x00')
+  let n = self.file.read_at(buf, position=self.offset, len=want)
+  if n <= 0 {
+    return b""
+  }
+  self.offset = self.offset + n.to_int64()
+  Bytes::from_fixedarray(buf, len=n)
+}
+
+///|
+pub fn TailReader::close(self : TailReader) -> Unit {
+  self.file.close()
+}
+
+///|
+/// 删文件，尽力而为：文件可能仍被后台写端持有（Unix 是 unlink，Windows 上
+/// 库以 FILE_SHARE_DELETE 打开 → delete-pending），失败就留着，不报错。
+pub async fn remove_file(path : String) -> Unit {
+  @fs.remove(path, allow_missing=true) catch {
+    _ => ()
+  }
 }
 
 ///|

@@ -549,11 +549,18 @@ let progress_snapshot_bytes : Int32 = 200 * 1024
 let progress_interval_ms : Int64 = 100L
 
 ///|
-/// 跑一条命令并把输出**边跑边**交出去。
+/// shell 输出文件的序号源（事件循环单线程，无并发）。
+let shell_output_seq : @ref.Ref[Int] = @ref.Ref(0)
+
+///|
+/// 跑一条命令并把输出**边跑边读**交出去（文件直写版）。
 ///
-/// stdout / stderr 指向同一个管道（与 pi 的 merged 输出同形），于是读到什么顺序
-/// 就是命令写的什么顺序。每 100ms 把「当前全文的尾部截断」作为一次进度交给
-/// `on_progress`；完整输出累积在 `collected`（上限 8MB），由调用方收尾。
+/// stdout / stderr 直写 `output_path`（文件必须已存在）：等待者是唯一调
+/// `wait()` 的任务，它一结束任务组就收掉轮询者 —— 所以调用返回时机 = shell
+/// 退出，与管道 EOF 无关。轮询者每 100ms 读一次文件增量，把尾部截断的当前
+/// 全文交给 `on_progress`（进度语义与管道版一致）；完整输出累积在 `collected`
+/// （上限 8MB）。返回后调用方还要再 drain 一次：shell 退出前写的最后几字节
+/// 可能还没进轮询者的眼。
 async fn collect_shell_stream(
   program : String,
   arguments : Array[String],
@@ -562,83 +569,96 @@ async fn collect_shell_stream(
   collected : Array[Byte],
   should_abort : () -> Bool,
   on_progress : async (Array[@message.Content]) -> Unit,
+  output_path : String,
 ) -> (Int32, Bool) {
-  let mut exit_code = -1
+  let exit_code : @ref.Ref[Int] = @ref.Ref(-1)
   let cancelled : @ref.Ref[Bool] = @ref.Ref(false)
-  @async.with_task_group(group => {
-    let pipe = @sys.read_from_process() catch {
-      err => raise Failed("Failed to create output pipe: " + err.to_string())
+  let tail = @sys.TailReader::open(output_path) catch {
+    err => raise Failed("Failed to open output file: " + err.to_string())
+  }
+  defer tail.close()
+  // 进度发射（与管道版同语义）：collect 的尾部截断快照非空才发；记录上次
+  // 发射时的 collected 长度 —— 收尾 drain 之后若还有新字节，补发一次
+  // （shell 退出前最后几字节常常落在轮询间隔里，等不到下一次唤醒）。
+  let last_progress_len : @ref.Ref[Int] = @ref.Ref(0)
+  let emit_progress = async fn() -> Unit {
+    let start = if collected.length() > progress_snapshot_bytes {
+      collected.length() - progress_snapshot_bytes
+    } else {
+      0
     }
-    defer pipe.close()
-    let process = @sys.spawn(
+    let snapshot = @utf8.decode_lossy(Bytes::from_array(collected[start:]))
+    let snapshot = truncate_tail(snapshot).content
+    if !snapshot.is_empty() {
+      last_progress_len.val = collected.length()
+      on_progress([@message.Text(snapshot)])
+    }
+  }
+  @async.with_task_group(group => {
+    let process = @sys.spawn_to_file(
       group,
       program,
       arguments,
       extra_env~,
-      pipe~,
       cwd~,
+      output_path~,
     )
-    // **运行中的进程也响应中断**：读管道是阻塞的，轮询必须放在并行任务里，
-    // 否则一个 10 分钟无输出的 `sleep` 会让 Esc 失效。查到中断就杀进程；
-    // 主循环随后从读到 EOF / 错误退出。
-    let done : @ref.Ref[Bool] = @ref.Ref(false)
+    // 等待者：唯一调 wait() 的任务（no_wait 默认 false）—— 它结束即
+    // waiting==0，库自动取消其余子任务并收组；超时取消整组时由库的
+    // handle_cancellation 走 graceful_cancel（SIGTERM → 5s → SIGKILL）。
     group.spawn_bg(async fn() {
-      while !should_abort() {
-        if done.val {
-          return
-        }
-        @async.sleep(50)
-      }
-      if done.val {
-        return
-      }
-      cancelled.val = true
-      process.cancel()
+      exit_code.val = process.wait()
     })
-    let mut last_emit = 0L
-    let mut emitted = false
-    let mut reading = true
-    while reading {
-      let chunk = pipe.read_some(max_len=8192) catch {
-        error =>
-          if @async.is_cancellation_error(error) {
-            raise error
-          } else {
-            None
-          }
-      }
-      match chunk {
-        None => reading = false
-        Some(bytes) => {
-          for byte in bytes {
+    // 轮询者：no_wait=true。读文件增量 → collected（8MB 上限照旧）→
+    // 节流发进度；查到中断就杀进程。被收组取消是正常收尾。
+    group.spawn_bg(
+      no_wait=true,
+      async fn() {
+        let mut last_emit = 0L
+        let mut emitted = false
+        while true {
+          @async.sleep(progress_interval_ms.to_int())
+          let chunk = tail.read_more()
+          for byte in chunk {
             if collected.length() < max_stream_bytes {
               collected.push(byte)
             }
           }
           let now = @async.now()
-          if !emitted || now - last_emit >= progress_interval_ms {
+          if (!emitted || now - last_emit >= progress_interval_ms) && collected.length() > last_progress_len.val {
             emitted = true
             last_emit = now
-            let start = if collected.length() > progress_snapshot_bytes {
-              collected.length() - progress_snapshot_bytes
-            } else {
-              0
-            }
-            let snapshot = @utf8.decode_lossy(
-              Bytes::from_array(collected[start:]),
-            )
-            let snapshot = truncate_tail(snapshot).content
-            if !snapshot.is_empty() {
-              on_progress([@message.Text(snapshot)])
-            }
+            emit_progress()
+          }
+          if should_abort() {
+            cancelled.val = true
+            process.cancel()
+            return
           }
         }
+      },
+    )
+  })
+  // shell 退出后再读一次增量（它退出前写的最后几字节）；有界轮次：
+  // 后台写端还在喋喋不休时不无限追。drain 到了新字节就补发一次进度
+  // （与管道版「EOF 前的最后一块也发进度」同语义）。
+  let mut drain = 0
+  while drain < 32 {
+    let rest = tail.read_more()
+    if rest.is_empty() {
+      break
+    }
+    for byte in rest {
+      if collected.length() < max_stream_bytes {
+        collected.push(byte)
       }
     }
-    done.val = true
-    exit_code = process.wait()
-  })
-  (exit_code, cancelled.val)
+    drain = drain + 1
+  }
+  if collected.length() > last_progress_len.val {
+    emit_progress()
+  }
+  (exit_code.val, cancelled.val)
 }
 
 ///|
@@ -733,11 +753,22 @@ async fn execute_shell(
     with_command.push(command)
     with_command
   }
-  // 边跑边读：stdout / stderr 走同一个管道，顺序就是命令实际写的顺序（pi 同形）。
+  // 边跑边读：输出直写文件（调用在 shell 退出时返回，与管道 EOF 无关）。
   // 起跑之前先查一次中断：用户在上一条工具结束的那一瞬间按了 Esc，这条
   // 就不该再跑 —— 进程起来再杀会留下半截文件（比如 write 类脚本）。
   if should_abort() {
     return error_text("用户中断，未执行")
+  }
+  // 输出文件必须先于子进程存在（redirect_to_file / openSync('w') 只建不约
+  // 定可见性）；文件名按进程内单调序号，全在同一目录（每进程一目录）。
+  let output_seq = shell_output_seq.val + 1
+  shell_output_seq.val = output_seq
+  let output_dir = @sys.shell_output_dir() catch {
+    err => raise Failed("Failed to create shell output dir: " + err.to_string())
+  }
+  let output_path = output_dir + "/output-" + output_seq.to_string() + ".log"
+  @sys.write_text(output_path, "") catch {
+    err => raise Failed("Failed to create output file: " + err.to_string())
   }
   let started = @async.now()
   let collected : Array[Byte] = []
@@ -753,6 +784,7 @@ async fn execute_shell(
             collected,
             should_abort,
             on_progress,
+            output_path,
           )
         })
       None =>
@@ -764,15 +796,26 @@ async fn execute_shell(
           collected,
           should_abort,
           on_progress,
+          output_path,
         )
     }
   } catch {
     @async.TimeoutError => {
       let partial = decode_bytes(collected)
+      let retention_note = retention_note_of(collected)
+      let partial_result = truncate_middle(
+        partial,
+        full_output_path=output_path,
+        tail_note=retention_note,
+      )
+      // 超时同样按保留规则处理：partial 有截断标记才留文件。
+      if !partial_result.truncated {
+        @sys.remove_file(output_path)
+      }
       let partial_text = if partial.is_empty() {
         ""
       } else {
-        truncate_middle(partial).content
+        partial_result.content
       }
       let elapsed_s = (@async.now() - started + 999) / 1000
       let status = if elapsed_s >= slow_notice_seconds.to_int64() {
@@ -786,18 +829,28 @@ async fn execute_shell(
       return error_text(append_status(partial_text, status))
     }
     err => {
-      // 杀进程常让管道读以取消错误收场（read_some 在阻塞中被拽断）。只要
+      // 杀进程常让文件读以取消错误收场（read 在阻塞中被拽断）。只要
       // should_abort 已为真，这就是中断而不是工具故障：给「用户中断」文案，
       // 并保留已产出的部分输出。
       if should_abort() {
         let partial = decode_bytes(collected)
+        let partial_result = truncate_middle(
+          partial,
+          full_output_path=output_path,
+          tail_note=retention_note_of(collected),
+        )
+        if !partial_result.truncated {
+          @sys.remove_file(output_path)
+        }
         let partial_text = if partial.is_empty() {
           "(no output)"
         } else {
-          truncate_middle(partial).content
+          partial_result.content
         }
         return error_text(append_status(partial_text, "用户中断（进程已终止）"))
       }
+      // spawn / 等待失败：没有可看的东西，文件照删。
+      @sys.remove_file(output_path)
       return error_text("Failed to run " + program + ": " + err.to_string())
     }
   }
@@ -805,32 +858,34 @@ async fn execute_shell(
     // 中断收工：已产出的部分输出保留（用户能看到它停在哪），状态标注是
     // 被用户杀掉的 —— 与 pi 的「工具被中断返回 aborted」同口径。
     let partial = decode_bytes(collected)
+    let partial_result = truncate_middle(
+      partial,
+      full_output_path=output_path,
+      tail_note=retention_note_of(collected),
+    )
+    if !partial_result.truncated {
+      @sys.remove_file(output_path)
+    }
     let partial_text = if partial.is_empty() {
       "(no output)"
     } else {
-      truncate_middle(partial).content
+      partial_result.content
     }
     return error_text(append_status(partial_text, "用户中断（进程已终止）"))
   }
   let combined = decode_bytes(collected)
   // 8MB 留存上限被打满时标记要补一句实话：这时「尾」是留存前缀的尾，不是真尾。
-  let retention_note = if collected.length() >= max_stream_bytes {
-    "; note: output exceeded the 8MB retention limit, the tail shown ends at byte " +
-    max_stream_bytes.to_string()
-  } else {
-    ""
-  }
-  // 保留规则：未截断不留文件；截断才落盘，标记里的路径指向它。
-  let full_path = if middle_truncation_needed(combined) {
-    save_full_output(combined)
-  } else {
-    ""
-  }
   let truncated = truncate_middle(
     combined,
-    full_output_path=full_path,
-    tail_note=retention_note,
+    full_output_path=output_path,
+    tail_note=retention_note_of(collected),
   )
+  // 保留规则：结果被截断 → 文件留在盘上（标记里的路径指向它，后台写端还在
+  // 往里追加）；未截断 → 尽力删掉（Unix unlink，Windows delete-pending，
+  // 失败就留着不报错）。
+  if !truncated.truncated {
+    @sys.remove_file(output_path)
+  }
   // 标记已由 truncate_middle 嵌在头尾之间，不再另行拼接。
   let text = if truncated.content.is_empty() {
     "(no output)"
@@ -862,14 +917,19 @@ async fn execute_shell(
 }
 
 ///|
-/// shell 结果要不要头尾截断（行数 / 字节任一超限）。先判再落盘：未截断
-/// 不写完整输出文件。
-fn middle_truncation_needed(content : String) -> Bool {
-  split_lines(content).length() > default_max_lines ||
-  byte_length(content) > default_max_bytes
+/// 8MB 留存上限被打满时标记补的那句实话：这时「尾」是留存前缀的尾。
+fn retention_note_of(collected : Array[Byte]) -> String {
+  if collected.length() >= max_stream_bytes {
+    "; note: output exceeded the 8MB retention limit, the tail shown ends at byte " +
+    max_stream_bytes.to_string()
+  } else {
+    ""
+  }
 }
 
 ///|
+/// 旧的完整输出落盘（只在截断时写一次性快照）。文件直写（P2）之后 shell
+/// 路径不再调它 —— 输出文件由子进程边跑边写。保留给未来的调用方。
 async fn save_full_output(content : String) -> String {
   let directory = @sys.tmpdir("pi-moon-bash") catch { _ => return "" }
   let path = directory + "/output.log"

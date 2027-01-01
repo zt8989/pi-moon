@@ -152,21 +152,30 @@ moon run cmd/pi-moon -- --ext demo -p "..."
 
 ## 流式输出（ToolProgress）
 
-shell 工具（`bash` / `powershell`）是**边跑边读**的：
+shell 工具（`bash` / `powershell`）的 stdout / stderr **直写一个输出文件**
+（`<OS 临时目录>/pi-moon-bash.<pid>.<rand>/output-<序号>.log`，每进程一目录）：
 
 ```text
-spawn 进程（stdout / stderr → 同一个管道）
-   │  每读到 ~8KB
+spawn 进程（stdout / stderr → 同一个文件）
+   │  轮询者每 100ms 读一次文件增量
    ▼
-每 100ms 把「当前全文的尾部截断」交给 on_progress
+把「当前全文的尾部截断」交给 on_progress
    │
    ├─ provider: dispatch ToolProgress（state.tool_progress）
    └─ CLI: --show-tool-progress 时在 stderr 原地刷新最后一行
    ▼
-命令结束 → 完整输出 → ToolResult
+shell 退出 → 再读一次增量 → ToolResult
 ```
 
-- 输出**顺序**就是命令实际写的顺序（stdout / stderr 合并到一根管道，与 pi 同形）。
+- **调用返回时机 = shell 退出**，与管道 EOF 无关：`sleep 3 & echo started`
+  立即返回；后台任务继承的是文件句柄，调用返回后继续往同一文件追加 ——
+  永不 SIGPIPE、永不因管道满而阻塞。
+- 输出**顺序**就是命令实际写的顺序（stdout / stderr 同一个 fd，与 pi 的
+  merged 输出同形）。
+- **输出文件去留**：结果被截断 → 文件留在盘上，标记里的路径指向它（措辞
+  说明「至命令退出为止；之后的后台输出可能继续」）；未截断 → 收尾尽力删
+  （Unix unlink；Windows delete-pending，失败就留着）。失控后台写端（如
+  `yes &`）会让文件无上界增长直到写端退出 —— 与主流 shell 工具同，已接受。
 - 默认超时 `shell.defaultTimeoutSeconds`（缺省 300s，`0` 关闭）：超时后保留已经
   产生的输出，并把「停了什么、后台任务的下场、怎么改」（附`pass "timeout"`
   与后台 / 加大超时两条出路）追加在 partial 输出后面；文案按平台说实话 ——
@@ -174,6 +183,14 @@ spawn 进程（stdout / stderr → 同一个管道）
 - 命令耗时 ≥ 30s 时结果末尾附 `[took Ns]`。
 - 完整输出最多留 8MB（`max_stream_bytes`），模型看到的仍是头尾各一份（头 1/3、尾 2/3，50KB / 2000 行上限）。超过 8MB 时留存的是**前** 8MB，截断标记会注明「尾」止于第 8388608 字节。
 - 进度不是状态：`ToolProgress` 只写 `state.tool_progress`，终值才进 `messages`。
+- **后台服务的生命周期**：headless（`-p 'npm run dev &'`）跑完退出后服务存活，
+  日志继续写进输出文件（子进程被 init 收养，pi-moon 退出不发它任何信号）；
+  Web 服务进程退出同理。pi-moon 所在**终端**关闭时，SIGHUP 会打到同一会话的
+  前台进程组，后台服务可能死 —— OS 语义，要活过终端请用 `nohup` / `setsid`
+  （Windows：`Start-Process` 脱离控制台）。子进程继承 pi-moon 的 stdin，
+  读 stdin 的后台服务会抢终端输入 —— 既有行为，不在本轮。
+- 超时语义未变：取消任务组 → 库 graceful_cancel（SIGTERM → 5s → SIGKILL；
+  Windows 杀整树）；partial 输出在同一文件里，截断时同样保留并指向它。
 
 CLI 里可以直接看到：
 

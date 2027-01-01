@@ -330,11 +330,108 @@ test "T17：definitions_for 反映传入的默认超时，默认值是 300" {
 }
 
 ///|
+async test "T11：后台进程不拖住调用（sleep 3 & 立即返回）" {
+  let t0 = @async.now()
+  let outcome = execute(".", {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"sleep 3 & echo started\"}",
+  })
+  let elapsed = @async.now() - t0
+  assert_eq(outcome.is_error, false)
+  assert_true(@message.contents_text(outcome.content).contains("started"))
+  assert_true(elapsed < 2500)
+}
+
+///|
+async test "T12：调用返回后后台进程继续写同一个输出文件" {
+  let cwd = "_build/tools-t12"
+  remove_dir(cwd)
+  @fs.mkdir(cwd, recursive=true)
+  // 输出故意超限：文件按保留规则留在盘上，标记给出路径；后台子壳在
+  // +1s 往同一个 inode 追加 bg-line（改前 SIGPIPE，两样都没有）。
+  let command = "i=0; while [ $i -le 3000 ]; do echo fill-$i; i=$((i+1)); done; (sleep 1; echo bg-line; echo survived > marker.txt) & echo started"
+  let outcome = execute(cwd, {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"" + command + "\"}",
+  })
+  assert_eq(outcome.is_error, false)
+  let text = @message.contents_text(outcome.content)
+  assert_true(text.contains("started"))
+  assert_false(text.contains("bg-line"))
+  let marker = find_truncation_marker(text)
+  assert_true(marker is Some(_))
+  let path = marker_path_of(marker.unwrap_or(""))
+  assert_false(path.is_empty())
+  @async.sleep(2500)
+  let file = @sys.read_text_lossy(path) catch {
+    err => abort("output file unreadable: " + err.to_string())
+  }
+  assert_true(file.contains("started"))
+  assert_true(file.contains("bg-line"))
+  assert_true((@sys.exists(cwd + "/marker.txt") catch { _ => false }))
+  @fs.remove(path) catch { _ => () }
+  remove_dir(cwd)
+}
+
+///|
+/// 标记文本里的完整输出路径（T10 / T12 共用）。
+fn marker_path_of(marker : String) -> String {
+  let at = match marker.find("full output") {
+    Some(at) => at
+    None => return ""
+  }
+  let rest = marker[at + "full output".length():].to_owned()
+  let colon = match rest.find(": ") {
+    Some(colon) => colon
+    None => return ""
+  }
+  let tail = rest[colon + 2:].to_owned()
+  match tail.find(";") {
+    Some(semi) => tail[:semi].to_owned()
+    None => tail
+  }
+}
+
+///|
+async test "T13：超时不杀静默后台（平台分支各自如实断言）" {
+  let cwd = "_build/tools-t13"
+  remove_dir(cwd)
+  @fs.mkdir(cwd, recursive=true)
+  let outcome = execute(cwd, {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"(sleep 2; echo alive > m2.txt) > /dev/null 2>&1 & sleep 30\",\"timeout\":1}",
+  })
+  let text = @message.contents_text(outcome.content)
+  assert_eq(outcome.is_error, true)
+  assert_true(text.contains("timed out"))
+  @async.sleep(2500)
+  if is_windows_env(@env.get_env_vars()) {
+    // Windows 整树被杀：后台也不存活；文案明说。
+    assert_true(text.contains("including background jobs, were stopped"))
+    assert_false((@sys.exists(cwd + "/m2.txt") catch { _ => false }))
+  } else {
+    // Unix 只杀前台：静默后台活着，把文件写出来了。
+    assert_true(text.contains("left running"))
+    assert_true((@sys.exists(cwd + "/m2.txt") catch { _ => false }))
+  }
+  remove_dir(cwd)
+}
+
+///|
 async test "T22：输出文件保留规则 —— 未截断不留文件，截断保留且标记指向它" {
-  // 未截断：save_full_output 不该被调，临时目录里没有本次的 output 文件。
+  // 未截断：结果没有标记，调用收尾文件已被删（目录里的文件数不增）。
+  let dir = @sys.shell_output_dir() catch {
+    err => abort("shell_output_dir failed: " + err.to_string())
+  }
+  let before = @sys.readdir(dir, include_hidden=true) catch { _ => [] }
   let quiet = execute(".", { id: "1", name: "bash", arguments: "{\"command\":\"echo hi\"}" })
   assert_eq(quiet.is_error, false)
   assert_false(@message.contents_text(quiet.content).contains(" omitted"))
+  let after = @sys.readdir(dir, include_hidden=true) catch { _ => [] }
+  assert_eq(after.length(), before.length())
   // 截断：标记里的路径就是留存的那份完整输出。
   let outcome = execute(".", {
     id: "2",
@@ -344,14 +441,7 @@ async test "T22：输出文件保留规则 —— 未截断不留文件，截断
   let text = @message.contents_text(outcome.content)
   let marker = find_truncation_marker(text).unwrap_or("")
   assert_true(marker.contains(" omitted"))
-  let at = marker.find("full output").unwrap_or(0)
-  let rest = marker[at:].to_owned()
-  let colon = rest.find(": ").unwrap_or(0)
-  let tail = rest[colon + 2:].to_owned()
-  let path = match tail.find(";") {
-    Some(semi) => tail[:semi].to_owned()
-    None => tail
-  }
+  let path = marker_path_of(marker)
   assert_true((@sys.exists(path) catch { _ => false }))
   @fs.remove(path) catch { _ => () }
 }

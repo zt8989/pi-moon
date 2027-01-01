@@ -174,13 +174,13 @@ pub fn builtin_tool_definition(
     "bash" =>
       Some({
         name: "bash",
-        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call.",
+        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call. Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use nohup or setsid if they must survive the terminal closing).",
         parameters: shell_parameters(shell_default_timeout_seconds~),
       })
     "powershell" =>
       Some({
         name: "powershell",
-        description: "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call.",
+        description: "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call. Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use Start-Process if they must outlive the console).",
         parameters: shell_parameters(shell_default_timeout_seconds~),
       })
     "grep" =>

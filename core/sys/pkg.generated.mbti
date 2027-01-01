@@ -3,6 +3,7 @@ package "pi-moon/core/sys"
 
 import {
   "moonbitlang/async",
+  "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "moonbitlang/async/socket",
   "moonbitlang/core/debug",
@@ -49,6 +50,8 @@ pub async fn realpath(String) -> String
 
 pub async fn remove_dir(String) -> Unit raise SysError
 
+pub async fn remove_file(String) -> Unit
+
 pub fn restore_vt_output() -> Unit
 
 pub async fn run_capture(String, Array[String], cwd? : String, timeout_ms? : Int32) -> Capture raise SysError
@@ -57,9 +60,13 @@ pub fn self_exe_path_from_argv0(String) -> String
 
 pub async fn self_exe_path_resolved() -> String
 
+pub async fn shell_output_dir() -> String raise SysError
+
 pub async fn[X] spawn(@async.TaskGroup[X], String, Array[String], extra_env? : Map[String, String], pipe? : OutputPipe, stdin? : InputPipe, cwd? : String) -> Process raise SysError
 
 pub async fn spawn_session(String, Array[String], extra_env? : Map[String, String], cwd? : String) -> Session raise SysError
+
+pub async fn[X] spawn_to_file(@async.TaskGroup[X], String, Array[String], extra_env? : Map[String, String], cwd? : String, output_path~ : String) -> Process raise SysError
 
 pub fn stdin_is_tty() -> Bool
 
@@ -129,6 +136,14 @@ pub(all) struct Session {
 pub fn Session::close(Self) -> Unit
 pub async fn Session::read_some(Self, max_len? : Int32) -> Bytes?
 pub async fn Session::write(Self, String) -> Unit raise SysError
+
+pub(all) struct TailReader {
+  file : @fs.File
+  mut offset : Int64
+}
+pub fn TailReader::close(Self) -> Unit
+pub async fn TailReader::open(String) -> Self
+pub async fn TailReader::read_more(Self, max_len? : Int32) -> Bytes
 
 pub(all) struct TcpConn {
   conn : @socket.Tcp
