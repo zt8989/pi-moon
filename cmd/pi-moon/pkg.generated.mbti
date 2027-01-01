@@ -19,6 +19,8 @@ pub fn CliError::to_string(Self) -> String
 // Types and methods
 type Bridge
 
+type BridgePump
+
 type CliArgs
 
 type CompactSnapshot

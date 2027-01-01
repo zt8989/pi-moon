@@ -1229,3 +1229,410 @@ async test "webpage/F4：已淘汰条目解绑补写墓碑" {
     @sys.remove_dir(root) catch { _ => () }
   })
 }
+
+// ── 泵循环与心跳（issue #80）──
+
+///|
+/// 按 '\n' 拆行（SSE 帧都是 \n 收尾；末段非空才补一行）。
+fn web_test_lines(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for ch in raw {
+    if ch == '\n' {
+      out.push(buf.to_string())
+      buf.reset()
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  let tail = buf.to_string()
+  if tail.length() > 0 {
+    out.push(tail)
+  }
+  out
+}
+
+///|
+/// 去掉行首前 n 个字符（调用方已确认前缀存在）。
+fn web_test_after_prefix(line : String, n : Int) -> String {
+  let buf = StringBuilder()
+  let mut i = 0
+  for ch in line {
+    if i >= n {
+      buf.write_char(ch)
+    }
+    i = i + 1
+  }
+  buf.to_string()
+}
+
+///|
+/// 原始 SSE 文本的形状：event 序列、首个 content_block_start 之前的心跳数、心跳总数。
+struct WebTestStreamShape {
+  kinds : Array[String]
+  keepalive_before_first_block : Int
+  keepalive_total : Int
+}
+
+///|
+fn web_test_stream_shape(raw : String) -> WebTestStreamShape {
+  let kinds : Array[String] = []
+  let mut before = 0
+  let mut total = 0
+  let mut saw_block = false
+  for line in web_test_lines(raw) {
+    if line == ": keepalive" {
+      total = total + 1
+      if !saw_block {
+        before = before + 1
+      }
+    } else if line.has_prefix("event: ") {
+      let kind = web_test_after_prefix(line, 7)
+      kinds.push(kind)
+      if kind == "content_block_start" {
+        saw_block = true
+      }
+    }
+  }
+  { kinds, keepalive_before_first_block: before, keepalive_total: total }
+}
+
+///|
+/// T1：心跳帧是 SSE 注释行——整帧只有注释行与空行，页面侧（按 WHATWG 忽略
+/// `:` 行）是 0 个事件。
+test "webpage/桥：心跳帧是注释行" {
+  let frame = bridge_keepalive_frame()
+  assert_eq(frame, ": keepalive\n\n")
+  for line in web_test_lines(frame) {
+    assert_true(line.is_empty() || line.has_prefix(":"))
+    assert_false(line.has_prefix("event:"))
+    assert_false(line.has_prefix("data:"))
+    assert_false(line.has_prefix("id:"))
+    assert_false(line.has_prefix("retry:"))
+  }
+}
+
+///|
+/// 生产节拍常量：15 s 心跳、60 ms 轮询（连接层空闲超时的余量口径见计划）。
+test "webpage/桥：默认泵节拍" {
+  let pump = web_default_pump()
+  assert_eq(pump.poll_ms, 60)
+  assert_eq(pump.keepalive_ms, 15000L)
+}
+
+///|
+/// 慢 effect + 先静默：先 sleep silent_ms（整段不出任何 action，模拟 sleep 200
+/// 这类零进度长工具），再按 delay_ms 分片出字。回复文本带会话 id 以便辨认。
+fn web_test_silent_effect_table(silent_ms : Int, delay_ms : Int) -> @runtime.EffectTable {
+  {
+    run_agent: async fn(state, dispatch) {
+      @async.sleep(silent_ms)
+      dispatch.send(@action.LlmStarted)
+      for i in 0..<5 {
+        @async.sleep(delay_ms)
+        dispatch.send(@action.LlmDelta("[" + state.session_id + "]" + i.to_string() + " "))
+      }
+      dispatch.send(
+        @action.LlmDone({
+          message: {
+            content: [@message.Text("[" + state.session_id + "] 完成")],
+            stop_reason: "stop",
+            error_message: None,
+            usage: None,
+            timestamp: 0L,
+          },
+          node_id: None,
+        }),
+      )
+    },
+    run_tools: async fn(_, _, _) { () },
+    run_compact: async fn(_, _) { () },
+  }
+}
+
+///|
+/// 测试工厂（带静默段）：同 web_test_factory，effect 表换 web_test_silent_effect_table。
+fn web_test_silent_factory(silent_ms : Int, delay_ms : Int) -> WebAgentFactory {
+  {
+    create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
+      let _ = abort
+      let _ = session_path
+      let agent = @runtime.Agent::new(
+        @state.create_initial_state(
+          @state.InitialStateOptions::defaults(session_id, "web-test-cwd"),
+        ),
+        web_test_silent_effect_table(silent_ms, delay_ms),
+        fn() { 0L },
+      )
+      match restore {
+        Some(data) => agent.send(@action.SessionRestored(data))
+        None => seed(agent, "你是助手", [], web_test_model_spec())
+      }
+      agent
+    },
+  }
+}
+
+///|
+/// loopback 起服务：只挂 /anthropic/v1/messages（handler 复刻 web_handle 的该分支；
+/// 写失败 catch 吞掉——与生产一致，写失败是预期路径）。127.0.0.1:0 随机端口；
+/// run_forever 放进调用方任务组（no_wait），组结束随之取消。
+async fn web_test_loopback_server(
+  group : @async.TaskGroup[Unit],
+  shared : WebShared,
+  config : @provider.PiConfig,
+  pump : BridgePump,
+) -> Int32 raise {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let port = server.addr.port()
+  group.spawn_bg(no_wait=true) <| () => {
+    server.run_forever(allow_failure=true) <| ((request, body, conn) => {
+      if request.path == "/anthropic/v1/messages" {
+        let body_bytes = body.read_all().binary() catch { _ => b"" }
+        bridge_messages(
+          conn,
+          shared,
+          config,
+          [],
+          request.headers,
+          body_bytes,
+          pump~,
+        ) catch { _ => () }
+        return
+      }
+      conn.send_response(404, "Not Found") catch { _ => () }
+    })
+  }
+  port
+}
+
+///|
+/// 测试节拍：20ms 轮询（≥ Windows 定时器粒度）、100ms 心跳——心跳在百毫秒内可观测。
+fn web_test_pump() -> BridgePump {
+  { poll_ms: 20, keepalive_ms: 100 }
+}
+
+///|
+/// POST /anthropic/v1/messages 并读到响应头（请求体已写完），连接留给调用方继续读。
+async fn web_test_sse_open(port : Int32, session : String) -> @http.Client raise {
+  let client = @http.Client("http://127.0.0.1:\{port}")
+  client.request(Post, "/anthropic/v1/messages", extra_headers={
+    "Content-Type": "application/json",
+    "x-pi-moon-session": session,
+  })
+  client.write(
+    "{\"model\":\"demo-1\",\"stream\":true,\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}",
+  )
+  let response = client.end_request()
+  assert_eq(response.code, 200)
+  assert_true(
+    response.headers.get("content-type").unwrap_or("").contains("text/event-stream"),
+  )
+  client
+}
+
+///|
+/// 读流到 EOF 并关闭连接，返回原始文本。
+async fn web_test_sse_read(client : @http.Client) -> String {
+  let buf = StringBuilder()
+  for ;; {
+    match client.read_some() {
+      Some(bytes) => buf.write_string(@utf8.decode_lossy(bytes))
+      None => break
+    }
+  }
+  client.close()
+  buf.to_string()
+}
+
+///|
+/// 读流直到出现 needle（含）就停，返回已读文本；连接保持打开（调用方自己 close）。
+async fn web_test_sse_read_until(client : @http.Client, needle : String) -> String {
+  let buf = StringBuilder()
+  for ;; {
+    match client.read_some() {
+      Some(bytes) => {
+        buf.write_string(@utf8.decode_lossy(bytes))
+        if buf.to_string().contains(needle) {
+          break
+        }
+      }
+      None => break
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// T2：静默期心跳、长静默不断流、收尾帧完整。600 ms 静默 + 5×5 ms 出字，
+/// keepalive_ms=100：第一条 content_block_start 之前应有 ≥ 3 条心跳（实发约 5），
+/// 整条流帧序完整、无 error，回合跑完落盘、读者摘干净。
+async test "webpage/桥：静默期心跳、长静默不断流" {
+  let root = "_build/webpage-test/keepalive"
+  @sys.remove_dir(root) catch { _ => () }
+  @async.with_task_group(group => {
+    let shared : WebShared = {
+      ..web_test_shared(Some(root), group),
+      factory: web_test_silent_factory(600, 5),
+    }
+    web_test_zero(shared, Some(root), group)
+    let port = web_test_loopback_server(group, shared, web_test_config(), web_test_pump())
+    let entry = web_entry_for(shared, Some("hb-1")).unwrap()
+    let raw = web_test_sse_read(web_test_sse_open(port, "hb-1"))
+    let shape = web_test_stream_shape(raw)
+    assert_eq(shape.kinds[0], "message_start")
+    assert_true(shape.keepalive_before_first_block >= 3)
+    // 帧序完整：… → message_delta(end_turn) → message_stop；最后一个事件是 message_stop。
+    let kinds = shape.kinds
+    assert_true(kinds.contains("content_block_start"))
+    assert_true(kinds.contains("content_block_delta"))
+    assert_true(kinds.contains("content_block_stop"))
+    assert_eq(kinds[kinds.length() - 2], "message_delta")
+    assert_eq(kinds[kinds.length() - 1], "message_stop")
+    assert_true(raw.contains("\"stop_reason\":\"end_turn\""))
+    for kind in kinds {
+      assert_false(kind == "error")
+    }
+    // 收尾后：读者摘干净、回合跑完（user + assistant）。
+    let mut waited = 0
+    while (entry.running.val || entry.readers.val.length() > 0) && waited < 3000 {
+      @async.sleep(20)
+      waited = waited + 20
+    }
+    assert_false(entry.running.val)
+    assert_eq(entry.readers.val.length(), 0)
+    assert_eq(entry.agent.state.messages.length(), 2)
+    @sys.remove_dir(root) catch { _ => () }
+    @async.sleep(200)
+    ()
+  })
+}
+
+///|
+/// T2b：纯静默不会收流（删看门狗的回归锚）。1500 ms 整段无 action：
+/// 心跳持续（≥ 10 条），无 error，仍以 message_stop 收尾——静默本身永不结束流。
+async test "webpage/桥：纯静默不会收流" {
+  let root = "_build/webpage-test/keepalive-silent"
+  @sys.remove_dir(root) catch { _ => () }
+  @async.with_task_group(group => {
+    let shared : WebShared = {
+      ..web_test_shared(Some(root), group),
+      factory: web_test_silent_factory(1500, 5),
+    }
+    web_test_zero(shared, Some(root), group)
+    let port = web_test_loopback_server(group, shared, web_test_config(), web_test_pump())
+    let entry = web_entry_for(shared, Some("hb-2")).unwrap()
+    let raw = web_test_sse_read(web_test_sse_open(port, "hb-2"))
+    let shape = web_test_stream_shape(raw)
+    assert_true(shape.keepalive_total >= 10)
+    assert_eq(shape.kinds[shape.kinds.length() - 1], "message_stop")
+    for kind in shape.kinds {
+      assert_false(kind == "error")
+    }
+    let mut waited = 0
+    while (entry.running.val || entry.readers.val.length() > 0) && waited < 3000 {
+      @async.sleep(20)
+      waited = waited + 20
+    }
+    assert_eq(entry.readers.val.length(), 0)
+    assert_eq(entry.agent.state.messages.length(), 2)
+    @sys.remove_dir(root) catch { _ => () }
+    @async.sleep(200)
+    ()
+  })
+}
+
+///|
+/// T3：FollowUp 排队期间心跳。第一回合先静默 800 ms（保证 POST#2 排队后有
+/// ≥ 600 ms 的无事件窗口），100 ms 后同会话发第二条：排队流靠心跳活着到
+/// 上一回合结束，之后正常收到回复。
+async test "webpage/桥：FollowUp 排队期间心跳" {
+  let root = "_build/webpage-test/keepalive-queued"
+  @sys.remove_dir(root) catch { _ => () }
+  @async.with_task_group(group => {
+    let shared : WebShared = {
+      ..web_test_shared(Some(root), group),
+      factory: web_test_silent_factory(800, 100),
+    }
+    web_test_zero(shared, Some(root), group)
+    let port = web_test_loopback_server(group, shared, web_test_config(), web_test_pump())
+    let entry = web_entry_for(shared, Some("q-1")).unwrap()
+    let client1 = web_test_sse_open(port, "q-1")
+    @async.sleep(100)
+    let client2 = web_test_sse_open(port, "q-1")
+    let raw1 = web_test_sse_read(client1)
+    let raw2 = web_test_sse_read(client2)
+    // 第一条流：正常收尾。
+    let shape1 = web_test_stream_shape(raw1)
+    assert_eq(shape1.kinds[shape1.kinds.length() - 1], "message_stop")
+    // 排队流：第一个 content_block_start 之前 ≥ 3 条心跳（等待窗口实发约 5–7），
+    // 无 error，以 message_stop 收尾。
+    let shape2 = web_test_stream_shape(raw2)
+    assert_true(shape2.keepalive_before_first_block >= 3)
+    assert_eq(shape2.kinds[shape2.kinds.length() - 1], "message_stop")
+    for kind in shape2.kinds {
+      assert_false(kind == "error")
+    }
+    // 排队消息被执行：顺序 u1 a1 u2 a2，读者摘干净。
+    let mut waited = 0
+    while (entry.running.val || entry.readers.val.length() > 0) && waited < 8000 {
+      @async.sleep(20)
+      waited = waited + 20
+    }
+    assert_eq(entry.readers.val.length(), 0)
+    assert_eq(web_user_texts(entry.agent.state), ["你好", "你好"])
+    assert_eq(entry.agent.state.messages.length(), 4)
+    assert_true(web_assistant_text(entry.agent.state).contains("[" + web_entry_id(entry) + "]"))
+    @sys.remove_dir(root) catch { _ => () }
+    @async.sleep(200)
+    ()
+  })
+}
+
+///|
+/// T4：心跳写失败上抛摘读者，回合照跑。读到第一条心跳就断开连接：写失败从
+/// bridge_consume 抛出、defer 摘读者（发现时延 ≤ 2 个心跳周期），回合不受影响，
+/// 跑完照常落盘（#52 F3 的回归固化）。
+async test "webpage/桥：心跳写失败上抛摘读者，回合照跑" {
+  let root = "_build/webpage-test/keepalive-drop"
+  @sys.remove_dir(root) catch { _ => () }
+  @async.with_task_group(group => {
+    let shared : WebShared = {
+      ..web_test_shared(Some(root), group),
+      factory: web_test_silent_factory(800, 5),
+    }
+    web_test_zero(shared, Some(root), group)
+    let port = web_test_loopback_server(group, shared, web_test_config(), web_test_pump())
+    let entry = web_entry_for(shared, Some("drop-1")).unwrap()
+    let client = web_test_sse_open(port, "drop-1")
+    // 读到第一条心跳（必然在 message_start 之后）就断开。
+    let seen = web_test_sse_read_until(client, ": keepalive")
+    assert_true(seen.contains("event: message_start"))
+    assert_true(seen.contains(": keepalive"))
+    client.close()
+    // 读者应在 ≤ 3 s 内被摘除（典型 ≤ 2 个心跳周期：首次写常成功、第二次才失败）。
+    let mut waited = 0
+    while entry.readers.val.length() > 0 && waited < 3000 {
+      @async.sleep(20)
+      waited = waited + 20
+    }
+    assert_eq(entry.readers.val.length(), 0)
+    // 回合照跑：跑完、照常落盘。
+    while entry.running.val && waited < 5000 {
+      @async.sleep(20)
+      waited = waited + 20
+    }
+    assert_false(entry.running.val)
+    assert_eq(entry.agent.state.messages.length(), 2)
+    web_persist_entry(entry)
+    let sid = web_entry_id(entry)
+    let loaded = @session.load_session(web_entry_path(entry), sid) catch { _ => None }
+    match loaded {
+      Some(loaded) => assert_eq(loaded.messages.length(), 2)
+      None => assert_true(false)
+    }
+    @sys.remove_dir(root) catch { _ => () }
+    @async.sleep(200)
+    ()
+  })
+}

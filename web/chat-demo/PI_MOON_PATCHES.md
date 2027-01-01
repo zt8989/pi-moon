@@ -134,7 +134,7 @@ pi-moon 在 `message_start` 事件里回实际回答的模型 id，存进回复�
 | `GET/HEAD /chat`、`/chat/`、`/chat/<file>` | 页面静态文件（`webpage.mbt`）：`/chat` 302 到 `/chat/`，产物 200 + 严格 CSP，`static/` 下 immutable 缓存；`/chat/` 下查不到的文件 404 |
 | `GET/HEAD /`、`/?...` | 302 → `/chat/`（产物 index.html 用相对路径引资源，不能在根路径直服） |
 | `GET /models` | 模型清单：`{data:[{id,display_name,owned_by,reasoning,thinking_levels}],default,default_thinking}`；`default`/`default_thinking` 按 `x-pi-moon-session` 取该内核会话当前模型 / 档位（没绑过 → 0 号） |
-| `POST /anthropic/v1/messages` | SSE 流式对话（`x-pi-moon-session` 绑定的内核会话是真相，页面历史不进内核；同会话忙时新消息排队）。请求头：`x-pi-moon-model` 空值 = 跟随默认，命中清单才切（issue #49）；`x-pi-moon-provider` 同名 id 消歧（优先 provider 头 > 当前 provider > 第一个）；`x-pi-moon-thinking` 接受档位名 `off|minimal|low|medium|high|xhigh|max`（大小写 / 空白宽容，兼容老值 `true`→high、`false`/`off`→off），按目标模型公布的档位校验，不在档位里则 stderr 一行忽略日志并保持当前档位（不 400）；`x-pi-moon-search` 暂忽略 |
+| `POST /anthropic/v1/messages` | SSE 流式对话（`x-pi-moon-session` 绑定的内核会话是真相，页面历史不进内核；同会话忙时新消息排队）。流在静默期每 15 s 发一条 `: keepalive` 注释行（issue #80），依赖页面解析器按 WHATWG 忽略注释行（上游 `sse.ts` 未打补丁；升级上游时复核 `processLine` 的 `startsWith(':')` 分支）。请求头：`x-pi-moon-model` 空值 = 跟随默认，命中清单才切（issue #49）；`x-pi-moon-provider` 同名 id 消歧（优先 provider 头 > 当前 provider > 第一个）；`x-pi-moon-thinking` 接受档位名 `off|minimal|low|medium|high|xhigh|max`（大小写 / 空白宽容，兼容老值 `true`→high、`false`/`off`→off），按目标模型公布的档位校验，不在档位里则 stderr 一行忽略日志并保持当前档位（不 400）；`x-pi-moon-search` 暂忽略 |
 | `POST /anthropic/v1/files` | 附件上传（multipart，字段 `file`） |
 | `DELETE /anthropic/v1/files/{id}` | 删附件 |
 | `POST/GET /v1/tools/asr`、`/v1/tools/tts` | 501（语音未接） |

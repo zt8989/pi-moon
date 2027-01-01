@@ -5,7 +5,8 @@
 // 翻成 Anthropic SSE 写回连接 → TurnEnd 收尾。
 //
 // 连接只是日志读者：断开（页面停止 / 刷新 / 断网）只让读者走人，回合照跑、
-// 照常落盘，不触发任何中断（#46 的边界，见 README）。
+// 照常落盘，不触发任何中断（#46 的边界，见 README）。静默期每 15 s 写一条
+// `: keepalive` 注释行保活（issue #80）；连接层写失败即摘读者，不按静默收流。
 //
 // 事件映射（内核 action → Anthropic 流）：
 //   TurnStart            → message_start（model=本轮生效模型：头切换成功则为切换后的）+ content_block_start(thinking)
@@ -39,6 +40,8 @@ struct Bridge {
   tools : Map[String, Int]
   /// 出错收尾时给页面的错误文案。
   mut error_text : String?
+  /// 泵循环节拍（生产用常量；wbtest 注入小值让心跳在百毫秒内可见）。
+  pump : BridgePump
 }
 
 ///|
@@ -48,6 +51,39 @@ let pi_tool_args_limit : Int = 400
 ///|
 /// 工具卡片里进度 / 结果摘录的上限（字符数）：只留尾部（bash 的报错通常在末尾）。
 let pi_tool_output_limit : Int = 2000
+
+///|
+/// 泵循环节拍。生产用 web_default_pump（常量）；wbtest 注入小值让心跳在百毫秒内可见。
+struct BridgePump {
+  /// 轮询间隔（毫秒）：事件日志没有推送通知，只能按这个节拍看一眼。
+  poll_ms : Int32
+  /// 静默多久写一条心跳（毫秒，单调时钟）。
+  keepalive_ms : Int64
+}
+
+///|
+/// 轮询间隔。
+const WEB_PUMP_POLL_MS : Int32 = 60
+
+///|
+/// 静默心跳周期：15 s。要压过常见中间层的空闲超时（nginx proxy_read_timeout 默认 60 s、
+/// 各类 LB 30–60 s、Firefox network.http.response.timeout 300 s），又不至于刷 socket。
+/// issue #80：删掉按静默收流的看门狗后，连接层的保活全靠它。
+const WEB_KEEPALIVE_MS : Int64 = 15000L
+
+///|
+fn web_default_pump() -> BridgePump {
+  { poll_ms: WEB_PUMP_POLL_MS, keepalive_ms: WEB_KEEPALIVE_MS }
+}
+
+///|
+/// 心跳帧：SSE 注释行。WHATWG 规定冒号开头的行忽略；页面解析器（sse.ts processLine /
+/// 内嵌 webpage_text_92_c27）对 `:` 开头的行直接返回 null，dispatch 只在攒到 data 时才
+/// 派发——这条帧在页面侧是 0 个事件。带结尾空行与 bridge_frame 同一收尾口径：Bridge 的
+/// 每次写入都以空行结束，页面行缓冲在写入之间恒为空。
+fn bridge_keepalive_frame() -> String {
+  ": keepalive\n\n"
+}
 
 ///|
 /// 工具参数摘要：超长只留头部（400 个字符），尾部补省略号。
@@ -226,10 +262,17 @@ fn pi_tool_close_frames(open : Map[String, Int]) -> Array[(String, String)] {
 }
 
 ///|
+/// 写一段原始 SSE 文本并 flush —— 帧与心跳注释行的唯一出口。写失败（连接断了）从这里
+/// 上抛：外层 catch 摘读者，回合照跑、照常落盘（#52 语义）。
+async fn bridge_write_raw(self : Bridge, text : String) -> Unit raise {
+  self.conn.write_string(text)
+  self.conn.flush()
+}
+
+///|
 /// 写一帧 SSE 并 flush。
 async fn bridge_send(self : Bridge, event_type : String, json : String) -> Unit raise {
-  self.conn.write_string(bridge_frame(event_type, json))
-  self.conn.flush()
+  bridge_write_raw(self, bridge_frame(event_type, json))
 }
 
 ///|
@@ -391,6 +434,7 @@ async fn bridge_messages(
   skills : Array[@context.Skill],
   headers : Map[@http.CaseInsensitiveString, String],
   body : Bytes,
+  pump~ : BridgePump = web_default_pump(),
 ) -> Unit raise {
   // ── 解析请求体 ──
   let parsed = @json.parse(@utf8.decode_lossy(body)) catch {
@@ -594,6 +638,7 @@ async fn bridge_messages(
     text_open: false,
     tools: Map([]),
     error_text: None,
+    pump,
   }
   // message_start：本条目的内核会话 id + 当前（可能已被头切换）模型。
   bridge_send(
@@ -645,18 +690,21 @@ fn web_followup_started(entry : KernelSession, after : Int) -> Bool {
 ///      内核队列里，上一回合结束后仍会被执行并落盘，不撤回）；
 ///   ② 丢失检测：TurnEnd 后短窗口内没等到新回合的第一个事件（followUp 没投 ——
 ///      上一回合被中断时内核不投队列）→ error 帧请用户重发；
-///   ③ ~2 分钟没有任何 action：极长工具执行也该有进度；超时按错误收流（现有语义）。
+///   ③ 静默心跳：无 action 的 tick 每 keepalive_ms 写一条 `: keepalive` 注释行
+///      保活（issue #80）；连接层写失败上抛、由 defer 摘读者。不按静默收流：
+///      长静默的工具（sleep、静默编译、无输出的测试套件）是正常回合 —— bash
+///      只在管道读到字节时才发进度，静默证明不了环死了。
 async fn bridge_consume(self : Bridge, queued : Bool) -> Unit raise {
   let entry = self.entry
   let started = @sys.now()
   let mut skipping = queued
-  let mut ticks = 0
+  // 上次活动（写完一批 action 或写过一条心跳）的单调时刻：静默心跳从这里起算。
+  let mut last_activity = @async.now()
   let mut done = false
   while !done {
-    @async.sleep(60)
+    @async.sleep(self.pump.poll_ms)
     let last_abs = entry.base.val + entry.events.val.length()
     if self.cursor.val < last_abs {
-      let mut progressed = false
       while self.cursor.val < last_abs && !done {
         // 索引必须现读 entry.base：bridge_action 写 socket 是挂起点，挂起期间
         // janitor 可能裁剪日志（base 前移、events 换新数组），用旧快照算下标
@@ -664,7 +712,6 @@ async fn bridge_consume(self : Bridge, queued : Bool) -> Unit raise {
         // cursor - base 现算恒合法。
         let action = entry.events.val[self.cursor.val - entry.base.val]
         self.cursor.val = self.cursor.val + 1
-        progressed = true
         if skipping {
           if action is @action.TurnEnd {
             // 上一回合收尾。followUp 若被投递，新回合的事件会在同一批归约里
@@ -681,22 +728,23 @@ async fn bridge_consume(self : Bridge, queued : Bool) -> Unit raise {
         // 不在这里吞错 —— 吞了读者就永远不释放，日志也永远清不掉。
         done = bridge_action(self, action)
       }
-      if progressed {
-        ticks = 0
-      }
-    } else {
-      ticks = ticks + 1
-      // ~2 分钟没有任何 action：极长工具执行也该有进度；超时说明环死了，
-      // 按错误收流，页面能恢复输入。回合照跑（可能在跑极长的工具，页面已放弃）。
-      if ticks > 2000 {
-        self.error_text = Some("服务器长时间没有进展，连接已收尾。请重试。")
-        done = true
-      }
+      // 这一批 action 写完（写 socket 是挂起点）才算活动结束。
+      last_activity = @async.now()
     }
     // 排队等待是绝对时限：不论上一回合是否还在出字。
     if skipping && @sys.now() - started > WEB_FOLLOWUP_WAIT_MS.to_int64() {
-      self.error_text = Some("上一回合仍在后台生成，本条消息已排队、稍后会被处理")
+      self.error_text = Some(
+        "上一回合仍在运行，本条消息已排队等候 3 分钟。它会在上一回合结束后自动处理并保存到会话记录，本页面不再显示其回复；请勿重复发送。",
+      )
       done = true
+    }
+    // 静默心跳：本 tick 没有新 action、距上次活动满一个周期才写；本 tick 已要
+    // 收流（排队超时）就不再多发一条。静默 ≠ 环死了 —— bash 工具只在管道读到
+    // 字节时才发 ToolProgress，`sleep 300` 整段静默是正常回合（issue #80）。
+    // 写失败同样上抛：外层摘读者，回合照跑、照常落盘。
+    if !done && @async.now() - last_activity >= self.pump.keepalive_ms {
+      bridge_write_raw(self, bridge_keepalive_frame())
+      last_activity = @async.now()
     }
   }
   web_finish_stream(self)
