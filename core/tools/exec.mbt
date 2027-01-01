@@ -667,7 +667,6 @@ fn decode_bytes(bytes : Array[Byte]) -> String {
 }
 
 ///|
-///|
 /// 单次 `timeout` 参数的校验：非法值大声失败（不回落默认 —— 调用方给了参数
 /// 就按参数算，静默回落会把「我想等 5s」变成「1s 就招」。
 fn validate_timeout_seconds(seconds : Double) -> Int raise {
@@ -688,7 +687,7 @@ fn validate_timeout_seconds(seconds : Double) -> Int raise {
 fn timeout_notice(
   effective_seconds : Int,
   timeout_source : String,
-) -> String raise {
+) -> String {
   let window = if is_windows_env(@env.get_env_vars()) {
     "The shell and every process it started, including background jobs, were stopped. " +
     "If the command needs longer, pass a larger \"timeout\" (seconds) or start the program detached from the shell so it outlives the call."
@@ -808,8 +807,10 @@ async fn execute_shell(
         full_output_path=output_path,
         tail_note=retention_note,
       )
-      // 超时同样按保留规则处理：partial 有截断标记才留文件。
-      if !partial_result.truncated {
+      // 超时路径只要有产出就保留输出文件（截断与否都一样）：Unix 文案向
+      // 模型承诺后台任务仍在往这个文件写，删了它承诺就不成立；残留只是
+      // 临时目录里的一个小文件，随临时目录回收。
+      if partial.is_empty() {
         @sys.remove_file(output_path)
       }
       let partial_text = if partial.is_empty() {
@@ -818,10 +819,11 @@ async fn execute_shell(
         partial_result.content
       }
       let elapsed_s = (@async.now() - started + 999) / 1000
+      // 附注顺序与成功路径一致：状态句在前，[took Ns] 收尾。
       let status = if elapsed_s >= slow_notice_seconds.to_int64() {
         append_status(
-          "[took " + elapsed_s.to_string() + "s]",
           timeout_notice(effective_seconds, timeout_source),
+          "[took " + elapsed_s.to_string() + "s]",
         )
       } else {
         timeout_notice(effective_seconds, timeout_source)
@@ -925,18 +927,6 @@ fn retention_note_of(collected : Array[Byte]) -> String {
   } else {
     ""
   }
-}
-
-///|
-/// 旧的完整输出落盘（只在截断时写一次性快照）。文件直写（P2）之后 shell
-/// 路径不再调它 —— 输出文件由子进程边跑边写。保留给未来的调用方。
-async fn save_full_output(content : String) -> String {
-  let directory = @sys.tmpdir("pi-moon-bash") catch { _ => return "" }
-  let path = directory + "/output.log"
-  @sys.write_text(path, content) catch {
-    _ => return ""
-  }
-  path
 }
 
 ///|
