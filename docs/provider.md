@@ -289,7 +289,7 @@ output×cost.output) / 1e6`。`models.json` 的 `cost.cacheRead` /
 
 ```text
 [p/m] 模型说完了  步=2  tokens: 7451 in (+7296 cache) / 156 out  cost: 0.0014145
-  本次 7451 in (+7296 cache) / 156 out（思考 132）· 末步 104 in (+7296 cache) / 23 out
+  本次 7451 in (+7296 cache) / 156 out（思考 132） · 末步 104 in (+7296 cache) / 23 out
 ```
 
 与台账对账（`node scripts/reconcile-usage.mjs --model <provider/model> --
@@ -433,13 +433,15 @@ Elm 架构是一种把界面程序拆成 Model、View、Update 三部分、以�
   2× input）与阶梯价（`tiers`）。
 - **不读系统代理环境变量**：`@http` 客户端不会自动用 `HTTPS_PROXY`。需要走代理时
   目前只能直连；加 `--proxy` 是后续的事。
-- **网关 anthropic 路径的两拍口径可能不一致**：个别兼容网关（实测 zai
-  anthropic-compat 专线）的 `message_delta` 会把缓存命中的 token 重新计入
-  `input_tokens`（delta.input = start.input + cache_read），而 `message_start`
-  按标准语义只报非缓存部分。非零替换（pi 同口径）后这类调用的 `in` 会比
-  台账多出恰一份 `cache_read`（台账只取 delta 拍、缓存记 0）。这是上游两拍
-  自相矛盾，不是记账错误；冒烟对账遇到 `Σ台账.in − 行1 in == Σcache_read`
-  先查这个。
+- **网关 anthropic 路径的两拍口径可能不一致**：个别兼容网关（实测
+  kongming/glm-5.3-flash，host model-info.forwe.store）的 `message_delta` 的
+  `input_tokens` 是含缓存的全量 prompt，而 `message_start` 的 `input_tokens`
+  是另一套计数（无缓存时也对不上）。非零替换（pi 同口径）后这类调用的
+  `行1 in − Σ台账.in == Σcache_read`（台账取 delta 拍
+  `billing_usage.openai_usage`，按 openai 口径 `in = prompt_tokens −
+  cached_tokens`）。这是上游两拍自相矛盾，不是记账错误。另两点已知：该网关
+  不下发 `thinking_tokens`（「思考」与台账 reasoning 均为 0）；命中缓存时
+  `total_tokens` 会把 cache_read 算两份，压缩阈值因此偏早（修前亦然）。
 - **静默但存活的阶段会被 idle 掐（设计取舍，不是 bug）**：连接活着但
   **没有模型事件**的阶段 —— 上游排队只发 `: ping` / 空包（#59 的 12 分钟
   排队正是此类）、服务端工具执行（OpenRouter web-search 的

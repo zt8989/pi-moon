@@ -234,7 +234,7 @@ fn usage_of_values(
 }
 
 ///|
-/// T-C1：无缓存、无恢复、有 cost —— 行 1 与旧格式逐字节同形，无行 2。
+/// T-C1：无缓存、无恢复、有 cost —— 行 1 与旧格式逐字节同形，无行 2（单次调用无末步明细）。
 test "format_report：无缓存时行 1 与旧格式同形（T-C1）" {
   let state = report_state_with_turn(
     Some(usage_of_values(90, 0, 0, 67, 0, 0.0)),
@@ -311,7 +311,7 @@ test "format_report：基线扣除的「本次」（T-C4）" {
 }
 
 ///|
-/// T-C5：零调用（模型一次没答、无恢复历史）→ 只打 tokens: -，无行 2。
+/// T-C5：零调用（模型一次没答、无恢复历史）→ 只打 tokens: -，无行 2（无内容可明细）。
 test "format_report：零调用（T-C5）" {
   let state = report_state_with_turn(None)
   let text = format_report(state, @message.zero_usage)

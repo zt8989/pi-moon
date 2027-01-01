@@ -52,8 +52,10 @@ trace JSONL 的格式直接作为 session 文件格式，独立的 trace 层级�
 
 恢复会话时 `session_usage`（CLI 末行的「会话累计」）从文件全量重算：
 
-- 每条 `message` 记录里 assistant 消息的 `usage` 逐条相加（含后来被 compact
-  吞掉的历史 —— 它们作为 `message` 记录计过费，compact 重置历史不会重置账）；
+- 每条 `message` 记录里 assistant 消息的 `usage` 逐条相加（含已落盘、后来被
+  compact 吞掉的历史 —— 它们作为 `message` 记录计过费，compact 重置历史不会
+  重置账。已知边界：headless 一轮只在 maybe_auto_compact 之后 flush 一次，
+  压缩发生的那轮里压缩前的调用不会成为 `message` 记录，恢复累计会少这一截）；
 - 每条 `compact` 记录的顶层 `usage`（摘要那一次调用的用量）相加；
 - `compact.messages` 里的 usage **不**重复计（kept 尾巴此前已作为 `message`
   记录计过）；`project` 记录不计（投影不是计费调用）；
