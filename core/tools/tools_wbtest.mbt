@@ -128,7 +128,7 @@ test "T6：truncate_middle 按行 1/3:2/3，标记含行区间与检索命令" {
 ///|
 /// 字符串重复（测试用；core 没有 String::repeat）。
 fn repeat_str(text : String, times : Int) -> String {
-  let builder = StringBuilder::new()
+  let builder = StringBuilder()
   for _ in 0..<times {
     builder.write_string(text)
   }
@@ -150,6 +150,54 @@ test "T7：单行超长行内切与 UTF-8 边界" {
   assert_eq(cut.in_line_cut, true)
   assert_true(cut.content.has_prefix(repeat_str("é", 10) + "\n"))
   assert_true(cut.content.has_suffix("\n" + repeat_str("é", 20)))
+}
+
+///|
+test "F1：末行单独超长不少尾（对 truncate_tail 无回归）" {
+  // 两行、末行 300 字节：尾预算 60 字节 → 尾保留末行后缀，缩尾逻辑不得把它冲掉
+  // （修复前：tail 被重算成整行 → 空，末行尾 60B 整段丢失）。
+  let text = "a\n" + repeat_str("B", 300)
+  let result = truncate_middle(text, max_bytes=90, full_output_path="/tmp/f1.log")
+  assert_eq(result.truncated, true)
+  assert_eq(result.last_line_partial, true)
+  assert_eq(result.in_line_cut, false)
+  // 尾在：末行后缀 60 个 B 原样保留。
+  assert_true(result.content.has_suffix("\n" + repeat_str("B", 60)))
+  // 头是第一行整行。
+  assert_true(result.content.has_prefix("a\n"))
+  // 标记说实话：省的是末行的开头，并给出 sed / grep 入口。
+  assert_true(result.marker.contains("241 bytes omitted inside line 2 of 2"))
+  assert_true(result.marker.contains("grep -n '<pattern>' /tmp/f1.log"))
+  assert_true(result.marker.contains("sed -n '2p' /tmp/f1.log"))
+  assert_true(find_truncation_marker(result.content).unwrap_or("") == result.marker)
+}
+
+///|
+test "F1：首行超长 + 多行 —— 标记含整行省略区间与 sed/grep" {
+  // 首行 20KB（> 头预算 17066）+ 3000 条小行：省的不只是首行尾部，
+  // 还有整行 2..1666 —— 修复前标记只说 inside line 1，漏报整行区间。
+  let lines : Array[String] = [repeat_str("A", 20000)]
+  for i in 1..<3001 {
+    lines.push(if i < 10 { "L000" + i.to_string() } else if i < 100 { "L00" + i.to_string() } else if i < 1000 { "L0" + i.to_string() } else { "L" + i.to_string() })
+  }
+  let result = truncate_middle(lines.join("\n"), full_output_path="/tmp/f1b.log")
+  assert_eq(result.truncated, true)
+  assert_eq(result.in_line_cut, true)
+  assert_eq(result.last_line_partial, false)
+  // 头 = 首行前缀（UTF-8 安全的 17066 个 A），尾 = L1667..L3000。
+  assert_true(result.content.has_prefix(repeat_str("A", 17066) + "\n"))
+  assert_true(result.content.has_suffix("\nL3000"))
+  // 标记：行内切 + 整行省略区间 + 现成检索命令。（A 行占第 1 行，整行省略
+  // 是行号 2..1667；尾保留的是行号 1668..3001。）
+  assert_true(result.marker.contains("bytes omitted inside line 1"))
+  assert_true(result.marker.contains("lines 2-1667 of 3001 omitted"))
+  assert_true(result.marker.contains("grep -n '<pattern>' /tmp/f1b.log"))
+  assert_true(result.marker.contains("sed -n '2,1667p' /tmp/f1b.log"))
+  assert_eq(result.omitted_first_line, 2)
+  assert_eq(result.omitted_last_line, 1667)
+  // 区间行抽查：行号 1668（尾首行）的字符串标签是 L1667（标签比行号小 1，
+  // 因为 A 行占了第 1 行）。
+  assert_true(lines[1667] == "L1667")
 }
 
 ///|
@@ -246,6 +294,11 @@ async test "T10：bash 长输出头尾都在，标记路径的文件真实存在
 
 ///|
 async test "T1/T2：bash 默认超时触发，文案平台分支正确" {
+  // F3：超时路径只要有产出就保留输出文件（目录里的文件数不减）。
+  let out_dir = @sys.shell_output_dir() catch {
+    err => abort("shell_output_dir failed: " + err.to_string())
+  }
+  let before = @sys.readdir(out_dir, include_hidden=true) catch { _ => [] }
   let t0 = @async.now()
   let outcome = execute(".", {
     id: "1",
@@ -268,6 +321,9 @@ async test "T1/T2：bash 默认超时触发，文案平台分支正确" {
     assert_true(text.contains("left running"))
     assert_true(text.contains("poll the output file"))
   }
+  // 无产出的超时：文件已删，目录不增（本用例不新增留存文件）。
+  let after = @sys.readdir(out_dir, include_hidden=true) catch { _ => [] }
+  assert_eq(after.length(), before.length())
 }
 
 ///|
@@ -318,7 +374,7 @@ async test "T5：耗时附注只在 ≥ 阈值出现，非零退出保留既有�
 }
 
 ///|
-test "T17：definitions_for 反映传入的默认超时，默认值是 300" {
+test "T17：definitions_for 反映传入的默认超时，默认值是 300；0 关闭时文案如实" {
   let customized = definitions_for(["bash"], shell_default_timeout_seconds=600)
   assert_eq(customized.length(), 1)
   assert_true(customized[0].description.contains("600"))
@@ -326,7 +382,16 @@ test "T17：definitions_for 反映传入的默认超时，默认值是 300" {
   let default = definitions_for(["bash"])
   assert_true(default[0].description.contains("300"))
   assert_true(default[0].parameters.contains("300"))
-  assert_false(default[0].parameters.contains("no default timeout"))
+  assert_false(default[0].parameters.contains("no default limit"))
+  // F2：配置为 0（显式关闭）时不能出现 "time out after 0s"，如实说无默认。
+  let disabled = definitions_for(["bash"], shell_default_timeout_seconds=0)
+  assert_false(disabled[0].description.contains("time out after 0s"))
+  assert_true(disabled[0].description.contains("no default timeout"))
+  assert_true(disabled[0].parameters.contains("no default limit"))
+  assert_false(disabled[0].parameters.contains("(default 0"))
+  // 默认（300）配置仍然不出现这些关闭措辞。
+  assert_false(default[0].description.contains("no default timeout"))
+  assert_false(default[0].parameters.contains("no default limit"))
 }
 
 ///|
@@ -637,6 +702,12 @@ async test "bash 流式进度：命令结束前就能看到中间输出" {
 async test "bash 超时：保留已经产生的输出" {
   // 超时给足余量（重负载下 spawn + 管道建立可能吃掉几百毫秒），
   // 要测的是「超时后部分输出还在」，不是 spawn 速度。
+  // F3：有产出的超时同时保留输出文件（目录里多一个文件）—— Unix 文案
+  // 承诺后台任务仍在往它写，删了承诺就不成立。
+  let out_dir = @sys.shell_output_dir() catch {
+    err => abort("shell_output_dir failed: " + err.to_string())
+  }
+  let before = @sys.readdir(out_dir, include_hidden=true) catch { _ => [] }
   let outcome = execute(".", {
     id: "1",
     name: "bash",
@@ -646,6 +717,8 @@ async test "bash 超时：保留已经产生的输出" {
   assert_eq(outcome.is_error, true)
   assert_true(text.contains("began"))
   assert_true(text.contains("timed out"))
+  let after = @sys.readdir(out_dir, include_hidden=true) catch { _ => [] }
+  assert_eq(after.length(), before.length() + 1)
 }
 
 ///|

@@ -1,5 +1,5 @@
 // 工具卡片保留截断标记（P3 配套）—— 纯状态机测试：直接喂 ToolStart /
-// ToolResult / ToolProgress，验帧序列。native-only（pagepage 桥是 native 独有）。
+// ToolResult / ToolProgress，验帧序列。native-only（page 桥是 native 独有）。
 
 ///|
 /// 喂一条 action，拿回全部帧文本的拼接（断言用 contains 就够，不锁字节）。

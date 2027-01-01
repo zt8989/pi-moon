@@ -174,13 +174,13 @@ pub fn builtin_tool_definition(
     "bash" =>
       Some({
         name: "bash",
-        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call. Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use nohup or setsid if they must survive the terminal closing).",
+        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. " + timeout_sentence(shell_default_timeout_seconds) + " Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use nohup or setsid if they must survive the terminal closing).",
         parameters: shell_parameters(shell_default_timeout_seconds~),
       })
     "powershell" =>
       Some({
         name: "powershell",
-        description: "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call. Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use Start-Process if they must outlive the console).",
+        description: "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. " + timeout_sentence(shell_default_timeout_seconds) + " Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use Start-Process if they must outlive the console).",
         parameters: shell_parameters(shell_default_timeout_seconds~),
       })
     "grep" =>
@@ -266,10 +266,32 @@ fn edit_parameters() -> String {
 }
 
 ///|
+/// shell 描述里的超时句：配置为 0（显式关闭默认超时）时不能说
+/// "time out after 0s" —— 如实说没有默认超时。
+fn timeout_sentence(shell_default_timeout_seconds : Int32) -> String {
+  if shell_default_timeout_seconds > 0 {
+    "Commands time out after " +
+    shell_default_timeout_seconds.to_string() +
+    "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call."
+  } else {
+    "Commands have no default timeout (settings.json shell.defaultTimeoutSeconds is 0); pass timeout to limit a call."
+  }
+}
+
+///|
 fn shell_parameters(
   shell_default_timeout_seconds~ : Int32 = default_shell_timeout_seconds,
 ) -> String {
-  "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (default " + shell_default_timeout_seconds.to_string() + "; omit to use the default)\"}},\"required\":[\"command\"]}"
+  let timeout_description = if shell_default_timeout_seconds > 0 {
+    "Timeout in seconds (default " +
+    shell_default_timeout_seconds.to_string() +
+    "; omit to use the default)"
+  } else {
+    "Timeout in seconds (no default limit; the call runs without one if omitted)"
+  }
+  "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"" +
+  timeout_description +
+  "\"}},\"required\":[\"command\"]}"
 }
 
 ///|

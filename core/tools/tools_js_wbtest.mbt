@@ -131,3 +131,45 @@ async test "js bash：echo / exit code / 后台不拖住（文件直写）" {
   )
   assert_true(elapsed < 2500)
 }
+
+///|
+/// F6⑧ / T12 的 js 用例：调用返回后后台写端继续写同一个输出文件（截断
+/// 输出让文件按保留规则留下，标记给出路径）。
+async test "js bash：返回后后台进程继续写同一文件（T12）" {
+  let dir = @sys.tmpdir("pi-moon-js-t12-") catch {
+    err => abort("tmpdir failed: " + err.to_string())
+  }
+  let command = "i=0; while [ $i -le 3000 ]; do echo fill-$i; i=$((i+1)); done; (sleep 1; echo bg-line; echo survived > marker.txt) & echo started"
+  let outcome = try {
+    @async.with_timeout(30000, async fn() {
+      execute(dir, js_bash_call("bash-t12", "{\"command\":\"" + command + "\"}"))
+    })
+  } catch {
+    _ => abort("t12 call timed out")
+  }
+  assert_eq(outcome.is_error, false)
+  let text = @message.contents_text(outcome.content)
+  assert_true(text.contains("started"))
+  assert_false(text.contains("bg-line"))
+  let marker = find_truncation_marker(text)
+  assert_true(marker is Some(_))
+  // 标记里 "full output ...: <path>" 段，取到下一个 ";" 为止。
+  let m = marker.unwrap_or("")
+  let at = m.find("full output").unwrap_or(0)
+  let rest = m[at:].to_owned()
+  let colon = rest.find(": ").unwrap_or(0)
+  let tail = rest[colon + 2:].to_owned()
+  let path = match tail.find(";") {
+    Some(semi) => tail[:semi].to_owned()
+    None => tail
+  }
+  assert_false(path.is_empty())
+  @async.sleep(2500)
+  let file = @sys.read_text_lossy(path) catch {
+    err => abort("output file unreadable: " + err.to_string())
+  }
+  assert_true(file.contains("started"))
+  assert_true(file.contains("bg-line"))
+  assert_true((@sys.exists(dir + "/marker.txt") catch { _ => false }))
+  @sys.remove_file(path) catch { _ => () }
+}

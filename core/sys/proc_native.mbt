@@ -186,7 +186,13 @@ pub async fn TailReader::read_more(
     return b""
   }
   self.offset = self.offset + n.to_int64()
-  Bytes::from_fixedarray(buf, len=n)
+  // read_at 只收 FixedArray；Bytes::from_fixedarray 已弃用，这里手工转一份
+  // （每次 ≤ 64KB，轮询频率 100ms，拷贝代价可忽略）。
+  let out : Array[Byte] = []
+  for i in 0..<n {
+    out.push(buf[i])
+  }
+  Bytes::from_array(out)
 }
 
 ///|

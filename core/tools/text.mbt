@@ -198,12 +198,15 @@ pub(all) struct TruncatedMiddle {
   truncated_by : String
   total_lines : Int32
   total_bytes : Int32
-  /// 被省略的行区间（1-indexed，含两端）；行内切时两条都为 0。
+  /// 被省略的行区间（1-indexed，含两端）；行内切 / 末行部分保留时若同时有
+  /// 整行省略，这里也给区间；没有整行省略时两条都为 0。
   omitted_first_line : Int32
   omitted_last_line : Int32
   omitted_bytes : Int32
   /// 第 1 行单独超头预算 → 头是它的前缀（行内切）。
   in_line_cut : Bool
+  /// 末行单独超尾预算 → 尾是它的后缀（与 truncate_tail 同口径，不是整行）。
+  last_line_partial : Bool
 } derive(Debug)
 
 ///|
@@ -236,6 +239,7 @@ pub fn truncate_middle(
       omitted_last_line: 0,
       omitted_bytes: 0,
       in_line_cut: false,
+      last_line_partial: false,
     }
   }
   let truncated_by = if total_lines > max_lines { "lines" } else { "bytes" }
@@ -273,21 +277,25 @@ pub fn truncate_middle(
   if !in_line_cut {
     head_text = head_parts.join("\n")
   }
-  // 尾：从最后一行起整行累加；最后一行单独超预算 → 取行尾（与 truncate_tail
-  // 同一口径）。
+  // 尾：从最后一行起整行累加；末行单独超预算 → 只取它的后缀（与 truncate_tail
+  // 同一口径）。partial 单独保存、不计入整行数 tail_count —— 缩尾只动整行，
+  // 永不丢掉这个 partial（它就是对旧 truncate_tail「末行超长留行尾」的兼容）。
   let mut tail_parts : Array[String] = []
   let mut tail_used = 0
   let mut tail_count = 0
   let mut tail_text = ""
+  let mut last_line_partial = false
+  let mut last_partial_line = 0
   let mut index = lines.length() - 1
   while index >= 0 && tail_count < tail_lines {
     let line = lines[index]
     let line_bytes = byte_length(line) + (if tail_count > 0 { 1 } else { 0 })
     if tail_count == 0 && line_bytes > tail_bytes {
       let partial = truncate_to_bytes_from_end(line, tail_bytes)
-      tail_parts.push(partial)
+      tail_text = partial
       tail_used = byte_length(partial)
-      tail_count = 1
+      last_line_partial = true
+      last_partial_line = index + 1
       index = index - 1
       break
     }
@@ -299,11 +307,13 @@ pub fn truncate_middle(
     tail_count = tail_count + 1
     index = index - 1
   }
-  tail_parts.rev_in_place()
-  tail_text = tail_parts.join("\n")
+  if !last_line_partial {
+    tail_parts.rev_in_place()
+    tail_text = tail_parts.join("\n")
+  }
   // 至少留一行给省略区间：头尾把行盖满时（纯字节触发 + 行都装得下）缩尾。
-  // 单行输入走的是行内切，不进这条。
-  if !in_line_cut && head_count + tail_count >= total_lines {
+  // 只动整行 tail；行内切 / 末行 partial 不参与，不会被冲掉。
+  if !in_line_cut && !last_line_partial && head_count + tail_count >= total_lines {
     let shrink = head_count + tail_count - (total_lines - 1)
     tail_count = tail_count - shrink
     let kept : Array[String] = []
@@ -316,22 +326,66 @@ pub fn truncate_middle(
     tail_text = kept.join("\n")
     tail_used = byte_length(tail_text)
   }
+  // 整行省略区间：头之后第一条整行省略行，到尾侧第一条未保留整行之前
+  // （末行 partial 时它不算整行保留，区间到 total_lines - 1 为止）。
+  let range_first = head_count + 1
+  let range_last = total_lines - tail_count - (if last_line_partial { 1 } else { 0 })
+  let has_range = range_first <= range_last
   let omitted_bytes = total_bytes - head_used - tail_used
-  let marker = if in_line_cut {
-    let mut text = "[... " + omitted_bytes.to_string() + " bytes omitted inside line 1 of " + total_lines.to_string()
+  let omitted = if omitted_bytes < 0 { 0 } else { omitted_bytes }
+  let path_head = if full_output_path.is_empty() {
+    ""
+  } else {
+    "; full output (up to the moment the command exited; later background output may follow): " + full_output_path
+  }
+  let path_search = if full_output_path.is_empty() {
+    ""
+  } else {
+    "; search: grep -n '<pattern>' " + full_output_path
+  }
+  let marker = if !in_line_cut && !last_line_partial {
+    let mut text = "[... " + (range_last - range_first + 1).to_string() + " lines omitted (" + format_size(omitted) + "), lines " + range_first.to_string() + "-" + range_last.to_string() + " of " + total_lines.to_string()
+    text = text + path_head
     if !full_output_path.is_empty() {
-      text = text + "; full output: " + full_output_path
+      text = text + "; search: grep -n '<pattern>' " + full_output_path
+      text = text + "; view: sed -n '" + range_first.to_string() + "," + range_last.to_string() + "p' " + full_output_path
+    }
+    text = text + tail_note + "]"
+    text
+  } else if in_line_cut && !has_range {
+    // 纯首行行内切（没有整行同时被省略）：维持原措辞，补 grep 入口。
+    let mut text = "[... " + omitted.to_string() + " bytes omitted inside line 1 of " + total_lines.to_string()
+    text = text + path_head + path_search + tail_note + "]"
+    text
+  } else if last_line_partial && !has_range && !in_line_cut {
+    // 纯末行后缀切：省的是末行的开头。
+    let mut text = "[... " + omitted.to_string() + " bytes omitted inside line " + total_lines.to_string() + " of " + total_lines.to_string()
+    text = text + path_head + path_search
+    if !full_output_path.is_empty() {
+      text = text + "; view: sed -n '" + total_lines.to_string() + "p' " + full_output_path
     }
     text = text + tail_note + "]"
     text
   } else {
-    let first = head_count + 1
-    let last = total_lines - tail_count
-    let mut text = "[... " + (last - first + 1).to_string() + " lines omitted (" + format_size(if omitted_bytes < 0 { 0 } else { omitted_bytes }) + "), lines " + first.to_string() + "-" + last.to_string() + " of " + total_lines.to_string()
-    if !full_output_path.is_empty() {
-      text = text + "; full output (up to the moment the command exited; later background output may follow): " + full_output_path
+    // 行内切 / 末行 partial 与整行省略并存：两种省略都说实话，sed 取整行区间。
+    let mut text = if in_line_cut {
+      "[... " + omitted.to_string() + " bytes omitted inside line 1"
+    } else {
+      "[... " + omitted.to_string() + " bytes omitted"
+    }
+    if has_range {
+      text = text + ", lines " + range_first.to_string() + "-" + range_last.to_string() + " of " + total_lines.to_string()
+      if last_line_partial {
+        text = text + " and the start of line " + total_lines.to_string()
+      }
+      text = text + " omitted"
+    } else if last_line_partial {
+      text = text + " and the start of line " + total_lines.to_string() + " omitted"
+    }
+    text = text + ";" + (if path_head.is_empty() { "" } else { path_head[1:].to_owned() })
+    if !full_output_path.is_empty() && has_range {
       text = text + "; search: grep -n '<pattern>' " + full_output_path
-      text = text + "; view: sed -n '" + first.to_string() + "," + last.to_string() + "p' " + full_output_path
+      text = text + "; view: sed -n '" + range_first.to_string() + "," + range_last.to_string() + "p' " + full_output_path
     }
     text = text + tail_note + "]"
     text
@@ -343,10 +397,11 @@ pub fn truncate_middle(
     truncated_by,
     total_lines,
     total_bytes,
-    omitted_first_line: if in_line_cut { 0 } else { head_count + 1 },
-    omitted_last_line: if in_line_cut { 0 } else { total_lines - tail_count },
-    omitted_bytes: if omitted_bytes < 0 { 0 } else { omitted_bytes },
+    omitted_first_line: if has_range { range_first } else { 0 },
+    omitted_last_line: if has_range { range_last } else { 0 },
+    omitted_bytes: omitted,
     in_line_cut,
+    last_line_partial,
   }
 }
 

@@ -109,6 +109,7 @@ pub(all) struct TruncatedMiddle {
   omitted_last_line : Int32
   omitted_bytes : Int32
   in_line_cut : Bool
+  last_line_partial : Bool
 }
 
 #derive(@debug.Debug)
