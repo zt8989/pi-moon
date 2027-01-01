@@ -59,5 +59,8 @@ options(
     "r6m2_web_wbtest.mbt": [ "native" ],
     // session 子命令的 CLI 白盒测试（与 session_wbtest 同口径：native）。
     "session_cli_wbtest.mbt": [ "native" ],
+    // per-turn 自主收尾（unattended）的桥侧接线测试：复用 webpage_wbtest 的
+    // helper（native-only，同 r6m2 的规限）。
+    "webpage_unattended_wbtest.mbt": [ "native" ],
   },
 )

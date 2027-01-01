@@ -753,20 +753,20 @@ async test "bash：should_abort 中途查到真值，进程被杀、快速返回
 }
 
 ///|
-test "M-C：prompt guideline 交代会话自改的接法（PI_MOON_SESSION / PI_MOON_BIN）" {
+test "M-C/T16：指引只剩两行，细节用法不再进 prompt" {
   let bash = prompt_guidelines("bash").join("\n")
+  // 预算：两行指引合计 ≤ 400 字符（固定开销对账的口径）。
+  assert_true(bash.length() <= 400)
   assert_true(bash.contains("PI_MOON_SESSION"))
   assert_true(bash.contains("PI_MOON_BIN"))
-  assert_true(bash.contains("session get"))
-  assert_true(bash.contains("session patch"))
-  assert_true(bash.contains("written"))
-  // 措辞锁定：会话文件不说成 trace JSONL（trace 层级已消失）。
+  assert_true(bash.contains("session"))
+  // 细节用法只活在技能全文里，prompt 不再重复（措辞锁定：不说 trace JSONL；
+  // jsonpath 子集语法与 patch 形状不进 prompt —— 只留 --jsonpath 这个词的指引）。
+  assert_false(bash.contains("[?(@."))
+  assert_false(bash.contains("insert_after"))
+  assert_false(bash.contains("written:true"))
   assert_false(bash.contains("trace JSONL"))
-  assert_true(bash.contains("session file"))
   let pwsh = prompt_guidelines("powershell").join("\n")
   assert_true(pwsh.contains("PI_MOON_SESSION"))
-  assert_true(pwsh.contains("PI_MOON_BIN"))
-  // 功能③：guideline 不再教显式传 --session —— 省略时读 PI_MOON_SESSION。
-  assert_false(bash.contains("--session \"$PI_MOON_SESSION\""))
-  assert_false(pwsh.contains("--session $env:PI_MOON_SESSION"))
+  assert_true(pwsh.contains("session"))
 }

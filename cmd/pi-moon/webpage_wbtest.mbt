@@ -709,8 +709,9 @@ fn web_test_model_spec() -> @action.ModelSpec {
 /// 测试用工厂：新 Agent 用慢 effect 表，装载段固定。observer 不在这里设。
 fn web_test_factory(delay_ms : Int) -> WebAgentFactory {
   {
-    create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
+    create: async fn(session_id, restore, abort, unattended, session_path) -> @runtime.Agent {
       let _ = abort
+      let _ = unattended
       let _ = session_path
       let agent = @runtime.Agent::new(
         @state.create_initial_state(
@@ -776,13 +777,15 @@ async fn web_test_zero(
   }
   // 与条目持同一个 abort Ref（评审 F1 的布线口径）。
   let abort = @ref.Ref(false)
-  let agent = (shared.factory.create)(session_id, None, abort, "")
+  let unattended = @ref.Ref(false)
+  let agent = (shared.factory.create)(session_id, None, abort, unattended, "")
   let entry : KernelSession = {
     page_id: @ref.Ref(""),
     paths,
     writer: @ref.Ref(writer),
     agent,
     abort,
+    unattended,
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     readers: @ref.Ref([]),
@@ -1160,9 +1163,9 @@ async test "webpage/绑定：--no-session 照样绑定" {
 async test "webpage/F1：0 号条目的 abort Ref 与工厂收到的是同一个" {
   @async.with_task_group(group => {
     let marker : WebAgentFactory = {
-      create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
+      create: async fn(session_id, restore, abort, unattended, session_path) -> @runtime.Agent {
         abort.val = true
-        (web_test_factory(5).create)(session_id, restore, abort, session_path)
+        (web_test_factory(5).create)(session_id, restore, abort, unattended, session_path)
       },
     }
     let shared = { ..web_test_shared(None, group), factory: marker, }
@@ -1358,8 +1361,9 @@ fn web_test_silent_effect_table(silent_ms : Int, delay_ms : Int) -> @runtime.Eff
 /// 测试工厂（带静默段）：同 web_test_factory，effect 表换 web_test_silent_effect_table。
 fn web_test_silent_factory(silent_ms : Int, delay_ms : Int) -> WebAgentFactory {
   {
-    create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
+    create: async fn(session_id, restore, abort, unattended, session_path) -> @runtime.Agent {
       let _ = abort
+      let _ = unattended
       let _ = session_path
       let agent = @runtime.Agent::new(
         @state.create_initial_state(
@@ -1647,8 +1651,9 @@ async test "webpage/桥：心跳写失败上抛摘读者，回合照跑" {
 /// LlmStarted 把陈旧 error_text 清掉（issue #80 顺手修的验证面）。
 fn web_test_retry_factory() -> WebAgentFactory {
   {
-    create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
+    create: async fn(session_id, restore, abort, unattended, session_path) -> @runtime.Agent {
       let _ = abort
+      let _ = unattended
       let _ = session_path
       let failed_once = @ref.Ref(false)
       let table : @runtime.EffectTable = {

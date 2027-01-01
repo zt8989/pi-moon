@@ -366,3 +366,67 @@ async test "R5-m6：skills 判重按 realpath —— ./ / 符号链接 / 相对 
   @fs.rmdir(skills_root() + "/m6-cwd", recursive=true) catch { _ => () }
   @fs.rmdir(skills_root() + "/m6-link", recursive=true) catch { _ => () }
 }
+
+///|
+/// T16（技能侧）+ T20：内置 session 技能 —— 全文含细节关键词，清单照常
+/// 列出；首启物化（首写 / 已存在不覆盖 / 写失败只记诊断）。
+async test "T16/T20：builtin session 技能全文与物化" {
+  // 全文含被 prompt 瘦身挪出来的细节关键词（模型被指过去真有东西可读）。
+  assert_true(builtin_session_skill.contains("insert_after"))
+  assert_true(builtin_session_skill.contains("jsonpath"))
+  assert_true(builtin_session_skill.contains("written:true"))
+  assert_true(builtin_session_skill.contains("name: session"))
+  assert_true(builtin_session_skill.contains("$env:PI_MOON_BIN"))
+  assert_true(builtin_session_skill.contains("session get"))
+  assert_true(builtin_session_skill.contains("session patch"))
+  // frontmatter 可被装载器解析：名字是 session。
+  let home = make_dir("builtin-home")
+  @fs.mkdir(home + "/skills/session", recursive=true) catch { _ => () }
+  @sys.write_text(home + "/skills/session/SKILL.md", builtin_session_skill) catch {
+    err => abort("write failed: " + err.to_string())
+  }
+  let registry = load_skill_registry(make_dir("builtin-cwd"), home, home_dir="")
+  let mut listed = false
+  for skill in registry.skills {
+    if skill.name == "session" {
+      listed = true
+    }
+  }
+  assert_true(listed)
+  // 清单渲染列出它（read 缺席时指到 bash）。
+  let prompt = render_skills_prompt(registry.skills, "bash")
+  assert_true(prompt.contains("<name>session</name>"))
+  assert_true(prompt.contains("/skills/session/SKILL.md"))
+  // T20：首启物化 —— 首次写入（先清掉上一轮残留，_build 不保证干净）。
+  let agent = make_dir("builtin-mat-agent")
+  @fs.rmdir(agent, recursive=true) catch {
+    _ => ()
+  }
+  @fs.mkdir(agent, recursive=true) catch {
+    _ => ()
+  }
+  let fresh : Array[String] = []
+  ensure_builtin_skills(agent, fresh)
+  assert_eq(fresh.length(), 0)
+  let written = @sys.read_text_lossy(agent + "/skills/session/SKILL.md") catch {
+    err => abort("materialized skill missing: " + err.to_string())
+  }
+  assert_eq(written, builtin_session_skill)
+  // 已存在不覆盖（用户改过的留存）。
+  @sys.write_text(agent + "/skills/session/SKILL.md", "---\ndescription: mine\n---\n自定义\n") catch {
+    err => abort("rewrite failed: " + err.to_string())
+  }
+  let again : Array[String] = []
+  ensure_builtin_skills(agent, again)
+  assert_eq(again.length(), 0)
+  let kept = @sys.read_text_lossy(agent + "/skills/session/SKILL.md") catch {
+    err => abort("skill missing: " + err.to_string())
+  }
+  assert_true(kept.contains("自定义"))
+  // 写失败只记诊断（agent_dir 落在一个文件下面，目录建不出来）。
+  let blocked = make_dir("builtin-blocked")
+  @sys.write_text(blocked + "/file", "x") catch { _ => () }
+  let failing : Array[String] = []
+  ensure_builtin_skills(blocked + "/file", failing)
+  assert_eq(failing.length(), 1)
+}
