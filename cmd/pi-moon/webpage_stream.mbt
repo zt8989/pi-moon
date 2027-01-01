@@ -412,7 +412,7 @@ async fn bridge_action(self : Bridge, action : @action.AgentAction) -> Bool rais
     @action.LlmStarted => {
       // 新一次尝试开始：上一次可重试失败已被内核消化（重试不开新容器），
       // 不清掉的话重试成功后收尾仍带陈旧 error 帧，完整回复会被页面标红。
-      // 最终仍失败会由 LlmGiveup 再置回。
+      // 最终仍失败会由末次 LlmFailed / LlmGiveup 再置回（生产不发 LlmGiveup）。
       self.error_text = None
       false
     }
