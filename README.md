@@ -153,7 +153,9 @@ UTF-16，不需要），VT 输出开关也是空操作（libuv 已经打开）�
 `readSync(0)`。
 
 `pi-moon` 的 **stdout 只有模型回答**（流式逐字），banner / 轨迹 / tokens 全在 stderr，
-所以 `pi-moon -p ... > answer.txt` 拿到的是干净的回答。
+所以 `pi-moon -p ... > answer.txt` 拿到的是干净的回答。stderr 末行是两行：行 1 是
+**会话累计**（含恢复历史，`in` 不含缓存、缓存单独 `(+N cache)`），行 2 缩进是本次 /
+末步明细；token 口径表见 [docs/provider.md](docs/provider.md)。
 
 工具链：始终跟随 moon 最新版（不钉版本；当前 0.1.20261218 验证通过，依赖也
 全部取最新，见 `moon.mod`）。native 是默认后端（`preferred_target = "native"`），
