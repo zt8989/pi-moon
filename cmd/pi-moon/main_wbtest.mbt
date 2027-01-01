@@ -319,3 +319,22 @@ test "format_report：零调用（T-C5）" {
   assert_false(text.contains("本次"))
   assert_false(text.contains("cost:"))
 }
+
+///|
+/// T26（内核侧）：provider_hooks 的 unattended 谓词 —— 默认恒假（既有调用
+/// 方零侵入），显式传入的谓词原样生效。Web 工厂闭包读条目 Ref 的接线在
+/// 4b（webpage_unattended_wbtest）里验。
+test "provider_hooks：unattended 默认恒假，传入的谓词生效" {
+  let abort : @ref.Ref[Bool] = @ref.Ref(false)
+  let default_hooks = provider_hooks(abort, false, false, false)
+  assert_eq((default_hooks.unattended)(), false)
+  let unattended_hooks = provider_hooks(
+    abort,
+    false,
+    false,
+    false,
+    unattended=fn() { true },
+  )
+  assert_eq((unattended_hooks.unattended)(), true)
+  assert_eq((unattended_hooks.unattended)(), true)
+}

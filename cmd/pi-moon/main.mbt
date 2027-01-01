@@ -610,6 +610,7 @@ fn provider_hooks(
   web_mode : Bool,
   show_thinking : Bool,
   show_tool_progress : Bool,
+  unattended~ : () -> Bool = fn() { false },
 ) -> @provider.ProviderHooks {
   {
     on_content: async fn(text) {
@@ -642,6 +643,7 @@ fn provider_hooks(
     should_abort: fn() {
       abort.val
     },
+    unattended,
     on_tick: async fn(_dispatch) { () },
   }
 }
@@ -1349,10 +1351,18 @@ async fn run(args : CliArgs) -> Unit {
   }
   // Web 模式（交互）的中断标志：headless 钩子用（恒假；/api/abort 的定向中断
   // 走各条目自己的标志，见 provider_hooks / 工厂）。headless（-p / 管道）下
-  // 终端中断就是杀进程，不需要软中断。
+  // 终端中断就是杀进程，不需要软中断。headless 是纯自主执行（没人看会话），
+  // unattended 恒真 —— 每个请求尾部都带自主收尾 note；Web 模式的这组钩子只
+  // 是占位（真正的条目钩子经工厂另造）。
   let web_abort : @ref.Ref[Bool] = @ref.Ref(false)
   let web_mode = args.interactive
-  let hooks = provider_hooks(web_abort, web_mode, args.show_thinking, args.show_tool_progress)
+  let hooks = provider_hooks(
+    web_abort,
+    web_mode,
+    args.show_thinking,
+    args.show_tool_progress,
+    unattended=fn() { true },
+  )
   // 恢复装载段（两模式共用）：headless 直接 send；Web 模式经工厂装进各条目。
   let restore_data : @action.SessionRestoredData? = match loaded {
     Some(loaded) =>

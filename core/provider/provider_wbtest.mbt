@@ -3799,3 +3799,124 @@ test "T18：shell.defaultTimeoutSeconds 解析 —— 合法收、非法回落�
   assert_eq(shell_setting_of("{}"), (300, 0))
   assert_eq(shell_setting_of("{\"shell\":[1,2]}"), (300, 0))
 }
+
+///|
+fn map_str(obj : Map[String, Json], key : String) -> String {
+  match obj.get(key) {
+    Some(String(text)) => text
+    _ => abort("field is not a string: " + key)
+  }
+}
+
+///|
+/// T23：unattended note 只出现在请求尾部 —— OpenAI-compat 最后一条是
+/// system note；Anthropic system 数组末块是 note；默认（假）请求体逐字节
+/// 不变；state.messages 与摘要请求都不含 note。
+async test "T23：hooks.unattended 真时请求尾部附 system note，假时逐字节不变" {
+  // OpenAI-compat：本地 server 抓请求体，回 500 让流收场（抓到即达意）。
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let captured : @ref.Ref[String] = @ref.Ref("")
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| async fn() {
+      server.run_forever(allow_failure=true) <| ((_request, body, conn) => {
+        let bytes = body.read_all().binary() catch { _ => b"" }
+        captured.val = @utf8.decode_lossy(bytes)
+        conn.send_response(500, "Err", extra_headers={
+          "Content-Type": "application/json",
+        })
+        conn.write_string("{\"error\":{\"message\":\"captured\"}}")
+        conn.end_response() catch { _ => () }
+      })
+    }
+    group.add_defer(() => server.close())
+    let resolved = test_resolved("off")
+    let resolved : ResolvedProvider = {
+      ..resolved,
+      base_url: "http://127.0.0.1:\{server.addr.port()}",
+    }
+    let state = anthropic_state(system_prompt="SYS", tools=[])
+    // 真：最后一条 message 是 system note。
+    let hooks : ProviderHooks = {
+      ..noop_hooks(),
+      unattended: fn() { true },
+    }
+    stream_completion(resolved, state, ChatOptions::defaults(), hooks, {
+      emit: fn(_action) { () }
+    })
+    let body = body_object(@json.parse(captured.val) catch {
+      _ => abort("captured body is not JSON")
+    })
+    let messages = match body.get("messages") {
+      Some(Array(items)) => items
+      _ => abort("messages missing")
+    }
+    assert_true(messages.length() >= 2)
+    let last = match messages[messages.length() - 1] {
+      Object(obj) => obj
+      _ => abort("last message is not an object")
+    }
+    assert_eq(map_str(last, "role"), "system")
+    assert_eq(map_str(last, "content"), unattended_note)
+    // note 不在 state.messages 里：不带 note 的纯函数体不含它，且 state 原样。
+    let plain = build_request_body(resolved, state, ChatOptions::defaults(), true)
+    assert_false(plain.stringify().contains("running unattended"))
+    // head 逐字节不变、消息历史不被插入 note（机制只在请求组装时注入；
+    // stream_completion 不改 state —— 两次调用后消息数不变）。
+    assert_eq(state.prompt.system_prompt, "SYS")
+    assert_eq(state.messages.length(), 1)
+    // 假：请求体与「不带参数」的纯函数体逐字节相同（机制默认零侵入）。
+    captured.val = ""
+    stream_completion(resolved, state, ChatOptions::defaults(), noop_hooks(), {
+      emit: fn(_action) { () }
+    })
+    assert_eq(captured.val, plain.stringify())
+    // 摘要请求永远不带 note。
+    assert_false(
+      build_summary_request_body(resolved, "SUM-SYS", state.messages, 640).stringify().contains(
+        "running unattended",
+      ),
+    )
+  }
+}
+
+///|
+test "T23b：Anthropic 路径 —— note 是 system 数组末块，摘要不带" {
+  let resolved = anthropic_resolved(thinking_level="off")
+  let state = anthropic_state(system_prompt="SYS", tools=[])
+  let body = build_anthropic_request_body(
+    resolved,
+    state,
+    ChatOptions::defaults(),
+    true,
+    system_note=unattended_note,
+  )
+  let system = match body_object(body).get("system") {
+    Some(Array(blocks)) => blocks
+    Some(_) => abort("anthropic system should be an array when note appended")
+    None => abort("system missing")
+  }
+  assert_true(system.length() >= 2)
+  let last = match system[system.length() - 1] {
+    Object(obj) => obj
+    _ => abort("last system block is not an object")
+  }
+  assert_eq(map_str(last, "type"), "text")
+  assert_eq(map_str(last, "text"), unattended_note)
+  // 默认（不带 note）：system 是单块字符串（字节不变路径）。
+  let plain = build_anthropic_request_body(
+    resolved,
+    state,
+    ChatOptions::defaults(),
+    true,
+  )
+  match body_object(plain).get("system") {
+    Some(String(text)) => assert_eq(text, "SYS")
+    _ => abort("plain anthropic system should stay a single string")
+  }
+  // 摘要请求体不带 note。
+  assert_false(
+    build_anthropic_summary_request_body(resolved, "SUM-SYS", state.messages, 640).stringify().contains(
+      "running unattended",
+    ),
+  )
+}
