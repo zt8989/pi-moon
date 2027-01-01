@@ -344,6 +344,8 @@ fn web_test_model(id : String, window : Int32) -> @provider.PiModelInfo {
     thinking_level_map: Map([]),
     cost_input: 0.0,
     cost_output: 0.0,
+    cost_cache_read: 0.0,
+    cost_cache_write: 0.0,
     compat: {
       thinking_format: "",
       max_tokens_field: "max_tokens",
@@ -745,6 +747,7 @@ fn web_test_shared(
       messages: [],
       trace: @trace.create_trace_tree("web-test-seed"),
       persisted_seq: 0,
+      usage: @message.zero_usage,
     },
     factory: web_test_factory(5),
     compaction_enabled: false,

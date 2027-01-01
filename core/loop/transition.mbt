@@ -781,13 +781,13 @@ pub fn transition(
           },
         )
       }
-      let cost = match part.usage {
-        Some(usage) => usage.cost_total
-        None => 0.0
-      }
-      let usage = match part.usage {
+      let usage = match part.usage { // 末步：缺省保留上一次
         Some(usage) => Some(usage)
         None => with_step.usage
+      }
+      let session_usage = match part.usage { // 累计：有账就加（aborted 也算，token 已计费）
+        Some(usage) => @message.add_usage(with_step.session_usage, usage)
+        None => with_step.session_usage
       }
       let error = if aborted {
         None
@@ -822,7 +822,7 @@ pub fn transition(
         thinking_text: "",
         turns: with_step.turns + 1,
         usage,
-        total_cost: with_step.total_cost + cost,
+        session_usage,
         pending_tool_calls: if aborted {
           []
         } else {
@@ -1293,6 +1293,9 @@ pub fn transition(
         trace_begun: true,
         compact_settings: state.compact_settings,
         persisted_seq: data.persisted_seq,
+        // 会话累计从文件带回（含被 compact 吞掉的历史 + 每次摘要调用）；
+        // usage（末步）保持 None —— 本进程还没调过模型。
+        session_usage: data.usage,
         total_steps: @trace.trace_stats(data.trace).steps,
         // 界面保留「在哪一页 / 折叠没折叠」，但滚动与面板归零：
         // 刚换了一份对话，旧的视口位置没有意义。
@@ -1431,9 +1434,13 @@ pub fn transition(
           )
         None => ()
       }
-      let (usage, cost) = match data.usage {
-        Some(usage) => (Some(usage), usage.cost_total)
-        None => (state.usage, 0.0)
+      let usage = match data.usage { // 末步 = 摘要那次（与现状一致）
+        Some(usage) => Some(usage)
+        None => state.usage
+      }
+      let session_usage = match data.usage {
+        Some(usage) => @message.add_usage(state.session_usage, usage)
+        None => state.session_usage
       }
       {
         ..state,
@@ -1445,12 +1452,13 @@ pub fn transition(
         open_compact_node_id: None,
         messages: data.messages,
         usage,
-        total_cost: state.total_cost + cost,
+        session_usage,
         last_compaction: Some({
           reason,
           summarized_count: data.summarized_count,
           kept_count: data.kept_count,
           tokens_before: data.tokens_before,
+          usage: data.usage,
         }),
         // 只有真的换过历史才推进 epoch：落盘器据此写一条 `compact` 记录。
         compaction_epoch: if nothing {

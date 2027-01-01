@@ -134,6 +134,9 @@ pub(all) struct SessionRestoredData {
   messages : Array[@message.Message]
   trace : @trace.TraceTree
   persisted_seq : Int32
+  /// 会话文件里全部 LLM 调用的累计（回放算出；web 预算回收用活 state 快照）。
+  /// SessionRestored 用它填 `session_usage`。
+  usage : @message.Usage
 } derive(Eq, Debug)
 
 ///|

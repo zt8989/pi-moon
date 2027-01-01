@@ -58,7 +58,7 @@ pub(all) struct AgentState {
   last_compaction : CompactionRecord?
   compaction_epoch : Int32
   usage : @message.Usage?
-  total_cost : Double
+  session_usage : @message.Usage
   error : String?
   error_node_id : String?
   error_kind : @common.LlmErrorKind?
@@ -92,6 +92,7 @@ pub(all) struct CompactionRecord {
   summarized_count : Int32
   kept_count : Int32
   tokens_before : Int32
+  usage : @message.Usage?
 }
 
 #derive(Eq, @debug.Debug)

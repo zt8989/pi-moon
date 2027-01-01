@@ -207,6 +207,8 @@ fn test_resolved(thinking_level : String) -> ResolvedProvider {
       thinking_level_map: levels,
       cost_input: 1.0,
       cost_output: 2.0,
+      cost_cache_read: 1.0,
+      cost_cache_write: 1.0,
       compat: {
         thinking_format: "deepseek",
         max_tokens_field: "max_tokens",
@@ -410,7 +412,7 @@ test "SSE：文本 + 思考 + 工具分片 + usage + [DONE]" {
     "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}", "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}",
     "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}", "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"pa\"}}]}}]}",
     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a\\\"}\"}}]}}]}",
-    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}",
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}",
     "data: [DONE]",
   ]
   let accumulator = StreamAccumulator::new()
@@ -435,7 +437,10 @@ test "SSE：文本 + 思考 + 工具分片 + usage + [DONE]" {
   }
   match part.usage {
     Some(usage) => {
-      assert_eq(usage.input_tokens, 10)
+      // input = max(0, prompt 10 − cached 4) = 6；缓存单独一栏。
+      assert_eq(usage.input_tokens, 6)
+      assert_eq(usage.cache_read_tokens, 4)
+      assert_eq(usage.cache_creation_tokens, 0)
       assert_eq(usage.output_tokens, 5)
       assert_eq(usage.total_tokens, 15)
     }
@@ -483,22 +488,24 @@ test "事件：ToolStart / ToolDelta 分片累积成完整工具调用" {
 ///|
 test "事件：usage 非零合并（start 记初值、delta 记终值）" {
   let accumulator = StreamAccumulator::new()
-  // message_start：prompt 有值、completion 还是 0。
-  let _ = accumulator.apply_event(Usage(TokenUsage::new(274, 0, 0)))
-  // message_delta：终值覆盖；缺失维度（这里 prompt 0）保留初值。
-  let _ = accumulator.apply_event(Usage(TokenUsage::new(0, 37, 9)))
+  // message_start：input / cache 有值、output 还是 0。
+  let _ = accumulator.apply_event(
+    Usage(TokenUsage::new(274, 0, 0, 0, 0)),
+  )
+  // message_delta：终值覆盖；缺失维度（这里 input 0）保留初值。
+  let _ = accumulator.apply_event(Usage(TokenUsage::new(0, 0, 0, 37, 9)))
   match accumulator.usage {
     Some(usage) => {
-      assert_eq(usage.prompt_tokens, 274)
-      assert_eq(usage.completion_tokens, 37)
+      assert_eq(usage.input_tokens, 274)
+      assert_eq(usage.output_tokens, 37)
       assert_eq(usage.reasoning_tokens, 9)
     }
     None => abort("usage missing")
   }
   // 全零的 usage 不覆盖已有值。
-  let _ = accumulator.apply_event(Usage(TokenUsage::new(0, 0, 0)))
+  let _ = accumulator.apply_event(Usage(TokenUsage::new(0, 0, 0, 0, 0)))
   match accumulator.usage {
-    Some(usage) => assert_eq(usage.completion_tokens, 37)
+    Some(usage) => assert_eq(usage.output_tokens, 37)
     None => abort("usage missing")
   }
 }
@@ -511,6 +518,140 @@ test "事件：Error 事件透传成 DeltaError" {
   // 文本累积不受影响；openai 解码路径不产 Error。
   let _ = accumulator.apply_line("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}")
   assert_eq(accumulator.text(), "hi")
+}
+
+// ─── usage 解析与计价（#77） ───
+
+///|
+/// T-P1（R4 红测试）：OpenAI 官方形态 —— usage 在独立 choices:[] 帧上、
+/// finish chunk 不带 usage。修前 `apply_usage` 自己解析不含 details，独立
+/// 帧经 `parse_sse_line` 走 `parse_usage`，两份实现漂移会把 reasoning 冲掉；
+/// 修后两处共用同一份 `parse_usage`。
+test "usage：独立 choices:[] 帧带 reasoning_tokens（R4 回归）" {
+  let accumulator = StreamAccumulator::new()
+  let _ = accumulator.apply_line(
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+  )
+  let _ = accumulator.apply_line(
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}",
+  )
+  match accumulator.usage {
+    Some(usage) => {
+      assert_eq(usage.input_tokens, 10)
+      assert_eq(usage.output_tokens, 5)
+      // 修前为 0：两份解析漂移的产物。
+      assert_eq(usage.reasoning_tokens, 2)
+    }
+    None => abort("usage missing")
+  }
+}
+
+///|
+/// T-P2：缓存分口径 + cost 四项公式（价 0.15 / 0.5 / cacheRead 0.03）。
+test "usage：openai 缓存从 prompt 里减出来，cost 按 cacheRead 单价" {
+  let accumulator = StreamAccumulator::new()
+  let _ = accumulator.apply_line(
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7400,\"completion_tokens\":23,\"prompt_tokens_details\":{\"cached_tokens\":7296}}}",
+  )
+  let resolved = test_resolved("off")
+  let model : PiModelInfo = {
+    ..resolved.model,
+    cost_input: 0.15,
+    cost_output: 0.5,
+    cost_cache_read: 0.03,
+  }
+  let part = accumulator.to_assistant_part(model)
+  match part.usage {
+    Some(usage) => {
+      // input = 7400 − 7296 = 104；total = 104 + 7296 + 0 + 23 = 7423。
+      assert_eq(usage.input_tokens, 104)
+      assert_eq(usage.cache_read_tokens, 7296)
+      assert_eq(usage.cache_creation_tokens, 0)
+      assert_eq(usage.output_tokens, 23)
+      assert_eq(usage.total_tokens, 7423)
+      // cost = (104×0.15 + 7296×0.03 + 23×0.5) / 1e6。
+      assert_eq(
+        usage.cost_total,
+        (104.0 * 0.15 + 7296.0 * 0.03 + 23.0 * 0.5) / 1000000.0,
+      )
+    }
+    None => abort("usage missing")
+  }
+}
+
+///|
+/// T-P3：DeepSeek 形态 —— `prompt_cache_hit_tokens` 顶层键、
+/// `prompt_tokens_details.cache_write_tokens` 写入栏。
+test "usage：DeepSeek prompt_cache_hit_tokens + cache_write_tokens" {
+  let accumulator = StreamAccumulator::new()
+  let _ = accumulator.apply_line(
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_cache_hit_tokens\":60,\"prompt_tokens_details\":{\"cache_write_tokens\":50},\"completion_tokens\":7}}",
+  )
+  match accumulator.usage {
+    Some(usage) => {
+      // input = max(0, 100 − 60 − 50) = 0（被减穿了夹到 0）。
+      assert_eq(usage.input_tokens, 0)
+      assert_eq(usage.cache_read_tokens, 60)
+      assert_eq(usage.cache_creation_tokens, 50)
+      assert_eq(usage.output_tokens, 7)
+    }
+    None => abort("usage missing")
+  }
+}
+
+///|
+/// T-P3b：优先级 —— details 里显式 0 也算「存在」，胜过顶层非零键（pi 同语义）。
+test "usage：cached_tokens 显式 0 胜过顶层 prompt_cache_hit_tokens" {
+  let accumulator = StreamAccumulator::new()
+  let _ = accumulator.apply_line(
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_cache_hit_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens\":7}}",
+  )
+  match accumulator.usage {
+    Some(usage) => {
+      assert_eq(usage.cache_read_tokens, 0)
+      // input 不减（cache_read 0）。
+      assert_eq(usage.input_tokens, 100)
+    }
+    None => abort("usage missing")
+  }
+  // 无 details 时顶层键按优先级兜底。
+  let fallback = StreamAccumulator::new()
+  let _ = fallback.apply_line(
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_cache_hit_tokens\":7,\"completion_tokens\":7}}",
+  )
+  match fallback.usage {
+    Some(usage) => {
+      assert_eq(usage.cache_read_tokens, 7)
+      assert_eq(usage.input_tokens, 93)
+    }
+    None => abort("usage missing")
+  }
+}
+
+///|
+/// T-P7：价目缺省 —— cacheRead / cacheWrite 键缺失 = input 全价；显式 0 =
+/// 免费；synthetic_model 四个价全 0。
+test "价目：cacheRead/cacheWrite 缺键按全价，显式 0 免费，synthetic 全 0" {
+  let config = test_config(
+    "{\"providers\":{\"demo\":{\"baseUrl\":\"http://gw/v1\",\"models\":[\n      {\"id\":\"a\",\"cost\":{\"input\":0.3,\"output\":1.2}},\n      {\"id\":\"b\",\"cost\":{\"input\":0.3,\"output\":1.2,\"cacheRead\":0.03,\"cacheWrite\":0}},\n      {\"id\":\"c\",\"cost\":{\"input\":0.3,\"output\":1.2,\"cacheWrite\":0.5}}\n    ]}}}",
+    "{}", "{}",
+  )
+  let models = config.providers[0].models
+  // 缺两键：都回落 input 全价。
+  assert_eq(models[0].cost_cache_read, 0.3)
+  assert_eq(models[0].cost_cache_write, 0.3)
+  // 显式 0 = 免费（键存在按值）。
+  assert_eq(models[1].cost_cache_read, 0.03)
+  assert_eq(models[1].cost_cache_write, 0.0)
+  // 只写 cacheWrite：cacheRead 仍回落全价，cacheWrite 按值。
+  assert_eq(models[2].cost_cache_read, 0.3)
+  assert_eq(models[2].cost_cache_write, 0.5)
+  // synthetic_model（目录里没有的模型）：四个价全 0 —— 不假装知道价格。
+  let resolved = config.resolve(provider="demo", model="not-in-catalog")
+  assert_eq(resolved.model.cost_input, 0.0)
+  assert_eq(resolved.model.cost_output, 0.0)
+  assert_eq(resolved.model.cost_cache_read, 0.0)
+  assert_eq(resolved.model.cost_cache_write, 0.0)
 }
 
 ///|
@@ -1951,6 +2092,8 @@ fn anthropic_resolved(
       thinking_level_map: level_map,
       cost_input: 0.0,
       cost_output: 0.0,
+      cost_cache_read: 0.0,
+      cost_cache_write: 0.0,
       compat: {
         thinking_format: "openai",
         max_tokens_field: "max_tokens",
@@ -2683,11 +2826,11 @@ test "anthropic SSE：完整流回放（网关 p2 帧原文内嵌）" {
   assert_eq(calls[0].id, "call_00_RAy1Ka5YiBcbbObvytIF5639")
   assert_eq(calls[0].name, "bash")
   assert_eq(calls[0].arguments, "{\"command\": \"echo hello\"}")
-  // usage：start 记 input，delta 记 output（终值覆盖）。
+  // usage：start 记 input / cache，delta 记 output（终值覆盖）。
   match accumulator.usage {
     Some(usage) => {
-      assert_eq(usage.prompt_tokens, 274)
-      assert_eq(usage.completion_tokens, 37)
+      assert_eq(usage.input_tokens, 274)
+      assert_eq(usage.output_tokens, 37)
     }
     None => abort("usage missing")
   }
@@ -2778,8 +2921,8 @@ test "anthropic SSE：message_delta.usage 非 null 替换、null 保留 start �
   )
   match accumulator.usage {
     Some(usage) => {
-      assert_eq(usage.prompt_tokens, 3)
-      assert_eq(usage.completion_tokens, 32)
+      assert_eq(usage.input_tokens, 3)
+      assert_eq(usage.output_tokens, 32)
     }
     None => abort("usage missing")
   }
@@ -2794,7 +2937,7 @@ test "anthropic SSE：message_delta.usage 非 null 替换、null 保留 start �
     "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":13,\"output_tokens\":32}}",
   )
   match replaced.usage {
-    Some(usage) => assert_eq(usage.prompt_tokens, 13)
+    Some(usage) => assert_eq(usage.input_tokens, 13)
     None => abort("usage missing")
   }
 }
@@ -2852,7 +2995,7 @@ test "anthropic SSE：截断口径与 openai 一致（有内容即不截断）" 
 }
 
 ///|
-test "anthropic usage 映射：cache 计入 input；thinking_tokens → reasoning；cost 公式" {
+test "anthropic usage 映射：input 不含缓存；thinking_tokens → reasoning；cost 公式" {
   let accumulator = StreamAccumulator::new()
   let _ = accumulator.apply_protocol_line(
     AnthropicMessages,
@@ -2863,21 +3006,32 @@ test "anthropic usage 映射：cache 计入 input；thinking_tokens → reasonin
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":50,\"output_tokens_details\":{\"thinking_tokens\":20}}}",
   )
   let costed = anthropic_resolved(thinking_level="off")
-  let model : PiModelInfo = { ..costed.model, cost_input: 3.0, cost_output: 4.0 }
+  // 价 3 / 4 / cacheRead 1.0 / cacheWrite 2.0（美元 / 百万 token）。
+  let model : PiModelInfo = {
+    ..costed.model,
+    cost_input: 3.0,
+    cost_output: 4.0,
+    cost_cache_read: 1.0,
+    cost_cache_write: 2.0,
+  }
   let part = accumulator.to_assistant_part(model)
   match part.usage {
     Some(usage) => {
-      // input + cache_creation + cache_read 全算进 input。
-      assert_eq(usage.input_tokens, 115)
+      // input 不含缓存，三栏分开。
+      assert_eq(usage.input_tokens, 100)
+      assert_eq(usage.cache_read_tokens, 5)
+      assert_eq(usage.cache_creation_tokens, 10)
       assert_eq(usage.output_tokens, 50)
       assert_eq(usage.total_tokens, 165)
-      // cost = (115*3.0 + 50*4.0) / 1e6。
-      assert_eq(usage.cost_total, (115.0 * 3.0 + 50.0 * 4.0) / 1000000.0)
+      // cost = (100×3.0 + 5×1.0 + 10×2.0 + 50×4.0) / 1e6。
+      assert_eq(
+        usage.cost_total,
+        (100.0 * 3.0 + 5.0 * 1.0 + 10.0 * 2.0 + 50.0 * 4.0) / 1000000.0,
+      )
     }
     None => abort("usage missing")
   }
-  // reasoning 记录 thinking_tokens（usage_of 不透传进 @message.Usage，
-  // reasoning_ratio 可用）。
+  // reasoning 记录 thinking_tokens（reasoning_ratio 可用）。
   match accumulator.usage {
     Some(usage) => assert_eq(usage.reasoning_tokens, 20)
     None => abort("usage missing")

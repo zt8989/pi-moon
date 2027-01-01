@@ -197,7 +197,10 @@ fn encode_usage(usage : @message.Usage?) -> Json {
     Some(usage) =>
       jobj([
         ("input_tokens", jint(usage.input_tokens)),
+        ("cache_read_tokens", jint(usage.cache_read_tokens)),
+        ("cache_creation_tokens", jint(usage.cache_creation_tokens)),
         ("output_tokens", jint(usage.output_tokens)),
+        ("reasoning_tokens", jint(usage.reasoning_tokens)),
         ("total_tokens", jint(usage.total_tokens)),
         ("cost_total", Json::number(usage.cost_total)),
       ])
@@ -212,8 +215,14 @@ fn decode_usage(json : Json) -> @message.Usage? {
     _ => return None
   }
   Some({
+    // 修前落盘的旧文件只有 4 键：三个缓存 / 思考键缺省 0。
     input_tokens: field_int(obj, "input_tokens").unwrap_or(0),
+    cache_read_tokens: field_int(obj, "cache_read_tokens").unwrap_or(0),
+    cache_creation_tokens: field_int(obj, "cache_creation_tokens").unwrap_or(
+      0,
+    ),
     output_tokens: field_int(obj, "output_tokens").unwrap_or(0),
+    reasoning_tokens: field_int(obj, "reasoning_tokens").unwrap_or(0),
     total_tokens: field_int(obj, "total_tokens").unwrap_or(0),
     cost_total: match obj.get("cost_total") {
       Some(Number(value, ..)) => value
@@ -350,12 +359,33 @@ pub fn decode_message(json : Json) -> @message.Message? {
 /// 为什么要单独一种记录：`message` 记录是**增量**的（按条数游标追加），而压缩
 /// 是「整段换掉」—— 增量表达不了。回放时遇到 `compact` 就重置 messages，
 /// 之后的 `message` 记录再从它后面长出来。
-pub fn encode_compaction(messages : Array[@message.Message]) -> Json {
+pub fn encode_compaction(
+  messages : Array[@message.Message],
+  usage : @message.Usage?,
+) -> Json {
   let items : Array[Json] = []
   for message in messages {
     items.push(encode_message(message))
   }
-  jobj([("op", jstr("compact")), ("messages", jarr(items))])
+  jobj([
+    ("op", jstr("compact")),
+    ("messages", jarr(items)),
+    // 摘要那一次调用的用量（修前文件没有）：回放时计进会话累计。
+    ("usage", encode_usage(usage)),
+  ])
+}
+
+///|
+/// `compact` 记录里的摘要调用用量。旧记录没有这个键 → None。
+pub fn compaction_usage(json : Json) -> @message.Usage? {
+  let obj = match json {
+    Object(obj) => obj
+    _ => return None
+  }
+  if field_string_or(obj, "op", "") != "compact" {
+    return None
+  }
+  decode_usage(obj_field(obj, "usage"))
 }
 
 ///|

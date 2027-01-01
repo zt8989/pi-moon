@@ -88,7 +88,10 @@ fn session_state_after_turn() -> @state.AgentState {
         error_message: None,
         usage: Some({
           input_tokens: 10,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
           output_tokens: 5,
+          reasoning_tokens: 0,
           total_tokens: 15,
           cost_total: 0.01,
         }),
@@ -128,7 +131,10 @@ test "消息编解码：四种 role 与全部内容块" {
       error_message: Some("boom"),
       usage: Some({
         input_tokens: 1,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
         output_tokens: 2,
+        reasoning_tokens: 0,
         total_tokens: 3,
         cost_total: 0.5,
       }),
@@ -631,4 +637,196 @@ async test "load_session：规范布局一把装回消息与轨迹（原 trace_p
   @sys.remove_dir(root) catch {
     _ => ()
   }
+}
+
+// ─── 用量累计回放（#77） ───
+
+///|
+/// T-S3：encode/decode_usage 往返含新三键；旧 4 键 JSON 解码缺省 0。
+test "usage 编解码：7 键往返；旧 4 键缺省 0" {
+  let full : @message.Usage = {
+    input_tokens: 104,
+    cache_read_tokens: 7296,
+    cache_creation_tokens: 50,
+    output_tokens: 23,
+    reasoning_tokens: 20,
+    total_tokens: 7473,
+    cost_total: 0.00024598,
+  }
+  let encoded = encode_usage(Some(full)).stringify()
+  let parsed = @json.parse(encoded) catch {
+    _ => abort("encode produced invalid JSON")
+  }
+  assert_eq(decode_usage(parsed), Some(full))
+  // 修前文件的旧 4 键形状：三个新键缺省 0。
+  let old = @json.parse(
+    "{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15,\"cost_total\":0.01}",
+  ) catch {
+    _ => abort("fixture invalid")
+  }
+  assert_eq(
+    decode_usage(old),
+    Some({
+      input_tokens: 10,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 5,
+      reasoning_tokens: 0,
+      total_tokens: 15,
+      cost_total: 0.01,
+    }),
+  )
+  assert_eq(encode_usage(None), Json::null())
+}
+
+///|
+/// 一条带 usage 的 assistant `message` 记录行。
+fn assistant_record(
+  text : String,
+  input : Int,
+  output : Int,
+  total : Int,
+  timestamp : Int,
+) -> String {
+  "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+  text +
+  "\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":{\"input_tokens\":" +
+  input.to_string() +
+  ",\"output_tokens\":" +
+  output.to_string() +
+  ",\"total_tokens\":" +
+  total.to_string() +
+  ",\"cost_total\":0.0},\"timestamp\":" +
+  timestamp.to_string() +
+  "}}"
+}
+
+///|
+/// T-S1：message → compact{kept 尾巴带 usage, usage 摘要调用} → message。
+/// 累计 = 全部 message 记录的 assistant usage + compact.usage；
+/// compact.messages 里的 kept 尾巴不重复计。
+async test "回放累计：message 逐条加 + compact.usage，kept 尾巴不重复计（T-S1）" {
+  let path = session_test_path("usage-replay")
+  remove_file(path)
+  let compact_line = "{\"op\":\"compact\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"摘要\"}],\"timestamp\":10,\"compaction_summary\":true,\"tokens_before\":100},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"kept\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1,\"total_tokens\":11,\"cost_total\":0.0},\"timestamp\":11}],\"usage\":{\"input_tokens\":100,\"cache_read_tokens\":0,\"cache_creation_tokens\":0,\"output_tokens\":20,\"reasoning_tokens\":5,\"total_tokens\":120,\"cost_total\":0.2}}"
+  @fs.write_file(
+    path,
+    [
+      user_record("问题", 1),
+      // message 记录：assistant in 10 / out 1 —— 后来被 compact 吞掉，
+      // 但它计过费，累计不能丢。
+      assistant_record("答", 10, 1, 11, 2),
+      compact_line,
+      assistant_record("新答", 7, 2, 9, 20),
+    ].join("\n"),
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let loaded = match load_session(path, "s-session") {
+    Some(loaded) => loaded
+    None => abort("load failed")
+  }
+  // in = 10（被吞的历史）+ 100（摘要）+ 7（新）= 117。
+  assert_eq(loaded.usage.input_tokens, 117)
+  // out = 1 + 20 + 2 = 23；compact.messages 里 kept 的 out 1 不重复计。
+  assert_eq(loaded.usage.output_tokens, 23)
+  assert_eq(loaded.usage.reasoning_tokens, 5)
+  assert_eq(loaded.usage.cost_total, 0.2)
+  assert_eq(loaded.messages.length(), 3)
+  remove_file(path)
+}
+
+///|
+/// T-S2：旧文件（usage 只有 4 键、compact 无 usage）回放不报错，新字段 0。
+async test "回放累计：旧文件缺新键按 0（T-S2）" {
+  let path = session_test_path("usage-old-file")
+  remove_file(path)
+  @fs.write_file(
+    path,
+    [
+      user_record("问题", 1),
+      // 旧口径：input_tokens 含缓存、无缓存分栏。
+      "{\"op\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"旧答\"}],\"stop_reason\":\"stop\",\"error_message\":null,\"usage\":{\"input_tokens\":7400,\"output_tokens\":23,\"total_tokens\":7423,\"cost_total\":0.0011215},\"timestamp\":2}}",
+      // 旧 compact：无顶层 usage。
+      "{\"op\":\"compact\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"摘要\"}],\"timestamp\":10,\"compaction_summary\":true,\"tokens_before\":100}]}",
+    ].join("\n"),
+  ) catch {
+    err => abort(err.to_string())
+  }
+  let loaded = match load_session(path, "s-session") {
+    Some(loaded) => loaded
+    None => abort("load failed")
+  }
+  // 只有 message 记录那条入账（compact 无 usage 可加）。
+  assert_eq(loaded.usage.input_tokens, 7400)
+  assert_eq(loaded.usage.output_tokens, 23)
+  // 新字段缺键 → 0。
+  assert_eq(loaded.usage.cache_read_tokens, 0)
+  assert_eq(loaded.usage.reasoning_tokens, 0)
+  remove_file(path)
+}
+
+///|
+/// T-S4：SessionWriter 落盘 compact 记录带 usage，回放后累计含它（端到端）。
+async test "落盘：compact 记录带摘要 usage，回放计回累计（T-S4）" {
+  let path = session_test_path("usage-compact-write")
+  remove_file(path)
+  // 一问一答（usage in 10 / out 5）→ 压缩（摘要 in 100 / out 20）→ flush。
+  let state = session_state_after_turn()
+  // 先把对话那条（in 10 / out 5）落盘，再压缩 —— 与真实时序一致。
+  let writer = SessionWriter::new(path, "s-session")
+  let (writer, _) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let summary = @compact.build_summary_message("压缩后的摘要", 100, 7L)
+  let (state, _) = @loop.reduce(state, @action.CompactRequest(@compact.Manual), 7L)
+  let (state, _) = @loop.reduce(
+    state,
+    @action.CompactDone({
+      messages: [summary],
+      summary: "压缩后的摘要",
+      tokens_before: 100,
+      summarized_count: 1,
+      kept_count: 0,
+      usage: Some({
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        output_tokens: 20,
+        reasoning_tokens: 5,
+        total_tokens: 120,
+        cost_total: 0.2,
+      }),
+    }),
+    8L,
+  )
+  // 第二次 flush：写 compact 记录（带摘要 usage）。
+  let (_writer, _cursor) = writer.flush(state) catch {
+    err => abort(err.to_string())
+  }
+  let text = @utf8.decode_lossy(
+    (@fs.read_file(path) catch { _ => abort("file missing") }).binary(),
+  )
+  // compact 行带顶层 usage。
+  let compact_lines : Array[String] = []
+  for line in text.split("\n") {
+    let line = line.to_owned()
+    if line.contains("\"op\":\"compact\"") {
+      compact_lines.push(line)
+    }
+  }
+  assert_true(compact_lines.length() == 1)
+  assert_true(compact_lines[0].contains("\"usage\":{\"input_tokens\":100"))
+  // 回放：累计 = 对话那条（10/5/0.01）+ 摘要那条（100/20/0.2）。
+  let loaded = match load_session(path, "s-session") {
+    Some(loaded) => loaded
+    None => abort("load failed")
+  }
+  assert_eq(loaded.usage.input_tokens, 110)
+  assert_eq(loaded.usage.output_tokens, 25)
+  assert_eq(loaded.usage.reasoning_tokens, 5)
+  assert_true(
+    (loaded.usage.cost_total - 0.21).abs() < 0.000000000001,
+  )
+  remove_file(path)
 }

@@ -84,6 +84,8 @@ pub(all) struct CompactionRecord {
   summarized_count : Int32
   kept_count : Int32
   tokens_before : Int32
+  /// 摘要那一次调用的用量，供落盘器写进 `compact` 记录（回放时计进会话累计）。
+  usage : @message.Usage?
 } derive(Eq, Debug)
 
 ///|
@@ -196,8 +198,11 @@ pub(all) struct AgentState {
   /// 压缩替换过几次 messages。落盘器靠它判断「整份历史变了，要写一条 compact 记录」。
   compaction_epoch : Int32
   // ── 用量 / 错误 ──
+  /// 最近一次 LLM 调用（末步）的用量；含压缩摘要那次。None = 本进程还没成功调过模型。
   usage : @message.Usage?
-  total_cost : Double
+  /// 本会话全部 LLM 调用的累计（从会话文件带回的历史 + 本进程新发生的）。
+  /// 只增不减，ConversationReset 归零；cost_total 就是会话成本。
+  session_usage : @message.Usage
   error : String?
   /// 最近一次错误对应的轨迹节点 id。
   error_node_id : String?
@@ -345,7 +350,7 @@ pub fn create_initial_state(options : InitialStateOptions) -> AgentState {
     last_compaction: None,
     compaction_epoch: 0,
     usage: None,
-    total_cost: 0.0,
+    session_usage: @message.zero_usage,
     error: None,
     error_node_id: None,
     error_kind: None,

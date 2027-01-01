@@ -52,6 +52,10 @@ pub(all) struct PiModelInfo {
   thinking_level_map : Map[String, String?]
   cost_input : Double
   cost_output : Double
+  /// 缓存读 / 写单价（美元 / 百万 token）。解析时缺键回落到 `cost_input`
+  /// （宁可多报不少报；显式 0 = 免费，pi 同口径）。
+  cost_cache_read : Double
+  cost_cache_write : Double
   compat : ModelCompat
   /// 模型级 `headers`：原样合并进每次请求的 HTTP 头（网关要
   /// `anthropic-beta` 之类时用得上；同名覆盖协议默认头）。
@@ -346,6 +350,8 @@ fn parse_model(
     Some(cost) => cost
     None => Map([])
   }
+  let cost_input = field_double(cost, "input", 0.0)
+  let cost_output = field_double(cost, "output", 0.0)
   {
     id,
     name,
@@ -358,8 +364,12 @@ fn parse_model(
       None => None
     },
     thinking_level_map: parse_thinking_level_map(obj),
-    cost_input: field_double(cost, "input", 0.0),
-    cost_output: field_double(cost, "output", 0.0),
+    cost_input,
+    cost_output,
+    // 缓存单价：键存在按值（显式 0 = 免费，pi 口径）；键缺失 = 全价
+    // （宁可多报不少报）。
+    cost_cache_read: field_double(cost, "cacheRead", cost_input),
+    cost_cache_write: field_double(cost, "cacheWrite", cost_input),
     compat: parse_compat(provider, base_url, obj),
     headers: parse_headers(obj),
   }
@@ -685,6 +695,8 @@ fn synthetic_model(
     thinking_level_map: Map([]),
     cost_input: 0.0,
     cost_output: 0.0,
+    cost_cache_read: 0.0,
+    cost_cache_write: 0.0,
     compat,
     headers: Map([]),
   }

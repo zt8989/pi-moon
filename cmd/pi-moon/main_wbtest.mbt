@@ -157,3 +157,165 @@ test "parse_args：非法秒数抛 BadTimeout" {
   )
   assert_true(arg_error_or_empty(["--idle-timeout", "abc"]).contains("not a number"))
 }
+
+// ─── 末行两行制格式（#77，格式由这里钉死） ───
+
+///|
+fn split_lines(text : String) -> Array[String] {
+  let lines : Array[String] = []
+  for line in text.split("\n") {
+    lines.push(line.to_owned())
+  }
+  lines
+}
+
+///|
+/// 一问一答跑完的 state（步=1、stop_cause=Completed），usage 可再覆盖。
+fn report_state_with_turn(
+  usage : @message.Usage?,
+) -> @state.AgentState {
+  let (state, _) = @loop.reduce(
+    @state.create_initial_state({
+      system_prompt: "你是助手",
+      provider_name: "p",
+      model_id: "m",
+      thinking_level: "off",
+      tool_names: [],
+      max_turns: None,
+      max_llm_attempts: 2,
+      llm_timeout_ms: 120000L,
+      session_id: "s-report",
+      cwd: ".",
+      session_path: "",
+      trace: None,
+    }),
+    @action.UserMessage({ text: "问", content: [], }),
+    1L,
+  )
+  let (state, _) = @loop.reduce(state, @action.TurnStart, 2L)
+  let (state, _) = @loop.reduce(state, @action.StepStart, 3L)
+  let (state, _) = @loop.reduce(state, @action.AgentRun(None), 4L)
+  let (state, _) = @loop.reduce(
+    state,
+    @action.LlmDone({
+      message: {
+        content: [@message.Text("答")],
+        stop_reason: "stop",
+        error_message: None,
+        usage,
+        timestamp: 5L,
+      },
+      node_id: None,
+    }),
+    6L,
+  )
+  let (state, _) = @loop.reduce(state, @action.TurnEnd, 7L)
+  state
+}
+
+///|
+fn usage_of_values(
+  input : Int32,
+  cache_read : Int32,
+  cache_creation : Int32,
+  output : Int32,
+  reasoning : Int32,
+  cost : Double,
+) -> @message.Usage {
+  {
+    input_tokens: input,
+    cache_read_tokens: cache_read,
+    cache_creation_tokens: cache_creation,
+    output_tokens: output,
+    reasoning_tokens: reasoning,
+    total_tokens: input + cache_read + cache_creation + output,
+    cost_total: cost,
+  }
+}
+
+///|
+/// T-C1：无缓存、无恢复、有 cost —— 行 1 与旧格式逐字节同形，无行 2。
+test "format_report：无缓存时行 1 与旧格式同形（T-C1）" {
+  let state = report_state_with_turn(
+    Some(usage_of_values(90, 0, 0, 67, 0, 0.0)),
+  )
+  let text = format_report(state, @message.zero_usage)
+  let lines = split_lines(text)
+  assert_eq(lines.length(), 2)
+  // 行 1：`[p/m] <stop>  步=1  tokens: 90 in / 67 out`（cost 0 不显示）。
+  assert_eq(
+    lines[0],
+    "[p/m] 模型说完了  步=1  tokens: 90 in / 67 out",
+  )
+  // 行 2：本次 = 末步 = 这一条。
+  assert_eq(
+    lines[1],
+    "  本次 90 in / 67 out · 末步 90 in / 67 out",
+  )
+}
+
+///|
+/// T-C2：有缓存 —— 行 1 带 (+N cache)、行 2 带思考与末步明细（计划 §1.5）。
+test "format_report：缓存与思考的两行制（T-C2）" {
+  let state = report_state_with_turn(None)
+  // 直接盖累计：两步调用的合成（§1.5 数字：7451 in / 7296 cache / 156 out，
+  // 思考 132；末步 104 in / 7296 cache / 23 out）。
+  let state = {
+    ..state,
+    session_usage: usage_of_values(7451, 7296, 0, 156, 132, 0.0014145),
+    usage: Some(usage_of_values(104, 7296, 0, 23, 20, 0.00024598)),
+  }
+  let text = format_report(state, @message.zero_usage)
+  let lines = split_lines(text)
+  assert_eq(lines.length(), 2)
+  assert_eq(
+    lines[0],
+    "[p/m] 模型说完了  步=1  tokens: 7451 in (+7296 cache) / 156 out  cost: 0.0014145",
+  )
+  assert_true(lines[1].contains("本次 7451 in (+7296 cache) / 156 out（思考 132） · 末步 104 in (+7296 cache) / 23 out"))
+}
+
+///|
+/// T-C3：cost 浮点尾数只在展示时四舍五入到 1e-7。
+test "format_report：cost 尾数四舍五入（T-C3）" {
+  let state = report_state_with_turn(None)
+  let state = {
+    ..state,
+    session_usage: usage_of_values(100, 0, 0, 50, 0, 0.0022682999999999996),
+    usage: Some(usage_of_values(100, 0, 0, 50, 0, 0.0022682999999999996)),
+  }
+  let text = format_report(state, @message.zero_usage)
+  assert_true(text.contains("cost: 0.0022683"))
+  assert_false(text.contains("0.00226829999"))
+}
+
+///|
+/// T-C4：基线 ≠ 0（模拟 -c 恢复）—— 行 1 仍是会话累计，本次 = 会话 − 基线。
+test "format_report：基线扣除的「本次」（T-C4）" {
+  let state = report_state_with_turn(None)
+  let state = {
+    ..state,
+    session_usage: usage_of_values(1010, 200, 0, 105, 0, 0.31),
+    usage: Some(usage_of_values(10, 200, 0, 5, 0, 0.01)),
+  }
+  let baseline = usage_of_values(1000, 200, 0, 100, 0, 0.3)
+  let text = format_report(state, baseline)
+  let lines = split_lines(text)
+  // 行 1 = 会话累计（1010）。
+  assert_eq(
+    lines[0],
+    "[p/m] 模型说完了  步=1  tokens: 1010 in (+200 cache) / 105 out  cost: 0.31",
+  )
+  // 行 2：本次 = 10 in / 5 out（cache 已被基线扣完）；末步仍带缓存。
+  assert_true(lines[1].contains("本次 10 in / 5 out · 末步 10 in (+200 cache) / 5 out"))
+}
+
+///|
+/// T-C5：零调用（模型一次没答、无恢复历史）→ 只打 tokens: -，无行 2。
+test "format_report：零调用（T-C5）" {
+  let state = report_state_with_turn(None)
+  let text = format_report(state, @message.zero_usage)
+  assert_true(text.contains("tokens: -"))
+  assert_false(text.contains("本次"))
+  assert_false(text.contains("cost:"))
+}

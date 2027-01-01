@@ -1377,25 +1377,6 @@ fn merge_unique(target : Array[String], extra : Array[String]) -> Unit {
 }
 
 ///|
-fn combine_usage(
-  left : @message.Usage?,
-  right : @message.Usage?,
-) -> @message.Usage? {
-  match (left, right) {
-    (Some(a), Some(b)) =>
-      Some({
-        input_tokens: a.input_tokens + b.input_tokens,
-        output_tokens: a.output_tokens + b.output_tokens,
-        total_tokens: a.total_tokens + b.total_tokens,
-        cost_total: a.cost_total + b.cost_total,
-      })
-    (Some(a), None) => Some(a)
-    (None, Some(b)) => Some(b)
-    (None, None) => None
-  }
-}
-
-///|
 /// 压缩的真正干活处：读 `state.compact_plan` → 生成摘要 → dispatch `compact.done`。
 ///
 /// effect 不改 state（本项目的不变式）：它只发 action，换历史是迁移的事。
@@ -1511,7 +1492,12 @@ async fn run_compact_effect(
         summary = summary +
           "\n\n---\n\n**Turn Context (split turn):**\n\n" +
           result.text
-        usage = combine_usage(usage, result.usage)
+        usage = match (usage, result.usage) {
+          (Some(a), Some(b)) => Some(@message.add_usage(a, b))
+          (Some(a), None) => Some(a)
+          (None, Some(b)) => Some(b)
+          (None, None) => None
+        }
       }
       Err(error) => {
         fail(error)

@@ -27,7 +27,10 @@ fn web_compact_factory(usage_total : Int32) -> WebAgentFactory {
                 error_message: None,
                 usage: Some({
                   input_tokens: usage_total - 50,
+                  cache_read_tokens: 0,
+                  cache_creation_tokens: 0,
                   output_tokens: 50,
+                  reasoning_tokens: 0,
                   total_tokens: usage_total,
                   cost_total: 0.01,
                 }),
