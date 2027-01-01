@@ -403,3 +403,187 @@ pub async fn run_capture(
     err: text_at(2),
   }
 }
+
+// ─── shell 输出直写文件（与 proc_native.mbt 的同名 API 对齐）────────────────
+
+///|
+/// shell 输出目录（每进程一个）：native 侧同款缓存口径 —— `mkdtempSync`
+/// 每次调用建新目录，必须缓存。
+let shell_output_dir_cache : @ref.Ref[String?] = @ref.Ref(None)
+
+///|
+extern "js" fn js_mkdtemp(prefix : String) -> String =
+  #| (prefix) => {
+  #|   try {
+  #|     const os = require('node:os')
+  #|     const fs = require('node:fs')
+  #|     const path = require('node:path')
+  #|     return fs.mkdtempSync(path.join(os.tmpdir(), prefix + '-'))
+  #|   } catch (e) { return '' }
+  #| }
+
+///|
+pub async fn shell_output_dir() -> String raise SysError {
+  match shell_output_dir_cache.val {
+    Some(dir) => return dir
+    None => ()
+  }
+  let dir = js_mkdtemp("pi-moon-bash")
+  if dir.is_empty() {
+    raise SysError("mkdtemp failed")
+  }
+  shell_output_dir_cache.val = Some(dir)
+  dir
+}
+
+///|
+/// spawn 一个 stdout / stderr 直写同一文件的子进程：`stdio: ['ignore', fd, fd]`
+/// 同一 fd 给 stdout 与 stderr；fd 在 spawn 之后就关掉（子进程已持有自己的
+/// 副本）。退出码走既有队列对象的 `'exit'` 事件 —— 进程终止即置码，不等
+/// stdio 流关（后台孙进程握着 fd 也不拖）。
+extern "js" fn js_spawn_to_file(
+  pipe : JsPipe,
+  program : String,
+  args_json : String,
+  extra_env : String,
+  cwd : String,
+  output_path : String,
+) -> String =
+  #| (pipe, program, argsJson, extraEnv, cwd, outputPath) => {
+  #|   try {
+  #|     const args = JSON.parse(argsJson)
+  #|     if (!Array.isArray(args)) { throw new Error('args_json is not an array') }
+  #|     const fs = require('node:fs')
+  #|     const { spawn } = require('node:child_process')
+  #|     const env = Object.assign({}, process.env,
+  #|       extraEnv ? JSON.parse(extraEnv) : {})
+  #|     const fd = fs.openSync(outputPath, 'w')
+  #|     const child = spawn(program, args, {
+  #|       cwd: cwd && cwd.length > 0 ? cwd : process.cwd(),
+  #|       env,
+  #|       stdio: ['ignore', fd, fd],
+  #|     })
+  #|     fs.closeSync(fd)
+  #|     pipe.child = child
+  #|     child.on('error', (e) => {
+  #|       globalThis.__pi_moon_error = String((e && e.message) || e)
+  #|       pipe.done = true
+  #|       pipe.code = -1
+  #|       if (pipe.codeWaiter) { pipe.codeWaiter(pipe.code); pipe.codeWaiter = null }
+  #|     })
+  #|     child.on('exit', (code) => {
+  #|       pipe.done = true
+  #|       pipe.code = (code === null || code === undefined) ? -1 : code
+  #|       if (pipe.codeWaiter) { pipe.codeWaiter(pipe.code); pipe.codeWaiter = null }
+  #|     })
+  #|     return ''
+  #|   } catch (e) { return String((e && e.message) || e) }
+  #| }
+
+///|
+pub async fn[X] spawn_to_file(
+  group : @async.TaskGroup[X],
+  program : String,
+  args : Array[String],
+  extra_env? : Map[String, String] = Map([]),
+  cwd? : String = ".",
+  output_path~ : String,
+) -> Process raise SysError {
+  let _ = group
+  let pipe = js_pipe_new()
+  let error = js_spawn_to_file(
+    pipe,
+    program,
+    args_json(args),
+    env_json(extra_env),
+    cwd,
+    output_path,
+  )
+  if !error.is_empty() {
+    raise SysError(error)
+  }
+  { pipe }
+}
+
+///|
+/// 输出文件的增量读端（native 同形）：`openSync(path, 'r')` + 每次
+/// `fstatSync(fd).size` + `readSync(fd, buf, 0, len, pos)`，offset 只在
+/// 读到字节后推进。
+pub(all) struct TailReader {
+  fd : Int
+  mut offset : Int64
+}
+
+///|
+extern "js" fn js_tail_open(path : String) -> Int =
+  #| (path) => {
+  #|   try { return require('node:fs').openSync(path, 'r') } catch (e) { return -1 }
+  #| }
+
+///|
+pub async fn TailReader::open(path : String) -> TailReader raise SysError {
+  let fd = js_tail_open(path)
+  if fd < 0 {
+    raise SysError("open failed: " + path)
+  }
+  { fd, offset: 0L, }
+}
+
+///|
+/// 读增量。与 `OutputPipe::read_some` 同一口径：不 catch，取消（Esc）原样
+/// 传出去；文件错误也让上层决定怎么处理。
+extern "js" fn js_tail_read(
+  fd : Int,
+  position : Double,
+  max_len : Int,
+  signal : @js_async.AbortSignal,
+) -> @js_async.Promise[Bytes] =
+  #| (fd, position, maxLen, signal) => new Promise((resolve, reject) => {
+  #|   signal.addEventListener('abort', () => {
+  #|     const err = new Error('aborted')
+  #|     err.name = 'AbortError'
+  #|     reject(err)
+  #|   }, { once: true })
+  #|   try {
+  #|     const fs = require('node:fs')
+  #|     const size = fs.fstatSync(fd).size
+  #|     if (size <= position) { resolve(new Uint8Array(0)); return }
+  #|     const want = Math.min(maxLen, size - position)
+  #|     const buf = Buffer.alloc(want)
+  #|     const n = fs.readSync(fd, buf, 0, want, position)
+  #|     resolve(new Uint8Array(buf.buffer, 0, n))
+  #|   } catch (e) { reject(new Error(String((e && e.message) || e))) }
+  #| })
+
+///|
+pub async fn TailReader::read_more(
+  self : TailReader,
+  max_len~ : Int = 65536,
+) -> Bytes raise {
+  let chunk = @js_async.run_promise(signal =>
+    js_tail_read(self.fd, self.offset.to_double(), max_len, signal))
+  raise_pending_error()
+  if chunk.length() > 0 {
+    self.offset = self.offset + chunk.length().to_int64()
+  }
+  chunk
+}
+
+///|
+extern "js" fn js_tail_close(fd : Int) -> Unit =
+  #| (fd) => { try { require('node:fs').closeSync(fd) } catch (e) {} }
+
+///|
+pub fn TailReader::close(self : TailReader) -> Unit {
+  js_tail_close(self.fd)
+}
+
+///|
+/// 删文件，尽力而为（native 同款语义：后台写端还握着就留着，不报错）。
+extern "js" fn js_unlink(path : String) -> Unit =
+  #| (path) => { try { require('node:fs').unlinkSync(path) } catch (e) {} }
+
+///|
+pub async fn remove_file(path : String) -> Unit {
+  js_unlink(path)
+}

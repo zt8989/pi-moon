@@ -78,3 +78,56 @@ async test "js find 工具：glob 列出文件（#68 回归）" {
   }
   assert_true(finished)
 }
+
+///|
+fn js_bash_call(id : String, arguments : String) -> @message.ToolCall {
+  { id, name: "bash", arguments }
+}
+
+///|
+/// T15：js 端的文件直写路径 —— `stdio: ['ignore', fd, fd]` 与 TailReader
+/// 的 readSync 增量读。验证后台不拖住、结果与退出码正确。
+async test "js bash：echo / exit code / 后台不拖住（文件直写）" {
+  let dir = @sys.tmpdir("pi-moon-js-bash-") catch {
+    err => abort("tmpdir failed: " + err.to_string())
+  }
+  // 普通命令 + 退出码。
+  let hi = try {
+    @async.with_timeout(15000, async fn() {
+      execute(dir, js_bash_call("bash-1", "{\"command\":\"echo hi\"}"))
+    })
+  } catch {
+    _ => abort("echo hi timed out")
+  }
+  assert_eq(hi.is_error, false)
+  assert_eq(@message.contents_text(hi.content).trim().to_owned(), "hi")
+  let failed = try {
+    @async.with_timeout(15000, async fn() {
+      execute(dir, js_bash_call("bash-2", "{\"command\":\"exit 3\"}"))
+    })
+  } catch {
+    _ => abort("exit 3 timed out")
+  }
+  assert_eq(failed.is_error, true)
+  assert_true(
+    @message.contents_text(failed.content).contains("exited with code 3"),
+  )
+  // 后台进程不拖住：sleep 3 & 立即返回。
+  let t0 = @async.now()
+  let background = try {
+    @async.with_timeout(15000, async fn() {
+      execute(
+        dir,
+        js_bash_call("bash-3", "{\"command\":\"sleep 3 & echo started\"}"),
+      )
+    })
+  } catch {
+    _ => abort("background call timed out")
+  }
+  let elapsed = @async.now() - t0
+  assert_eq(background.is_error, false)
+  assert_true(
+    @message.contents_text(background.content).contains("started"),
+  )
+  assert_true(elapsed < 2500)
+}
