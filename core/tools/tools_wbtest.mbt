@@ -104,6 +104,174 @@ test "截断：头部按行 / 按字节，尾部保留最后几行" {
 }
 
 ///|
+test "T6：truncate_middle 按行 1/3:2/3，标记含行区间与检索命令" {
+  let lines : Array[String] = []
+  for i in 1..<31 {
+    lines.push(if i < 10 { "L0" + i.to_string() } else { "L" + i.to_string() })
+  }
+  let text = lines.join("\n")
+  let result = truncate_middle(text, max_lines=9, full_output_path="/tmp/full.log")
+  assert_eq(result.truncated, true)
+  assert_eq(result.in_line_cut, false)
+  assert_true(result.content.has_prefix("L01\nL02\nL03\n"))
+  assert_true(result.content.has_suffix("L25\nL26\nL27\nL28\nL29\nL30"))
+  let marker = result.marker
+  assert_true(marker.contains("21 lines omitted"))
+  assert_true(marker.contains("lines 4-24 of 30"))
+  assert_true(marker.contains("sed -n '4,24p' /tmp/full.log"))
+  assert_true(marker.contains("grep -n '<pattern>' /tmp/full.log"))
+  assert_true(marker.contains("full output"))
+  assert_eq(marker, find_truncation_marker(result.content).unwrap_or(""))
+}
+
+///|
+///|
+/// 字符串重复（测试用；core 没有 String::repeat）。
+fn repeat_str(text : String, times : Int) -> String {
+  let builder = StringBuilder::new()
+  for _ in 0..<times {
+    builder.write_string(text)
+  }
+  builder.to_string()
+}
+
+///|
+test "T7：单行超长行内切与 UTF-8 边界" {
+  let long_line = repeat_str("A", 150) + repeat_str("B", 150)
+  let result = truncate_middle(long_line, max_bytes=90)
+  assert_eq(result.truncated, true)
+  assert_eq(result.in_line_cut, true)
+  assert_true(result.content.has_prefix(repeat_str("A", 30) + "\n"))
+  assert_true(result.content.has_suffix("\n" + repeat_str("B", 60)))
+  assert_true(result.marker.contains("210 bytes omitted inside line 1 of 1"))
+  // é 是两字节：头 20 字节 = 10 个，尾 40 字节 = 20 个，都不劈字符。
+  let accented = repeat_str("é", 100)
+  let cut = truncate_middle(accented, max_bytes=60)
+  assert_eq(cut.in_line_cut, true)
+  assert_true(cut.content.has_prefix(repeat_str("é", 10) + "\n"))
+  assert_true(cut.content.has_suffix("\n" + repeat_str("é", 20)))
+}
+
+///|
+test "T8：不超限原样返回，无标记" {
+  let text = "a\nb\nc"
+  let result = truncate_middle(text)
+  assert_eq(result.truncated, false)
+  assert_eq(result.content, text)
+  assert_eq(result.marker, "")
+  assert_true(find_truncation_marker(text) is None)
+}
+
+///|
+async test "T9：标记行号与 sed 口径一致" {
+  let cwd = "_build/tools-t9"
+  remove_dir(cwd)
+  @fs.mkdir(cwd, recursive=true)
+  let lines : Array[String] = []
+  for i in 1..<31 {
+    lines.push("line-" + i.to_string())
+  }
+  let script = "printf '%s\\n' " + lines.join(" ") + " > rows.txt"
+  let ran = execute(cwd, { id: "1", name: "bash", arguments: "{\"command\":\"" + script + "\"}" })
+  assert_eq(ran.is_error, false)
+  // sed 取的行区间与标记声明的一致（标记说省了 4-24，sed 就能原样取出 4-24）。
+  let sed = execute(cwd, {
+    id: "2",
+    name: "bash",
+    arguments: "{\"command\":\"sed -n '4,24p' rows.txt\"}",
+  })
+  let expected : Array[String] = []
+  for i in 4..<25 {
+    expected.push("line-" + i.to_string())
+  }
+  assert_eq(
+    @message.contents_text(sed.content),
+    expected.join("\n") + "\n",
+  )
+  remove_dir(cwd)
+}
+
+///|
+/// 纯 bash 内建的大输出生成器：3000 行。不用一条超长 printf —— Windows 的
+/// CreateProcess 命令行有 32KB 上限，长命令在两端都不可靠。
+fn long_output_command(prefix : String, count : Int) -> String {
+  "i=1; while [ $i -le " +
+  count.to_string() +
+  " ]; do echo " +
+  prefix +
+  "$i; i=$((i+1)); done"
+}
+
+///|
+async test "T10：bash 长输出头尾都在，标记路径的文件真实存在" {
+  let outcome = execute(".", {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"" + long_output_command("line-", 3000) + "\"}",
+  })
+  assert_eq(outcome.is_error, false)
+  let text = @message.contents_text(outcome.content)
+  assert_true(text.contains("line-1\n"))
+  assert_true(text.has_suffix("line-3000"))
+  let marker = find_truncation_marker(text)
+  assert_true(marker is Some(_))
+  let path = match marker {
+    Some(marker) => {
+      // 标记里 "full output ...: <path>" 段，取到下一个 ";" 为止。
+      let at = match marker.find("full output") {
+        Some(at) => at
+        None => abort("marker has no full output section")
+      }
+      let rest = marker[at + "full output".length():].to_owned()
+      let colon = match rest.find(": ") {
+        Some(colon) => colon
+        None => abort("marker has no path")
+      }
+      let tail = rest[colon + 2:].to_owned()
+      match tail.find(";") {
+        Some(semi) => tail[:semi].to_owned()
+        None => tail
+      }
+    }
+    None => abort("no marker")
+  }
+  assert_false(path.is_empty())
+  let saved = @sys.read_text_lossy(path) catch { err => abort(err.to_string()) }
+  let saved_lines = split_all_lines(saved.trim().to_owned())
+  assert_eq(saved_lines.length(), 3000)
+  assert_eq(saved_lines[0], "line-1")
+  assert_eq(saved_lines[2999], "line-3000")
+  @fs.remove(path) catch { _ => () }
+}
+
+///|
+async test "T22：输出文件保留规则 —— 未截断不留文件，截断保留且标记指向它" {
+  // 未截断：save_full_output 不该被调，临时目录里没有本次的 output 文件。
+  let quiet = execute(".", { id: "1", name: "bash", arguments: "{\"command\":\"echo hi\"}" })
+  assert_eq(quiet.is_error, false)
+  assert_false(@message.contents_text(quiet.content).contains(" omitted"))
+  // 截断：标记里的路径就是留存的那份完整输出。
+  let outcome = execute(".", {
+    id: "2",
+    name: "bash",
+    arguments: "{\"command\":\"" + long_output_command("row-", 3000) + "\"}",
+  })
+  let text = @message.contents_text(outcome.content)
+  let marker = find_truncation_marker(text).unwrap_or("")
+  assert_true(marker.contains(" omitted"))
+  let at = marker.find("full output").unwrap_or(0)
+  let rest = marker[at:].to_owned()
+  let colon = rest.find(": ").unwrap_or(0)
+  let tail = rest[colon + 2:].to_owned()
+  let path = match tail.find(";") {
+    Some(semi) => tail[:semi].to_owned()
+    None => tail
+  }
+  assert_true((@sys.exists(path) catch { _ => false }))
+  @fs.remove(path) catch { _ => () }
+}
+
+///|
 /// 一个带换行的测试文件内容。
 fn e2e_text() -> String {
   "alpha\nbeta\ngamma\n"

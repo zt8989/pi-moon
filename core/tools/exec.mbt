@@ -699,7 +699,7 @@ async fn execute_shell(
       let partial_text = if partial.is_empty() {
         ""
       } else {
-        truncate_tail(partial).content
+        truncate_middle(partial).content
       }
       return error_text(
         append_status(
@@ -719,7 +719,7 @@ async fn execute_shell(
         let partial_text = if partial.is_empty() {
           "(no output)"
         } else {
-          truncate_tail(partial).content
+          truncate_middle(partial).content
         }
         return error_text(append_status(partial_text, "用户中断（进程已终止）"))
       }
@@ -733,58 +733,34 @@ async fn execute_shell(
     let partial_text = if partial.is_empty() {
       "(no output)"
     } else {
-      truncate_tail(partial).content
+      truncate_middle(partial).content
     }
     return error_text(append_status(partial_text, "用户中断（进程已终止）"))
   }
   let combined = decode_bytes(collected)
-  let truncated = truncate_tail(combined)
-  let mut text = if truncated.content.is_empty() {
+  // 8MB 留存上限被打满时标记要补一句实话：这时「尾」是留存前缀的尾，不是真尾。
+  let retention_note = if collected.length() >= max_stream_bytes {
+    "; note: output exceeded the 8MB retention limit, the tail shown ends at byte " +
+    max_stream_bytes.to_string()
+  } else {
+    ""
+  }
+  // 保留规则：未截断不留文件；截断才落盘，标记里的路径指向它。
+  let full_path = if middle_truncation_needed(combined) {
+    save_full_output(combined)
+  } else {
+    ""
+  }
+  let truncated = truncate_middle(
+    combined,
+    full_output_path=full_path,
+    tail_note=retention_note,
+  )
+  // 标记已由 truncate_middle 嵌在头尾之间，不再另行拼接。
+  let text = if truncated.content.is_empty() {
     "(no output)"
   } else {
     truncated.content
-  }
-  if truncated.truncated {
-    let full_path = save_full_output(combined)
-    let start_line = truncated.total_lines - truncated.output_lines + 1
-    let end_line = truncated.total_lines
-    let location = if full_path.is_empty() {
-      ""
-    } else {
-      " Full output: " + full_path
-    }
-    let notice = if truncated.last_line_partial {
-      "[Showing last " +
-      format_size(truncated.output_bytes) +
-      " of line " +
-      end_line.to_string() +
-      "." +
-      location +
-      "]"
-    } else if truncated.truncated_by == "lines" {
-      "[Showing lines " +
-      start_line.to_string() +
-      "-" +
-      end_line.to_string() +
-      " of " +
-      truncated.total_lines.to_string() +
-      "." +
-      location +
-      "]"
-    } else {
-      "[Showing lines " +
-      start_line.to_string() +
-      "-" +
-      end_line.to_string() +
-      " of " +
-      truncated.total_lines.to_string() +
-      " (" +
-      format_size(default_max_bytes) +
-      " limit)." +
-      location +
-      "]"
-    }
-    text = text + "\n\n" + notice
   }
   if exit_code == 0 {
     ok_text(text)
@@ -801,6 +777,14 @@ async fn execute_shell(
       is_error: true,
     }
   }
+}
+
+///|
+/// shell 结果要不要头尾截断（行数 / 字节任一超限）。先判再落盘：未截断
+/// 不写完整输出文件。
+fn middle_truncation_needed(content : String) -> Bool {
+  split_lines(content).length() > default_max_lines ||
+  byte_length(content) > default_max_bytes
 }
 
 ///|

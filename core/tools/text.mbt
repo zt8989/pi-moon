@@ -188,6 +188,196 @@ pub fn truncate_tail(
 }
 
 ///|
+/// 头尾截断的结果：`content` 是「头 + 标记 + 尾」，`marker` 单独给出（Web 卡片
+/// 在尾部摘录裁掉标记时要补回最前面，需要能单独拿到它）。
+pub(all) struct TruncatedMiddle {
+  content : String
+  marker : String
+  truncated : Bool
+  /// "lines" / "bytes" / ""（没截断）。
+  truncated_by : String
+  total_lines : Int32
+  total_bytes : Int32
+  /// 被省略的行区间（1-indexed，含两端）；行内切时两条都为 0。
+  omitted_first_line : Int32
+  omitted_last_line : Int32
+  omitted_bytes : Int32
+  /// 第 1 行单独超头预算 → 头是它的前缀（行内切）。
+  in_line_cut : Bool
+} derive(Debug)
+
+///|
+/// 头尾截断（shell 工具用：开头的启动信息与最后的报错都有用，中间的重复行
+/// 没什么用）。行数与字节两个独立上限，谁先撞上谁生效；预算按 1/3 : 2/3 分给
+/// 头和尾。截断位置插一行 `[... ]` 标记：省略了多少、完整输出在哪个临时文件、
+/// 以及现成的 grep / sed 命令 —— 标记格式只在这一处定义。
+///
+/// `full_output_path~` 非空时标记里给出完整输出文件；`tail_note~` 非空时（8MB
+/// 留存上限被打满）追加一句实话：这时「尾」是留存前缀的尾，不是真尾。
+pub fn truncate_middle(
+  content : String,
+  max_lines~ : Int32 = default_max_lines,
+  max_bytes~ : Int32 = default_max_bytes,
+  full_output_path~ : String = "",
+  tail_note~ : String = "",
+) -> TruncatedMiddle {
+  let lines = split_lines(content)
+  let total_lines = lines.length()
+  let total_bytes = byte_length(content)
+  if total_lines <= max_lines && total_bytes <= max_bytes {
+    return {
+      content,
+      marker: "",
+      truncated: false,
+      truncated_by: "",
+      total_lines,
+      total_bytes,
+      omitted_first_line: 0,
+      omitted_last_line: 0,
+      omitted_bytes: 0,
+      in_line_cut: false,
+    }
+  }
+  let truncated_by = if total_lines > max_lines { "lines" } else { "bytes" }
+  let head_lines = if max_lines / 3 < 1 { 1 } else { max_lines / 3 }
+  let tail_lines = if max_lines - head_lines < 1 { 1 } else { max_lines - head_lines }
+  let head_bytes = if max_bytes / 3 < 1 { 1 } else { max_bytes / 3 }
+  let tail_bytes = if max_bytes - head_bytes < 1 { 1 } else { max_bytes - head_bytes }
+  // 头：整行累加；第 1 行单独就超预算 → 行内切（UTF-8 边界上取前缀）。
+  let head_parts : Array[String] = []
+  let mut head_used = 0
+  let mut head_count = 0
+  let mut in_line_cut = false
+  let mut head_text = ""
+  for index in 0..<lines.length() {
+    if head_count >= head_lines {
+      break
+    }
+    let line = lines[index]
+    let line_bytes = byte_length(line) + (if head_count > 0 { 1 } else { 0 })
+    if head_count == 0 && line_bytes > head_bytes {
+      // 首行单独超预算：头只留它的前缀。
+      head_text = truncate_to_bytes(line, head_bytes)
+      head_used = byte_length(head_text)
+      head_count = 1
+      in_line_cut = true
+      break
+    }
+    if head_used + line_bytes > head_bytes {
+      break
+    }
+    head_parts.push(line)
+    head_used = head_used + line_bytes
+    head_count = head_count + 1
+  }
+  if !in_line_cut {
+    head_text = head_parts.join("\n")
+  }
+  // 尾：从最后一行起整行累加；最后一行单独超预算 → 取行尾（与 truncate_tail
+  // 同一口径）。
+  let mut tail_parts : Array[String] = []
+  let mut tail_used = 0
+  let mut tail_count = 0
+  let mut tail_text = ""
+  let mut index = lines.length() - 1
+  while index >= 0 && tail_count < tail_lines {
+    let line = lines[index]
+    let line_bytes = byte_length(line) + (if tail_count > 0 { 1 } else { 0 })
+    if tail_count == 0 && line_bytes > tail_bytes {
+      let partial = truncate_to_bytes_from_end(line, tail_bytes)
+      tail_parts.push(partial)
+      tail_used = byte_length(partial)
+      tail_count = 1
+      index = index - 1
+      break
+    }
+    if tail_used + line_bytes > tail_bytes {
+      break
+    }
+    tail_parts.push(line)
+    tail_used = tail_used + line_bytes
+    tail_count = tail_count + 1
+    index = index - 1
+  }
+  tail_parts.rev_in_place()
+  tail_text = tail_parts.join("\n")
+  // 至少留一行给省略区间：头尾把行盖满时（纯字节触发 + 行都装得下）缩尾。
+  // 单行输入走的是行内切，不进这条。
+  if !in_line_cut && head_count + tail_count >= total_lines {
+    let shrink = head_count + tail_count - (total_lines - 1)
+    tail_count = tail_count - shrink
+    let kept : Array[String] = []
+    let mut i = lines.length() - tail_count
+    while i < lines.length() {
+      kept.push(lines[i])
+      i = i + 1
+    }
+    tail_parts = kept
+    tail_text = kept.join("\n")
+    tail_used = byte_length(tail_text)
+  }
+  let omitted_bytes = total_bytes - head_used - tail_used
+  let marker = if in_line_cut {
+    let mut text = "[... " + omitted_bytes.to_string() + " bytes omitted inside line 1 of " + total_lines.to_string()
+    if !full_output_path.is_empty() {
+      text = text + "; full output: " + full_output_path
+    }
+    text = text + tail_note + "]"
+    text
+  } else {
+    let first = head_count + 1
+    let last = total_lines - tail_count
+    let mut text = "[... " + (last - first + 1).to_string() + " lines omitted (" + format_size(if omitted_bytes < 0 { 0 } else { omitted_bytes }) + "), lines " + first.to_string() + "-" + last.to_string() + " of " + total_lines.to_string()
+    if !full_output_path.is_empty() {
+      text = text + "; full output (up to the moment the command exited; later background output may follow): " + full_output_path
+      text = text + "; search: grep -n '<pattern>' " + full_output_path
+      text = text + "; view: sed -n '" + first.to_string() + "," + last.to_string() + "p' " + full_output_path
+    }
+    text = text + tail_note + "]"
+    text
+  }
+  {
+    content: head_text + "\n" + marker + "\n" + tail_text,
+    marker,
+    truncated: true,
+    truncated_by,
+    total_lines,
+    total_bytes,
+    omitted_first_line: if in_line_cut { 0 } else { head_count + 1 },
+    omitted_last_line: if in_line_cut { 0 } else { total_lines - tail_count },
+    omitted_bytes: if omitted_bytes < 0 { 0 } else { omitted_bytes },
+    in_line_cut,
+  }
+}
+
+///|
+/// 找文本里的截断标记：第一行以 `[... ` 开头且含 " omitted" 的行；没有 → None。
+/// shell 结果与 Web 卡片用它判断「这段文本里有没有省略」。
+pub fn find_truncation_marker(text : String) -> String? {
+  for line in split_lines(text) {
+    if line.has_prefix("[... ") && line.contains(" omitted") {
+      return Some(line)
+    }
+  }
+  None
+}
+
+///|
+/// 取一行的前 `max_bytes` 字节（落在 UTF-8 字符边界上）。
+fn truncate_to_bytes(text : String, max_bytes : Int32) -> String {
+  let bytes = @utf8.encode(text)
+  if bytes.length() <= max_bytes {
+    return text
+  }
+  let mut end = max_bytes
+  // 别把 UTF-8 字符切一半：回退到续字节（0b10xxxxxx）之前。
+  while end > 0 && (bytes[end].to_int() & 0xC0) == 0x80 {
+    end = end - 1
+  }
+  @utf8.decode_lossy(bytes[:end])
+}
+
+///|
 /// 取一行的末尾 `max_bytes` 字节（落在 UTF-8 字符边界上）。
 fn truncate_to_bytes_from_end(text : String, max_bytes : Int32) -> String {
   let bytes = @utf8.encode(text)
