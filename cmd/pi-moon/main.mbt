@@ -741,41 +741,79 @@ async fn eprintln(text : String) -> Unit {
 }
 
 ///|
-async fn print_report(agent : @runtime.Agent, show_trace : Bool) -> Unit {
-  let state = agent.state
-  if show_trace {
-    eprintln(@trace.render_tree(state.trace, max_width=0))
+/// tokens 段：`N in (+R cache)(+C cache写) / M out`；`with_reasoning` 时末尾
+/// 追加 `（思考 K）`（仅 reasoning > 0 时出现）。各段只在对应分量非零时出现。
+fn format_tokens(
+  usage : @message.Usage,
+  with_reasoning~ : Bool,
+) -> String {
+  let mut text = usage.input_tokens.to_string() + " in"
+  if usage.cache_read_tokens > 0 {
+    text = text + " (+" + usage.cache_read_tokens.to_string() + " cache)"
   }
-  let usage_text = match state.usage {
-    Some(usage) =>
-      "tokens: " +
-      usage.input_tokens.to_string() +
-      " in / " +
-      usage.output_tokens.to_string() +
-      " out" +
-      (if usage.cost_total > 0.0 {
-        "  cost: " + usage.cost_total.to_string()
-      } else {
-        ""
-      })
-    None => "tokens: -"
+  if usage.cache_creation_tokens > 0 {
+    text = text + " (+" + usage.cache_creation_tokens.to_string() + " cache写)"
   }
-  let stop = match state.stop_cause {
-    Some(cause) => @common.stop_cause_text(cause)
-    None => "-"
+  text = text + " / " + usage.output_tokens.to_string() + " out"
+  if with_reasoning && usage.reasoning_tokens > 0 {
+    text = text + "（思考 " + usage.reasoning_tokens.to_string() + "）"
   }
-  eprintln(
-    "[" +
+  text
+}
+
+///|
+/// 末行报告（纯函数，wbtest 钉格式）：
+/// 行 1 = 会话累计（前缀与修前逐字节一致；无缓存无恢复时整行与旧格式相同）；
+/// 行 2 = 本次（会话 − 基线）与末步。
+fn format_report(
+  state : @state.AgentState,
+  baseline : @message.Usage,
+) -> String {
+  let prefix = "[" +
     state.model.provider +
     "/" +
     state.model.model_id +
     "] " +
-    stop +
+    (match state.stop_cause {
+      Some(cause) => @common.stop_cause_text(cause)
+      None => "-"
+    }) +
     "  步=" +
-    @trace.trace_stats(state.trace).steps.to_string() +
-    "  " +
-    usage_text,
-  )
+    @trace.trace_stats(state.trace).steps.to_string()
+  let total = state.session_usage
+  // 零调用（模型一次都没答、也没有恢复历史）：沿用旧口径只打 tokens: -。
+  if total.is_zero() && state.usage is None {
+    return prefix + "  tokens: -"
+  }
+  let mut out = prefix + "  tokens: " + format_tokens(total, with_reasoning=false)
+  // 浮点尾数（0.0022682999999999996）只在展示时四舍五入到 1e-7。
+  if total.cost_total > 0.0 {
+    out = out +
+      "  cost: " +
+      ((total.cost_total * 10000000.0).round() / 10000000.0).to_string()
+  }
+  let run = @message.sub_usage(total, baseline)
+  out +
+  "\n  本次 " +
+  format_tokens(run, with_reasoning=true) +
+  " · 末步 " +
+  (match state.usage {
+    Some(last) => format_tokens(last, with_reasoning=false)
+    None => "-"
+  })
+}
+
+///|
+async fn print_report(
+  agent : @runtime.Agent,
+  usage_baseline : @message.Usage,
+  show_trace : Bool,
+) -> Unit {
+  let state = agent.state
+  if show_trace {
+    eprintln(@trace.render_tree(state.trace, max_width=0))
+  }
+  eprintln(format_report(state, usage_baseline))
 }
 
 ///|
@@ -1319,6 +1357,7 @@ async fn run(args : CliArgs) -> Unit {
         messages: loaded.messages,
         trace: loaded.trace,
         persisted_seq: loaded.persisted_seq,
+        usage: loaded.usage,
       })
     None => None
   }
@@ -1586,6 +1625,9 @@ async fn run(args : CliArgs) -> Unit {
       "  按 Ctrl-C 中断（流式输出在 stdout，诊断在 stderr）",
     )
   }
+  // 「本次」的基线：恢复块之后、第一句话之前对会话累计快照（Agent::send
+  // 跑到环静止，await 返回时 session_usage 已是恢复值；无恢复时为 0）。
+  let usage_baseline = agent.state.session_usage
   // headless 继续：一次性 prompt / 管道输入（Web 模式已在上面 return）。
   // 一次性 prompt：`-p` 给了就跑；没给且不是交互模式则把 stdin 整段当 prompt。
   let one_shot : String? = match args.prompt {
@@ -1634,7 +1676,7 @@ async fn run(args : CliArgs) -> Unit {
   for notice in notices {
     eprintln(notice)
   }
-  print_report(agent, !args.no_trace)
+  print_report(agent, usage_baseline, !args.no_trace)
   // 恢复提示：真落过盘、说过话才提。
   match paths {
     Some(paths) =>

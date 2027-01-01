@@ -25,9 +25,23 @@ pub(all) enum Content {
 
 ///|
 /// token 用量。`cost_total` 用 Double：界面要累加，会显示小数。
+///
+/// 口径与网关台账（magpie `usage.jsonl`）一一对应：`input_tokens` 是**非缓存**
+/// 输入（openai 的 `prompt_tokens` 含缓存，解析时要减掉），缓存单独两栏；
+/// `output_tokens` 含思考，`reasoning_tokens` 是它的子集、不单独计价。
 pub(all) struct Usage {
+  /// 非缓存输入（台账 `in`）。
   input_tokens : Int32
+  /// 缓存命中（台账 `cache_read`）。
+  cache_read_tokens : Int32
+  /// 缓存写入（台账 `cache_write`；anthropic 叫 cache_creation）。
+  cache_creation_tokens : Int32
+  /// 输出，含 reasoning（台账 `out`）。
   output_tokens : Int32
+  /// 输出里的思考部分（台账 `reasoning`）。是 output_tokens 的子集，不单独计价。
+  reasoning_tokens : Int32
+  /// 这次调用占掉的上下文 = input + cache_read + cache_creation + output。
+  /// 压缩阈值（`last_context_tokens`）读它；会话累计里它是各次之和，只做对称，不展示。
   total_tokens : Int32
   cost_total : Double
 } derive(Eq, Debug)
@@ -35,9 +49,52 @@ pub(all) struct Usage {
 ///|
 pub let zero_usage : Usage = {
   input_tokens: 0,
+  cache_read_tokens: 0,
+  cache_creation_tokens: 0,
   output_tokens: 0,
+  reasoning_tokens: 0,
   total_tokens: 0,
   cost_total: 0.0,
+}
+
+///|
+/// 分量相加：会话累计、摘要合并。七个分量全部相加。
+pub fn add_usage(a : Usage, b : Usage) -> Usage {
+  {
+    input_tokens: a.input_tokens + b.input_tokens,
+    cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
+    cache_creation_tokens: a.cache_creation_tokens + b.cache_creation_tokens,
+    output_tokens: a.output_tokens + b.output_tokens,
+    reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
+    total_tokens: a.total_tokens + b.total_tokens,
+    cost_total: a.cost_total + b.cost_total,
+  }
+}
+
+///|
+/// 分量相减：「本次」= 累计 − 基线。调用方保证 b 的每个分量 ≤ a（b 是 a 的前缀和）。
+pub fn sub_usage(a : Usage, b : Usage) -> Usage {
+  {
+    input_tokens: a.input_tokens - b.input_tokens,
+    cache_read_tokens: a.cache_read_tokens - b.cache_read_tokens,
+    cache_creation_tokens: a.cache_creation_tokens - b.cache_creation_tokens,
+    output_tokens: a.output_tokens - b.output_tokens,
+    reasoning_tokens: a.reasoning_tokens - b.reasoning_tokens,
+    total_tokens: a.total_tokens - b.total_tokens,
+    cost_total: a.cost_total - b.cost_total,
+  }
+}
+
+///|
+/// 全部分量为 0（token 与 cost 都是 0）。
+pub fn Usage::is_zero(self : Usage) -> Bool {
+  self.input_tokens == 0 &&
+  self.cache_read_tokens == 0 &&
+  self.cache_creation_tokens == 0 &&
+  self.output_tokens == 0 &&
+  self.reasoning_tokens == 0 &&
+  self.total_tokens == 0 &&
+  self.cost_total == 0.0
 }
 
 ///|

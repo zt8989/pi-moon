@@ -14,6 +14,8 @@ import {
 // Values
 pub async fn apply_patch(String, @json.Json) -> PatchOutcome
 
+pub fn compaction_usage(@json.Json) -> @message.Usage?
+
 pub fn decode_compaction(@json.Json) -> Array[@message.Message]?
 
 pub fn decode_message(@json.Json) -> @message.Message?
@@ -28,7 +30,7 @@ pub fn decode_prompt_init(@json.Json) -> @action.PromptInitData?
 
 pub fn decode_tools_changed(@json.Json) -> Array[@action.PromptToolDefinition]?
 
-pub fn encode_compaction(Array[@message.Message]) -> @json.Json
+pub fn encode_compaction(Array[@message.Message], @message.Usage?) -> @json.Json
 
 pub fn encode_cwd(String) -> String
 
@@ -156,6 +158,7 @@ pub(all) struct LoadedSession {
   persisted_seq : Int32
   session_id : String
   cwd : String
+  usage : @message.Usage
 }
 
 #derive(Eq, @debug.Debug)

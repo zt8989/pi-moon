@@ -27,6 +27,11 @@ pub(all) struct LoadedSession {
   session_id : String
   /// header 里的工作目录（旧格式没有，回退空串）。
   cwd : String
+  /// 文件里全部 LLM 调用的累计：所有 `message` 记录里 assistant 的 usage
+  /// （含后来被 compact 吞掉的）+ 每条 `compact` 记录里摘要调用的 usage。
+  /// `project` 记录不解、不计（投影不是计费调用）；`compact.messages` 里的
+  /// 消息不重复计（kept 尾巴此前已作为 `message` 记录计过）。
+  usage : @message.Usage
 }
 
 ///|
@@ -244,7 +249,13 @@ pub async fn SessionWriter::flush(
   // 序列 —— 否则压缩会把投影静默抹掉（回放遇到 compact 会清空 refs）。
   if state.compaction_epoch != compaction_epoch {
     lines.push(
-      encode_compaction(projection_merged(self.file, state.messages)).stringify(),
+      encode_compaction(
+        projection_merged(self.file, state.messages),
+        match state.last_compaction {
+          Some(record) => record.usage
+          None => None
+        },
+      ).stringify(),
     )
     compaction_epoch = state.compaction_epoch
     message_cursor = state.messages.length()
@@ -796,6 +807,8 @@ struct ReplayAcc {
   mut saw_record : Bool
   mut header_id : String?
   mut header_cwd : String?
+  /// 回放期间累计的用量（message 记录的 assistant usage + compact 记录的摘要 usage）。
+  mut usage_sum : @message.Usage
   /// 投影前的原始消息序列与它们的 ref（两条数组按下标对齐）。
   messages : Array[@message.Message]
   refs : Array[MessageRef]
@@ -813,6 +826,7 @@ fn replay_acc_new(session_id : String) -> ReplayAcc {
     saw_record: false,
     header_id: None,
     header_cwd: None,
+    usage_sum: @message.zero_usage,
     messages: [],
     refs: [],
     projects: [],
@@ -835,10 +849,18 @@ fn replay_header(obj : Map[String, Json], acc : ReplayAcc) -> Unit {
 }
 
 ///|
-/// message 记录：解码入列（宽松；坏行跳过）。
+/// message 记录：解码入列（宽松；坏行跳过）。assistant 带 usage 的加进累计。
 fn replay_message_op(obj : Map[String, Json], acc : ReplayAcc, line_no : Int) -> Unit {
   match decode_message(obj_field(obj, "message")) {
     Some(message) => {
+      match message {
+        @message.AssistantMsg(part) =>
+          match part.usage {
+            Some(usage) => acc.usage_sum = @message.add_usage(acc.usage_sum, usage)
+            None => ()
+          }
+        _ => ()
+      }
       acc.messages.push(message)
       acc.refs.push({ line: line_no, op: "message", index: -1 })
     }
@@ -847,8 +869,14 @@ fn replay_message_op(obj : Map[String, Json], acc : ReplayAcc, line_no : Int) ->
 }
 
 ///|
-/// 压缩记录：整份替换历史（之前的 message 记录作废）。
+/// 压缩记录：整份替换历史（之前的 message 记录作废）。摘要调用的 usage
+/// （记录级字段）加进累计；`compact.messages` 里的 usage 不加 —— kept 尾巴
+/// 此前已作为 `message` 记录计过一次，再加就重复。
 fn replay_compact_op(json : Json, line_no : Int, acc : ReplayAcc) -> Unit {
+  match compaction_usage(json) {
+    Some(usage) => acc.usage_sum = @message.add_usage(acc.usage_sum, usage)
+    None => ()
+  }
   match decode_compaction(json) {
     Some(replaced) => {
       acc.messages.clear()
@@ -1193,6 +1221,7 @@ pub async fn load_session(path : String, session_id : String) -> LoadedSession? 
       None => session_id
     },
     cwd: acc.header_cwd.unwrap_or(""),
+    usage: acc.usage_sum,
   })
 }
 /// 目录里最新的一个会话文件（`--continue` 用）。

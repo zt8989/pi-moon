@@ -252,6 +252,7 @@ test "session.restored：一次性装回 messages / trace / 游标，不重放�
     messages,
     trace,
     persisted_seq: 42,
+    usage: @message.zero_usage,
   })
   let (next, cmds) = reduce(loop_test_state(), restored, 200L)
   assert_eq(cmd_names(cmds), [])
@@ -456,7 +457,10 @@ test "compact.done：整份换掉 messages，节点闭合并推进 tip" {
       kept_count: 1,
       usage: Some({
         input_tokens: 10,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
         output_tokens: 5,
+        reasoning_tokens: 0,
         total_tokens: 15,
         cost_total: 0.5,
       }),
@@ -474,10 +478,258 @@ test "compact.done：整份换掉 messages，节点闭合并推进 tip" {
   assert_true(node.label.contains("3 条 → 1 条"))
   assert_eq(next.last_compaction.unwrap().reason, @compact.Manual)
   assert_eq(next.compaction_epoch, 1)
-  // 摘要花掉的 token 记进累计用量。
+  // 摘要花掉的 token 记进累计用量（session_usage）与末步（usage）。
+  assert_eq(next.session_usage.total_tokens, 15)
   assert_eq(next.usage.unwrap().total_tokens, 15)
+  // 摘要调用用量写进 last_compaction，供落盘器写进 compact 记录。
+  assert_eq(
+    next.last_compaction.unwrap().usage,
+    Some({
+      input_tokens: 10,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 5,
+      reasoning_tokens: 0,
+      total_tokens: 15,
+      cost_total: 0.5,
+    }),
+  )
   // 压缩不改「上一轮为什么停」。
   assert_eq(next.stop_cause, None)
+}
+
+// ─── session_usage 累计（#77） ───
+
+///|
+/// 两条 LlmDone 的 usage 全分量相加进 session_usage；usage（末步）= 最后一条。
+fn llm_done_usage(
+  input : Int32,
+  cache_read : Int32,
+  output : Int32,
+  reasoning : Int32,
+  cost : Double,
+  stop_reason : String,
+  timestamp : Int64,
+) -> @action.AgentAction {
+  @action.LlmDone({
+    message: {
+      content: [@message.Text("答")],
+      stop_reason,
+      error_message: None,
+      usage: Some({
+        input_tokens: input,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: 0,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+        total_tokens: input + cache_read + output,
+        cost_total: cost,
+      }),
+      timestamp,
+    },
+    node_id: None,
+  })
+}
+
+///|
+test "session_usage：两条 LlmDone 全分量相加，usage 是末步（T-L1）" {
+  let state = loop_test_state()
+  let (state, _) = reduce(state, user("查"), 100L)
+  let (state, _) = reduce(state, @action.TurnStart, 101L)
+  let (state, _) = reduce(state, @action.StepStart, 102L)
+  let (state, _) = reduce(state, @action.AgentRun(None), 103L)
+  // 第一步：带工具 → CallingTools。
+  let call : @message.ToolCall = { id: "call_1", name: "read", arguments: "{}" }
+  let (state, _) = reduce(
+    state,
+    @action.LlmDone({
+      message: {
+        content: [@message.Text("看一下"), @message.ToolCallBlock(call)],
+        stop_reason: "toolUse",
+        error_message: None,
+        usage: Some({
+          input_tokens: 10,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          output_tokens: 5,
+          reasoning_tokens: 1,
+          total_tokens: 15,
+          cost_total: 0.5,
+        }),
+        timestamp: 104L,
+      },
+      node_id: None,
+    }),
+    105L,
+  )
+  assert_eq(state.phase, @common.CallingTools)
+  // 工具批次收尾回 Thinking，第二条 LlmDone（§1.4 的 7451 in (+7296 cache)）。
+  let (state, _) = reduce(
+    state,
+    @action.ToolResult({
+      tool_call_id: "call_1",
+      tool_name: "read",
+      content: [@message.Text("内容")],
+      is_error: false,
+      timestamp: 106L,
+    }),
+    107L,
+  )
+  let (state, _) = reduce(state, @action.ToolBatchDone(1), 108L)
+  let (state, _) = reduce(state, @action.AgentRun(None), 109L)
+  let (state, _) = reduce(
+    state,
+    llm_done_usage(104, 7296, 23, 2, 0.001, "stop", 110L),
+    111L,
+  )
+  // 累计 = 10+104 / 0+7296 / 5+23 / 1+2 / 15+7423 / 0.5+0.001。
+  assert_eq(state.session_usage.input_tokens, 114)
+  assert_eq(state.session_usage.cache_read_tokens, 7296)
+  assert_eq(state.session_usage.output_tokens, 28)
+  assert_eq(state.session_usage.reasoning_tokens, 3)
+  assert_eq(state.session_usage.total_tokens, 7438)
+  assert_eq(state.session_usage.cost_total, 0.501)
+  // 末步 = 第二条的 usage。
+  let last = state.usage.unwrap()
+  assert_eq(last.input_tokens, 104)
+  assert_eq(last.cache_read_tokens, 7296)
+  assert_eq(last.output_tokens, 23)
+}
+
+///|
+test "session_usage：恢复带回历史，后续 LlmDone 在其上累加（T-L3）" {
+  let state = loop_test_state()
+  let messages : Array[@message.Message] = [@message.user_message("旧", 1L)]
+  let (state, _) = reduce(
+    state,
+    @action.SessionRestored({
+      prompt: { system_prompt: "你是助手", tools: [], },
+      tools: [],
+      model: {
+        provider: "demo",
+        model_id: "demo-1",
+        thinking_level: "off",
+        reasoning: false,
+        capabilities: @action.no_capabilities,
+        context_window: 1000,
+      },
+      messages,
+      trace: state.trace,
+      persisted_seq: 0,
+      usage: {
+        input_tokens: 1000,
+        cache_read_tokens: 200,
+        cache_creation_tokens: 0,
+        output_tokens: 100,
+        reasoning_tokens: 10,
+        total_tokens: 1300,
+        cost_total: 0.3,
+      },
+    }),
+    100L,
+  )
+  // 恢复后累计 = 文件带回的值；末步还是 None（本进程没调过模型）。
+  assert_eq(state.session_usage.input_tokens, 1000)
+  assert_eq(state.session_usage.cost_total, 0.3)
+  assert_true(state.usage is None)
+  // 继续跑一条：累计在历史上加。
+  let (state, _) = reduce(state, user("新话"), 101L)
+  let (state, _) = reduce(state, @action.TurnStart, 102L)
+  let (state, _) = reduce(state, @action.StepStart, 103L)
+  let (state, _) = reduce(state, @action.AgentRun(None), 104L)
+  let (state, _) = reduce(
+    state,
+    llm_done_usage(10, 0, 5, 0, 0.01, "stop", 105L),
+    106L,
+  )
+  assert_eq(state.session_usage.input_tokens, 1010)
+  assert_eq(state.session_usage.output_tokens, 105)
+  assert_eq(state.session_usage.cost_total, 0.31)
+}
+
+///|
+test "session_usage：ConversationReset 归零（T-L4）" {
+  let state = loop_test_state()
+  let (state, _) = reduce(state, user("查"), 100L)
+  let (state, _) = reduce(state, @action.TurnStart, 101L)
+  let (state, _) = reduce(state, @action.StepStart, 102L)
+  let (state, _) = reduce(state, @action.AgentRun(None), 103L)
+  let (state, _) = reduce(
+    state,
+    llm_done_usage(10, 0, 5, 0, 0.5, "stop", 104L),
+    105L,
+  )
+  assert_eq(state.session_usage.input_tokens, 10)
+  let (reset, _) = reduce(
+    state,
+    @action.ConversationReset({ session_id: None, session_path: None }),
+    106L,
+  )
+  assert_eq(reset.session_usage, @message.zero_usage)
+  assert_true(reset.usage is None)
+}
+
+///|
+test "session_usage：aborted 带账也累计，last_context_tokens 跳过它（T-L5）" {
+  let state = loop_test_state()
+  let (state, _) = reduce(state, user("查"), 100L)
+  let (state, _) = reduce(state, @action.TurnStart, 101L)
+  let (state, _) = reduce(state, @action.StepStart, 102L)
+  let (state, _) = reduce(state, @action.AgentRun(None), 103L)
+  let (state, _) = reduce(
+    state,
+    llm_done_usage(500, 0, 50, 0, 0.4, "aborted", 104L),
+    105L,
+  )
+  // token 已被上游计费：aborted 也进累计。
+  assert_eq(state.session_usage.input_tokens, 500)
+  assert_eq(state.session_usage.output_tokens, 50)
+  // 压缩阈值口径不变：aborted 那轮不算上下文占用。
+  assert_eq(@compact.last_context_tokens(state.messages), None)
+}
+
+///|
+test "session_usage：CallingTools 相位迟到的 LlmDone 不入账（T-L6）" {
+  let state = loop_test_state()
+  let (state, _) = reduce(state, user("查"), 100L)
+  let (state, _) = reduce(state, @action.TurnStart, 101L)
+  let (state, _) = reduce(state, @action.StepStart, 102L)
+  let (state, _) = reduce(state, @action.AgentRun(None), 103L)
+  let call : @message.ToolCall = { id: "call_1", name: "read", arguments: "{}" }
+  let (state, _) = reduce(
+    state,
+    @action.LlmDone({
+      message: {
+        content: [@message.ToolCallBlock(call)],
+        stop_reason: "toolUse",
+        error_message: None,
+        usage: Some({
+          input_tokens: 10,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          output_tokens: 5,
+          reasoning_tokens: 0,
+          total_tokens: 15,
+          cost_total: 0.5,
+        }),
+        timestamp: 104L,
+      },
+      node_id: None,
+    }),
+    105L,
+  )
+  assert_eq(state.phase, @common.CallingTools)
+  // 过期 done（abort 后迟到 / 旧响应重放）：整条被相位守卫丢弃。
+  let (next, _) = reduce(
+    state,
+    llm_done_usage(999, 0, 999, 0, 9.9, "stop", 106L),
+    107L,
+  )
+  // 状态原样（相位守卫丢弃整条 action，不入账）。
+  assert_eq(next.session_usage.input_tokens, 10)
+  assert_eq(next.session_usage.output_tokens, 5)
+  assert_eq(next.session_usage.cost_total, 0.5)
+  assert_eq(next.phase, @common.CallingTools)
 }
 
 ///|
@@ -563,7 +815,10 @@ test "decide_compaction：手动不看 enabled，阈值看占用，溢出看错�
     error_message: None,
     usage: Some({
       input_tokens: 600,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
       output_tokens: 300,
+      reasoning_tokens: 0,
       total_tokens: 900,
       cost_total: 0.0,
     }),
@@ -850,6 +1105,7 @@ test "SessionRestored 保留页与折叠，滚动与面板归零" {
       messages: [@message.user_message("旧会话", 1L)],
       trace: state.trace,
       persisted_seq: 0,
+      usage: @message.zero_usage,
     }),
     103L,
   )

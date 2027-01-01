@@ -6,11 +6,15 @@ import {
 }
 
 // Values
+pub fn add_usage(Usage, Usage) -> Usage
+
 pub fn assistant_message(String, String, Int64) -> Message
 
 pub fn content_text(Content) -> String
 
 pub fn contents_text(Array[Content]) -> String
+
+pub fn sub_usage(Usage, Usage) -> Usage
 
 pub fn tool_result_message(ToolCall, String, Bool, Int64) -> Message
 
@@ -81,10 +85,14 @@ pub(all) struct ToolResultPart {
 #derive(Eq, @debug.Debug)
 pub(all) struct Usage {
   input_tokens : Int32
+  cache_read_tokens : Int32
+  cache_creation_tokens : Int32
   output_tokens : Int32
+  reasoning_tokens : Int32
   total_tokens : Int32
   cost_total : Double
 }
+pub fn Usage::is_zero(Self) -> Bool
 
 #derive(Eq, @debug.Debug)
 pub(all) struct UserPart {

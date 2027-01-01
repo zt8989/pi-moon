@@ -135,6 +135,7 @@ pub(all) struct SessionRestoredData {
   messages : Array[@message.Message]
   trace : @trace.TraceTree
   persisted_seq : Int32
+  usage : @message.Usage
 }
 
 #derive(Eq, @debug.Debug)

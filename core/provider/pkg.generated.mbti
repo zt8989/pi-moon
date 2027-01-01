@@ -121,6 +121,8 @@ pub(all) struct PiModelInfo {
   thinking_level_map : Map[String, String?]
   cost_input : Double
   cost_output : Double
+  cost_cache_read : Double
+  cost_cache_write : Double
   compat : ModelCompat
   headers : Map[String, String]
 }
@@ -224,11 +226,15 @@ pub(all) enum StreamDelta {
 
 #derive(Eq, @debug.Debug)
 pub(all) struct TokenUsage {
-  prompt_tokens : Int32
-  completion_tokens : Int32
+  input_tokens : Int32
+  cache_read_tokens : Int32
+  cache_creation_tokens : Int32
+  output_tokens : Int32
   reasoning_tokens : Int32
 }
-pub fn TokenUsage::new(Int32, Int32, Int32) -> Self
+pub fn TokenUsage::is_zero(Self) -> Bool
+pub fn TokenUsage::merge(Self?, Self) -> Self
+pub fn TokenUsage::new(Int32, Int32, Int32, Int32, Int32) -> Self
 pub fn TokenUsage::reasoning_ratio(Self) -> Double
 
 pub(all) struct ToolCallDraft {

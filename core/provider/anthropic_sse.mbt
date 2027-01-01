@@ -41,18 +41,26 @@ fn decode_anthropic_line(line : String) -> Array[SseEvent] {
 }
 
 ///|
-/// `message_start`：usage 初值。`input_tokens` 不含缓存命中，cache 字段计入
-/// prompt（压缩阈值靠 input 正确）。
+/// anthropic 形态 usage 的唯一解析（`message_start` / `message_delta` 两处
+/// 共用）：`input_tokens` **不含**缓存，直接取（与 openai 的 `prompt_tokens`
+/// 含缓存相反）；cache 两栏单独取；`reasoning` 由调用方给（start 恒 0）。
+fn anthropic_usage(usage : Map[String, Json], reasoning : Int) -> TokenUsage {
+  TokenUsage::new(
+    int_field(usage, "input_tokens"),
+    int_field(usage, "cache_read_input_tokens"),
+    int_field(usage, "cache_creation_input_tokens"),
+    int_field(usage, "output_tokens"),
+    reasoning,
+  )
+}
+
+///|
+/// `message_start`：usage 初值（input / cache 两栏有值，output 还是 0）。
 fn decode_message_start(obj : Map[String, Json]) -> Array[SseEvent] {
   match obj.get("message") {
     Some(Object(message)) =>
       match message.get("usage") {
-        Some(Object(usage)) => {
-          let prompt = int_field(usage, "input_tokens") +
-            int_field(usage, "cache_creation_input_tokens") +
-            int_field(usage, "cache_read_input_tokens")
-          [Usage(TokenUsage::new(prompt, int_field(usage, "output_tokens"), 0))]
-        }
+        Some(Object(usage)) => [Usage(anthropic_usage(usage, 0))]
         _ => []
       }
     _ => []
@@ -200,18 +208,16 @@ fn map_stop_reason(
 }
 
 ///|
-/// message_delta 的 usage：非 null 字段替换（cache 计入 prompt；
-/// `output_tokens_details.thinking_tokens` → reasoning）。缺失的维度给 0，
-/// 由累积器的非零合并语义保留 message_start 的初值。
+/// message_delta 的 usage：非 null 字段替换由累积器的
+/// `TokenUsage::merge`（非零替换）负责；
+/// `output_tokens_details.thinking_tokens` → reasoning。缺失的维度给 0，
+/// 由合并语义保留 message_start 的初值。
 fn anthropic_delta_usage(usage : Map[String, Json]) -> TokenUsage {
-  let prompt = int_field(usage, "input_tokens") +
-    int_field(usage, "cache_creation_input_tokens") +
-    int_field(usage, "cache_read_input_tokens")
   let reasoning = match usage.get("output_tokens_details") {
     Some(Object(details)) => int_field(details, "thinking_tokens")
     _ => 0
   }
-  TokenUsage::new(prompt, int_field(usage, "output_tokens"), reasoning)
+  anthropic_usage(usage, reasoning)
 }
 
 ///|

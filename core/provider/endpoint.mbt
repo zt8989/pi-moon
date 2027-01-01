@@ -41,30 +41,87 @@ pub fn Settings::chat_completions_url(self : Settings) -> String {
 }
 
 ///|
-/// `usage` 块里的 token 账目。推理模型单独报 `reasoning_tokens`，此时
-/// completion 是「思考 + 回答」的总和。
+/// `usage` 块里的 token 账目（分口径：input 不含缓存，缓存单独两栏）。
+/// 推理模型单独报 `reasoning_tokens`，它是 output 的子集。
 pub(all) struct TokenUsage {
-  prompt_tokens : Int
-  completion_tokens : Int
+  /// 非缓存输入（openai 的 `prompt_tokens` 含缓存，解析时已减掉）。
+  input_tokens : Int
+  cache_read_tokens : Int
+  cache_creation_tokens : Int
+  /// 输出，含 reasoning。
+  output_tokens : Int
   reasoning_tokens : Int
 } derive(Eq, Debug)
 
 ///|
 pub fn TokenUsage::new(
-  prompt_tokens : Int,
-  completion_tokens : Int,
+  input_tokens : Int,
+  cache_read_tokens : Int,
+  cache_creation_tokens : Int,
+  output_tokens : Int,
   reasoning_tokens : Int,
 ) -> TokenUsage {
-  { prompt_tokens, completion_tokens, reasoning_tokens, }
+  { input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, reasoning_tokens, }
 }
 
 ///|
-/// 思考占生成预算的比例，落在 `[0, 1]`。没报 completion 时算 0。
+/// 全部分量为 0（keepalive 空包 `usage:{}` 的判定口径）。
+pub fn TokenUsage::is_zero(self : TokenUsage) -> Bool {
+  self.input_tokens == 0 &&
+  self.cache_read_tokens == 0 &&
+  self.cache_creation_tokens == 0 &&
+  self.output_tokens == 0 &&
+  self.reasoning_tokens == 0
+}
+
+///|
+/// 流内多拍 usage 的合并（anthropic 的 `message_start` / `message_delta`）：
+/// 同一次调用的两拍是快照不是两次调用 —— 来值**非零**的字段替换，否则保留。
+/// 跨调用相加是迁移层的事（`@message.add_usage`），不在这里。
+pub fn TokenUsage::merge(
+  current : TokenUsage?,
+  incoming : TokenUsage,
+) -> TokenUsage {
+  let base = match current {
+    Some(base) => base
+    None => TokenUsage::new(0, 0, 0, 0, 0)
+  }
+  {
+    input_tokens: if incoming.input_tokens > 0 {
+      incoming.input_tokens
+    } else {
+      base.input_tokens
+    },
+    cache_read_tokens: if incoming.cache_read_tokens > 0 {
+      incoming.cache_read_tokens
+    } else {
+      base.cache_read_tokens
+    },
+    cache_creation_tokens: if incoming.cache_creation_tokens > 0 {
+      incoming.cache_creation_tokens
+    } else {
+      base.cache_creation_tokens
+    },
+    output_tokens: if incoming.output_tokens > 0 {
+      incoming.output_tokens
+    } else {
+      base.output_tokens
+    },
+    reasoning_tokens: if incoming.reasoning_tokens > 0 {
+      incoming.reasoning_tokens
+    } else {
+      base.reasoning_tokens
+    },
+  }
+}
+
+///|
+/// 思考占生成预算的比例，落在 `[0, 1]`。没报 output 时算 0。
 pub fn TokenUsage::reasoning_ratio(self : TokenUsage) -> Double {
-  if self.completion_tokens == 0 {
+  if self.output_tokens == 0 {
     0.0
   } else {
-    self.reasoning_tokens.to_double() / self.completion_tokens.to_double()
+    self.reasoning_tokens.to_double() / self.output_tokens.to_double()
   }
 }
 
@@ -154,12 +211,64 @@ fn parse_choice(choices : Array[Json]) -> SseEvent {
 }
 
 ///|
+/// openai 形态 usage 的唯一解析实现（R4 根治：`apply_usage` 与这里共用一份，
+/// 两条路径产出的 `TokenUsage` 完全相同）。
+///
+/// 口径：`prompt_tokens` **含**缓存（要减）；`cached_tokens` 是它的子集；
+/// anthropic 的 `input_tokens` 不含缓存（anthropic_sse.mbt 另一形态）。
 fn parse_usage(usage : Map[String, Json]) -> TokenUsage {
-  {
-    prompt_tokens: int_field(usage, "prompt_tokens"),
-    completion_tokens: int_field(usage, "completion_tokens"),
-    reasoning_tokens: int_field(usage, "reasoning_tokens"),
+  let prompt = int_field(usage, "prompt_tokens")
+  let details = jobject(usage.get("prompt_tokens_details"))
+  // 取第一个「存在」的键（显式 0 也算存在，pi 同语义）：
+  // prompt_tokens_details.cached_tokens → prompt_cache_hit_tokens(DeepSeek)
+  // → cached_tokens(Kimi 顶层)。
+  let cache_read = match details {
+    Some(details) =>
+      match jint(details.get("cached_tokens")) {
+        Some(v) => v
+        None => first_present(usage, ["prompt_cache_hit_tokens", "cached_tokens"])
+      }
+    None => first_present(usage, ["prompt_cache_hit_tokens", "cached_tokens"])
   }
+  let cache_write = match details {
+    Some(details) => int_field(details, "cache_write_tokens")
+    None => 0
+  }
+  let input = {
+    let rest = prompt - cache_read - cache_write
+    if rest > 0 {
+      rest
+    } else {
+      0
+    }
+  }
+  let reasoning = match jobject(usage.get("completion_tokens_details")) {
+    Some(details) =>
+      match jint(details.get("reasoning_tokens")) {
+        Some(v) => v
+        None => int_field(usage, "reasoning_tokens")
+      }
+    None => int_field(usage, "reasoning_tokens")
+  }
+  TokenUsage::new(
+    input,
+    cache_read,
+    cache_write,
+    int_field(usage, "completion_tokens"),
+    reasoning,
+  )
+}
+
+///|
+/// 按优先级取第一个**存在**的键（值显式 0 也算存在）；都不存在给 0。
+fn first_present(obj : Map[String, Json], keys : Array[String]) -> Int {
+  for key in keys {
+    match jint(obj.get(key)) {
+      Some(v) => return v
+      None => ()
+    }
+  }
+  0
 }
 
 ///|

@@ -533,6 +533,7 @@ fn web_restore_data(
     messages: loaded.messages,
     trace: loaded.trace,
     persisted_seq: loaded.persisted_seq,
+    usage: loaded.usage,
   }
 }
 
@@ -563,6 +564,8 @@ fn web_saved_data(
     messages: state.messages.copy(),
     trace: state.trace,
     persisted_seq,
+    // 预算回收走的是活 state 快照，不是文件。
+    usage: state.session_usage,
   }
 }
 

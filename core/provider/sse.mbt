@@ -172,26 +172,11 @@ fn StreamAccumulator::apply_usage(
     Some(Object(usage)) => usage
     _ => return false
   }
-  let prompt_tokens = int_field(usage, "prompt_tokens")
-  let completion_tokens = int_field(usage, "completion_tokens")
-  if prompt_tokens == 0 && completion_tokens == 0 {
+  let parsed = parse_usage(usage)
+  if parsed.is_zero() {
     return false
   }
-  let reasoning_tokens = match jobject(usage.get("completion_tokens_details")) {
-    Some(details) =>
-      match jint(details.get("reasoning_tokens")) {
-        Some(value) => value
-        None => 0
-      }
-    None =>
-      match jint(usage.get("reasoning_tokens")) {
-        Some(value) => value
-        None => 0
-      }
-  }
-  self.usage = Some(
-    TokenUsage::new(prompt_tokens, completion_tokens, reasoning_tokens),
-  )
+  self.usage = Some(parsed)
   true
 }
 
@@ -254,9 +239,9 @@ pub fn StreamAccumulator::apply_line(
       DeltaReasoning(fragment)
     }
     Some(Usage(usage)) => {
-      // 与 `apply_usage` 同口径：零 token 的 usage 不覆盖已记到的账 ——
+      // 与 `apply_usage` 同口径：全零的 usage 不覆盖已记到的账 ——
       // 网关 keepalive 带空 usage 时不能把真账冲掉。
-      if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+      if !usage.is_zero() {
         self.usage = Some(usage)
       }
       DeltaNone
@@ -378,7 +363,7 @@ fn StreamAccumulator::apply_event(
       DeltaReasoning(fragment)
     }
     Usage(usage) => {
-      self.merge_usage(usage)
+      self.usage = Some(TokenUsage::merge(self.usage, usage))
       DeltaNone
     }
     Finish(reason) => {
@@ -418,25 +403,6 @@ fn StreamAccumulator::apply_event(
     Error(text, kind) => DeltaError(text, kind)
     Ignore => DeltaNone
   }
-}
-
-///|
-fn StreamAccumulator::merge_usage(self : StreamAccumulator, usage : TokenUsage) -> Unit {
-  let current = match self.usage {
-    Some(current) => current
-    None => TokenUsage::new(0, 0, 0)
-  }
-  let prompt = if usage.prompt_tokens > 0 {
-    usage.prompt_tokens
-  } else {
-    current.prompt_tokens
-  }
-  let completion = if usage.completion_tokens > 0 {
-    usage.completion_tokens
-  } else {
-    current.completion_tokens
-  }
-  self.usage = Some(TokenUsage::new(prompt, completion, usage.reasoning_tokens))
 }
 
 ///|
@@ -545,17 +511,21 @@ pub fn StreamAccumulator::tool_calls(
 
 ///|
 fn usage_of(raw : TokenUsage, model : PiModelInfo) -> @message.Usage {
-  let input = raw.prompt_tokens
-  let output = raw.completion_tokens
   let cost = (
-      input.to_double() * model.cost_input +
-      output.to_double() * model.cost_output
+      raw.input_tokens.to_double() * model.cost_input +
+      raw.cache_read_tokens.to_double() * model.cost_cache_read +
+      raw.cache_creation_tokens.to_double() * model.cost_cache_write +
+      raw.output_tokens.to_double() * model.cost_output
     ) /
     1000000.0
   {
-    input_tokens: input,
-    output_tokens: output,
-    total_tokens: input + output,
+    input_tokens: raw.input_tokens,
+    cache_read_tokens: raw.cache_read_tokens,
+    cache_creation_tokens: raw.cache_creation_tokens,
+    output_tokens: raw.output_tokens,
+    reasoning_tokens: raw.reasoning_tokens,
+    total_tokens: raw.input_tokens + raw.cache_read_tokens +
+      raw.cache_creation_tokens + raw.output_tokens,
     cost_total: cost,
   }
 }
