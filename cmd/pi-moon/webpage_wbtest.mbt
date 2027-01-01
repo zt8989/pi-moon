@@ -1636,3 +1636,101 @@ async test "webpage/桥：心跳写失败上抛摘读者，回合照跑" {
     ()
   })
 }
+
+///|
+/// 测试工厂（先失败后成功）：第一次 run_agent 发可重试 LlmFailed（Timeout）就返回，
+/// 内核消化后重试（不开新容器，再调一次 run_agent），第二次正常出字——
+/// LlmStarted 把陈旧 error_text 清掉（issue #80 顺手修的验证面）。
+fn web_test_retry_factory() -> WebAgentFactory {
+  {
+    create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
+      let _ = abort
+      let _ = session_path
+      let failed_once = @ref.Ref(false)
+      let table : @runtime.EffectTable = {
+        run_agent: async fn(state, dispatch) {
+          if !failed_once.val {
+            failed_once.val = true
+            dispatch.send(
+              @action.LlmFailed({
+                error: "空闲超时：120s 内没有任何模型事件（测试注入）",
+                kind: @common.Timeout,
+                node_id: None,
+                cause: None,
+              }),
+            )
+            return
+          }
+          dispatch.send(@action.LlmStarted)
+          for i in 0..<3 {
+            @async.sleep(5)
+            dispatch.send(@action.LlmDelta("[" + state.session_id + "]" + i.to_string() + " "))
+          }
+          dispatch.send(
+            @action.LlmDone({
+              message: {
+                content: [@message.Text("[" + state.session_id + "] 完成")],
+                stop_reason: "stop",
+                error_message: None,
+                usage: None,
+                timestamp: 0L,
+              },
+              node_id: None,
+            }),
+          )
+        },
+        run_tools: async fn(_, _, _) { () },
+        run_compact: async fn(_, _) { () },
+      }
+      let agent = @runtime.Agent::new(
+        @state.create_initial_state(
+          @state.InitialStateOptions::defaults(session_id, "web-test-cwd"),
+        ),
+        table,
+        fn() { 0L },
+      )
+      match restore {
+        Some(data) => agent.send(@action.SessionRestored(data))
+        None => seed(agent, "你是助手", [], web_test_model_spec())
+      }
+      agent
+    },
+  }
+}
+
+///|
+/// T6：LlmFailed（可重试）→ 内核重试成功 → 整条流没有 error 帧、完整回复
+/// 不标红（LlmStarted 清掉 LlmFailed 置下的陈旧 error_text）。
+async test "webpage/桥：LlmFailed 重试成功不带陈旧 error 帧" {
+  let root = "_build/webpage-test/retry-stale-error"
+  @sys.remove_dir(root) catch { _ => () }
+  @async.with_task_group(group => {
+    let shared : WebShared = {
+      ..web_test_shared(Some(root), group),
+      factory: web_test_retry_factory(),
+    }
+    web_test_zero(shared, Some(root), group)
+    let port = web_test_loopback_server(group, shared, web_test_config(), web_test_pump())
+    let entry = web_entry_for(shared, Some("t6-1")).unwrap()
+    let raw = web_test_sse_read(web_test_sse_open(port, "t6-1"))
+    let shape = web_test_stream_shape(raw)
+    assert_eq(shape.kinds[0], "message_start")
+    assert_eq(shape.kinds[shape.kinds.length() - 1], "message_stop")
+    // 重试成功：正文帧齐，无 error 帧。
+    assert_true(shape.kinds.contains("content_block_start"))
+    assert_true(raw.contains("text_delta"))
+    for kind in shape.kinds {
+      assert_false(kind == "error")
+    }
+    let mut waited = 0
+    while (entry.running.val || entry.readers.val.length() > 0) && waited < 3000 {
+      @async.sleep(20)
+      waited = waited + 20
+    }
+    assert_eq(entry.readers.val.length(), 0)
+    assert_eq(entry.agent.state.messages.length(), 2)
+    @sys.remove_dir(root) catch { _ => () }
+    @async.sleep(200)
+    ()
+  })
+}
