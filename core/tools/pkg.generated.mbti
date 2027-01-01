@@ -13,7 +13,7 @@ pub fn ancestors(String) -> Array[String]
 
 pub fn basename(String) -> String
 
-pub fn builtin_tool_definition(String) -> @action.PromptToolDefinition?
+pub fn builtin_tool_definition(String, shell_default_timeout_seconds? : Int32) -> @action.PromptToolDefinition?
 
 pub let builtin_tool_names : Array[String]
 
@@ -23,7 +23,9 @@ pub let default_max_bytes : Int32
 
 pub let default_max_lines : Int32
 
-pub fn definitions_for(Array[String]) -> Array[@action.PromptToolDefinition]
+pub let default_shell_timeout_seconds : Int32
+
+pub fn definitions_for(Array[String], shell_default_timeout_seconds? : Int32) -> Array[@action.PromptToolDefinition]
 
 pub fn display_path(String) -> String
 
@@ -33,7 +35,7 @@ pub fn env_get(Map[String, String], String) -> String?
 
 pub fn exclude_tools(Array[String], Array[String]) -> Array[String]
 
-pub async fn execute(String, @message.ToolCall, env? : Map[String, String], enabled? : Array[String], should_abort? : () -> Bool, on_progress? : async (Array[@message.Content]) -> Unit) -> ToolOutcome
+pub async fn execute(String, @message.ToolCall, env? : Map[String, String], enabled? : Array[String], should_abort? : () -> Bool, on_progress? : async (Array[@message.Content]) -> Unit, default_timeout_seconds? : Int32, slow_notice_seconds? : Int32) -> ToolOutcome
 
 pub let exposed_tool_names : Array[String]
 

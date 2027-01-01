@@ -1008,6 +1008,7 @@ pub async fn run_tools_with_hooks(
   hooks : ProviderHooks,
   external? : ExternalTools,
   remote? : RemoteExecutor,
+  shell_default_timeout_seconds~ : Int32 = @tools.default_shell_timeout_seconds,
 ) -> Unit {
   let enabled : Array[String] = []
   for definition in state.prompt.tools {
@@ -1107,6 +1108,7 @@ pub async fn run_tools_with_hooks(
               @action.ToolProgress({ tool_call_id: call.id, content: blocks, }),
             )
           },
+          default_timeout_seconds=shell_default_timeout_seconds,
         )
     }
     match external {
@@ -1559,7 +1561,15 @@ pub fn effect_table_with_hooks(
   remote? : RemoteExecutor,
 ) -> @runtime.EffectTable {
   effect_table_full(config, options, hooks, async fn(state, calls, dispatch) {
-    run_tools_with_hooks(state, calls, dispatch, hooks, external?, remote?)
+    run_tools_with_hooks(
+      state,
+      calls,
+      dispatch,
+      hooks,
+      external?,
+      remote?,
+      shell_default_timeout_seconds=config.shell.default_timeout_seconds,
+    )
   })
 }
 

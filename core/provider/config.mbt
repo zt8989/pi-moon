@@ -87,6 +87,9 @@ pub(all) struct PiConfig {
   /// `settings.json` 的 `compaction` 段（pi 的官方键名，两边同一份配置）。
   /// 没配就是 pi 的默认值（enabled=true, reserve=16384, keepRecent=20000）。
   compaction : @compact.Settings
+  /// `settings.json` 的 `shell` 段：shell 工具的默认超时。缺省 / 非法回落
+  /// `@tools.default_shell_timeout_seconds`，非法记诊断；`0` = 显式关闭。
+  shell : ShellSettings
   /// provider → api key（auth.json）。
   auth : Map[String, String]
   env : Map[String, String]
@@ -536,6 +539,65 @@ async fn read_json_file(path : String, diagnostics : Array[String]) -> Json? {
 }
 
 ///|
+/// shell 工具的默认超时（settings.json 的 `shell` 段）。
+pub(all) struct ShellSettings {
+  default_timeout_seconds : Int32
+}
+
+///|
+/// 读 `settings.json` 的 `shell` 段。
+///
+/// - 缺键 / `shell` 不是对象 → 默认值，无诊断；
+/// - 值必须是整数数字：`300` / `300.0` 都收，`0.5` / `"300"` / `true` /
+///   负数 → 非法，回落默认并记一条诊断（不能直接用 `jint`：它会把
+///   `300.7` 截成 `300`，所以先判 `n == n.floor()`）；
+/// - `0` = 显式关闭默认超时（回到旧行为：不限时）；
+/// - `> 86400` 夹到 24h 并记诊断（防手滑）。
+fn parse_shell(
+  settings : Map[String, Json],
+  diagnostics : Array[String],
+) -> ShellSettings {
+  let fallback = @tools.default_shell_timeout_seconds
+  let invalid = fn(raw : Json) -> ShellSettings {
+    diagnostics.push(
+      "[settings] shell.defaultTimeoutSeconds 非法（" +
+      raw.stringify() +
+      "），已用默认 " +
+      fallback.to_string(),
+    )
+    { default_timeout_seconds: fallback }
+  }
+  let value = match settings.get("shell") {
+    Some(Object(obj)) =>
+      match obj.get("defaultTimeoutSeconds") {
+        Some(value) => value
+        None => return { default_timeout_seconds: fallback }
+      }
+    _ => return { default_timeout_seconds: fallback }
+  }
+  let seconds = match value {
+    Number(n, ..) => n
+    _ => return invalid(value)
+  }
+  if seconds != seconds.floor() {
+    return invalid(value)
+  }
+  let n = seconds.to_int()
+  if n < 0 {
+    return invalid(value)
+  }
+  if n > 86400 {
+    diagnostics.push(
+      "[settings] shell.defaultTimeoutSeconds " +
+      n.to_string() +
+      " 超过 24h 上限，已夹到 86400",
+    )
+    return { default_timeout_seconds: 86400 }
+  }
+  { default_timeout_seconds: n }
+}
+
+///|
 /// 读 `settings.json` 的 `compaction` 段。
 ///
 /// 只读不写：真正的压缩参数也在这里定，于是「两边用同一份配置」不是一句口号 ——
@@ -596,6 +658,7 @@ pub async fn load_pi_config(agent_dir? : String) -> PiConfig {
     },
     default_tools: field_string_array(settings, "defaultTools"),
     compaction: parse_compaction(settings),
+    shell: parse_shell(settings, diagnostics),
     auth: parse_auth(auth_json),
     env,
     agent_dir: dir,

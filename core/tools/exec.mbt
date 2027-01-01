@@ -56,6 +56,11 @@ fn append_status(text : String, status : String) -> String {
 ///
 /// `on_progress?` 只在 shell 工具上有意义：命令输出每 100ms 交一份**当前全文**
 /// （已按尾部截断），provider 把它变成 `ToolProgress` action。
+///
+/// `default_timeout_seconds?` 是 shell 工具的默认超时（settings.json 的
+/// `shell.defaultTimeoutSeconds`）：调用方给了合法 `timeout` 时压过它；配置为 0
+/// 表示不设默认。它是参数而不是全局，测试能注入短超时。
+/// `slow_notice_seconds?` 是「[took Ns]」附注的阈值，只为让断言可测。
 pub async fn execute(
   cwd : String,
   call : @message.ToolCall,
@@ -63,6 +68,8 @@ pub async fn execute(
   enabled? : Array[String],
   should_abort? : () -> Bool,
   on_progress? : async (Array[@message.Content]) -> Unit,
+  default_timeout_seconds~ : Int32 = default_shell_timeout_seconds,
+  slow_notice_seconds~ : Int32 = 30,
 ) -> ToolOutcome {
   let should_abort : () -> Bool = match should_abort {
     Some(check) => check
@@ -87,9 +94,28 @@ pub async fn execute(
       "read" => execute_read(cwd, args)
       "write" => execute_write(cwd, args)
       "edit" => execute_edit(cwd, args)
-      "bash" => execute_shell(cwd, args, "bash", env, should_abort, on_progress)
+      "bash" =>
+        execute_shell(
+          cwd,
+          args,
+          "bash",
+          env,
+          should_abort,
+          on_progress,
+          default_timeout_seconds~,
+          slow_notice_seconds~,
+        )
       "powershell" =>
-        execute_shell(cwd, args, "powershell", env, should_abort, on_progress)
+        execute_shell(
+          cwd,
+          args,
+          "powershell",
+          env,
+          should_abort,
+          on_progress,
+          default_timeout_seconds~,
+          slow_notice_seconds~,
+        )
       "grep" => execute_grep(cwd, args)
       "find" => execute_find(cwd, args)
       "ls" => execute_ls(cwd, args)
@@ -621,6 +647,44 @@ fn decode_bytes(bytes : Array[Byte]) -> String {
 }
 
 ///|
+///|
+/// 单次 `timeout` 参数的校验：非法值大声失败（不回落默认 —— 调用方给了参数
+/// 就按参数算，静默回落会把「我想等 5s」变成「1s 就招」。
+fn validate_timeout_seconds(seconds : Double) -> Int raise {
+  if seconds <= 0.0 {
+    raise Failed("Invalid timeout: must be a positive number of seconds")
+  }
+  let milliseconds = (seconds * 1000.0).to_int()
+  if milliseconds <= 0 {
+    raise Failed("Invalid timeout: too small")
+  }
+  milliseconds
+}
+
+///|
+/// 超时后发生了什么 + 两条出路。按平台说实话：Unix 只杀 shell 本体与前台
+/// 子进程，后台任务存活；Windows 连后台一并停。秒数取实际生效的毫秒值
+/// （向上取整），不是参数原值。
+fn timeout_notice(
+  effective_seconds : Int,
+  timeout_source : String,
+) -> String raise {
+  let window = if is_windows_env(@env.get_env_vars()) {
+    "The shell and every process it started, including background jobs, were stopped. " +
+    "If the command needs longer, pass a larger \"timeout\" (seconds) or start the program detached from the shell so it outlives the call."
+  } else {
+    "The shell and its foreground child were stopped; background jobs started with & are left running and keep writing to the output file. " +
+    "If the command needs longer, pass a larger \"timeout\" (seconds) or run it in the background and poll the output file."
+  }
+  "Command timed out after " +
+  effective_seconds.to_string() +
+  " seconds (" +
+  timeout_source +
+  "). " +
+  window
+}
+
+///|
 async fn execute_shell(
   cwd : String,
   args : Map[String, Json],
@@ -628,21 +692,29 @@ async fn execute_shell(
   extra_env : Map[String, String],
   should_abort : () -> Bool,
   on_progress : async (Array[@message.Content]) -> Unit,
+  default_timeout_seconds~ : Int32 = default_shell_timeout_seconds,
+  slow_notice_seconds~ : Int32 = 30,
 ) -> ToolOutcome {
   let command = arg_string(args, "command")
-  let timeout_seconds = arg_opt_number(args, "timeout")
-  let timeout_ms = match timeout_seconds {
-    Some(seconds) =>
-      if seconds <= 0.0 {
-        raise Failed("Invalid timeout: must be a positive number of seconds")
+  let timeout_seconds_arg = arg_opt_number(args, "timeout")
+  // 优先级：单次 timeout（合法值）> shell.defaultTimeoutSeconds > 无超时。
+  let timeout_ms : Int? = match timeout_seconds_arg {
+    Some(seconds) => Some(validate_timeout_seconds(seconds))
+    None =>
+      if default_timeout_seconds > 0 {
+        Some(default_timeout_seconds.to_int() * 1000)
       } else {
-        let milliseconds = (seconds * 1000.0).to_int()
-        if milliseconds <= 0 {
-          raise Failed("Invalid timeout: too small")
-        }
-        Some(milliseconds)
+        None
       }
-    None => None
+  }
+  let timeout_source = if timeout_seconds_arg is Some(_) {
+    "as requested"
+  } else {
+    "the default; pass \"timeout\" to override"
+  }
+  let effective_seconds = match timeout_ms {
+    Some(milliseconds) => (milliseconds + 999) / 1000
+    None => 0
   }
   let (program, arguments) = if kind == "bash" {
     resolve_bash_shell()
@@ -667,6 +739,7 @@ async fn execute_shell(
   if should_abort() {
     return error_text("用户中断，未执行")
   }
+  let started = @async.now()
   let collected : Array[Byte] = []
   let (exit_code, cancelled) = try {
     match timeout_ms {
@@ -701,14 +774,16 @@ async fn execute_shell(
       } else {
         truncate_middle(partial).content
       }
-      return error_text(
+      let elapsed_s = (@async.now() - started + 999) / 1000
+      let status = if elapsed_s >= slow_notice_seconds.to_int64() {
         append_status(
-          partial_text,
-          "Command timed out after " +
-          timeout_seconds.unwrap_or(0.0).to_string() +
-          " seconds",
-        ),
-      )
+          "[took " + elapsed_s.to_string() + "s]",
+          timeout_notice(effective_seconds, timeout_source),
+        )
+      } else {
+        timeout_notice(effective_seconds, timeout_source)
+      }
+      return error_text(append_status(partial_text, status))
     }
     err => {
       // 杀进程常让管道读以取消错误收场（read_some 在阻塞中被拽断）。只要
@@ -761,6 +836,13 @@ async fn execute_shell(
     "(no output)"
   } else {
     truncated.content
+  }
+  // 慸命令附注：≥ 阈值才出现（成功与失败路径都加；非零退出保留既有那句）。
+  let elapsed_s = (@async.now() - started + 999) / 1000
+  let text = if elapsed_s >= slow_notice_seconds.to_int64() {
+    append_status(text, "[took " + elapsed_s.to_string() + "s]")
+  } else {
+    text
   }
   if exit_code == 0 {
     ok_text(text)

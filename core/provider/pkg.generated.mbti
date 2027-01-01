@@ -45,7 +45,7 @@ pub fn request_body_text(ResolvedProvider, @state.AgentState, ChatOptions) -> St
 
 pub fn resolve_agent_dir(Map[String, String]) -> String
 
-pub async fn run_tools_with_hooks(@state.AgentState, Array[@message.ToolCall], @runtime.Dispatch, ProviderHooks, external? : ExternalTools, remote? : RemoteExecutor) -> Unit
+pub async fn run_tools_with_hooks(@state.AgentState, Array[@message.ToolCall], @runtime.Dispatch, ProviderHooks, external? : ExternalTools, remote? : RemoteExecutor, shell_default_timeout_seconds? : Int32) -> Unit
 
 // Errors
 pub(all) suberror ProviderError {
@@ -101,6 +101,7 @@ pub(all) struct PiConfig {
   default_thinking_level : String
   default_tools : Array[String]?
   compaction : @compact.Settings
+  shell : ShellSettings
   auth : Map[String, String]
   env : Map[String, String]
   agent_dir : String
@@ -185,6 +186,10 @@ pub(all) struct Settings {
   mut reasoning_effort : String?
 }
 pub fn Settings::chat_completions_url(Self) -> String
+
+pub(all) struct ShellSettings {
+  default_timeout_seconds : Int32
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) enum SseEvent {
