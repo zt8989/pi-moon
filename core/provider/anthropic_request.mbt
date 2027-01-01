@@ -38,6 +38,7 @@ fn take_thinking_notice() -> String {
 fn anthropic_messages_json(
   base_system : String,
   messages : Array[@message.Message],
+  system_note~ : String = "",
 ) -> (Array[Json], Array[Json]) {
   let system_blocks : Array[Json] = []
   if !base_system.is_empty() {
@@ -93,6 +94,11 @@ fn anthropic_messages_json(
     }
   }
   flush_user(out, pending_user)
+  // per-turn 自主收尾：与中途 SystemMsg 折进 system 数组同一落点（Anthropic
+  // 无中途 system 角色），pi-moon 不设 cache_control 断点，追加即尾部。
+  if !system_note.is_empty() {
+    system_blocks.push(jobj([("type", jstr("text")), ("text", jstr(system_note))]))
+  }
   (system_blocks, out)
 }
 
@@ -394,12 +400,14 @@ pub fn build_anthropic_request_body(
   state : @state.AgentState,
   options : ChatOptions,
   stream : Bool,
+  system_note~ : String = "",
 ) -> Json {
   let body : Map[String, Json] = Map([])
   body["model"] = jstr(resolved.model.id)
   let (system_blocks, messages) = anthropic_messages_json(
     state.prompt.system_prompt,
     state.messages,
+    system_note~,
   )
   put_system(body, system_blocks)
   body["messages"] = Json::array(messages)

@@ -201,6 +201,7 @@ fn message_json(message : @message.Message, compat : ModelCompat) -> Json {
 fn messages_json(
   state : @state.AgentState,
   compat : ModelCompat,
+  system_note~ : String = "",
 ) -> Array[Json] {
   let out : Array[Json] = []
   // 基础 system prompt 在 state 里是单独一块（不在 messages 里），要显式放最前面。
@@ -214,6 +215,11 @@ fn messages_json(
   }
   for message in state.messages {
     out.push(message_json(message, compat))
+  }
+  // per-turn 自主收尾的 note 只在请求尾部出现：head + 全部历史逐字节不变，
+  // 自动前缀缓存仍命中，只有新尾巴计费。空串 = 机制关闭，请求体不变。
+  if !system_note.is_empty() {
+    out.push(jobj([("role", jstr("system")), ("content", jstr(system_note))]))
   }
   out
 }
@@ -347,16 +353,19 @@ fn apply_thinking(
 }
 
 ///|
-/// 组一次请求体：按协议分派（openai 分支 = 原实现，字节不变）。
+/// 组一次请求体：按协议分派（openai 分支 = 原实现，无 note 时字节不变）。
 pub fn build_request_body(
   resolved : ResolvedProvider,
   state : @state.AgentState,
   options : ChatOptions,
   stream : Bool,
+  system_note~ : String = "",
 ) -> Json {
   match resolved.protocol {
-    OpenaiCompletions => build_openai_request_body(resolved, state, options, stream)
-    AnthropicMessages => build_anthropic_request_body(resolved, state, options, stream)
+    OpenaiCompletions =>
+      build_openai_request_body(resolved, state, options, stream, system_note~)
+    AnthropicMessages =>
+      build_anthropic_request_body(resolved, state, options, stream, system_note~)
   }
 }
 
@@ -367,11 +376,12 @@ fn build_openai_request_body(
   state : @state.AgentState,
   options : ChatOptions,
   stream : Bool,
+  system_note~ : String = "",
 ) -> Json {
   let compat = resolved.model.compat
   let body : Map[String, Json] = Map([])
   body["model"] = jstr(resolved.model.id)
-  body["messages"] = Json::array(messages_json(state, compat))
+  body["messages"] = Json::array(messages_json(state, compat, system_note~))
   body["stream"] = json_bool(stream)
   if stream && compat.supports_usage_in_streaming {
     body["stream_options"] = jobj([("include_usage", json_bool(true))])

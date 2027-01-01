@@ -27,6 +27,17 @@ pub(all) struct ProviderHooks {
   ///
   /// 默认恒为 `false`：一次性 CLI 与测试的行为一个字都不变。
   should_abort : () -> Bool
+  /// 本回合没人在看（per-turn 自主收尾开关）。
+  ///
+  /// 语义仿 `should_abort`：谓词由调用方提供，effect 只在**组装请求时**问
+  /// 一次 —— 真则在请求尾部附一句 system note（见 `unattended_note`），假则
+  /// 请求体与不带机制时逐字节相同。不新增内核 action、不新增 state 字段、
+  /// 不进 `state.messages`与会话文件；head（`state.prompt.system_prompt`）
+  /// 永远不动。Web 桥在「最后一个读者离开且回合仍在跑」时置真、新回合开工
+  /// 按当时读者重估、回合结束清零；headless 恒真。
+  ///
+  /// 默认恒为 `false`。
+  unattended : () -> Bool
   /// 一个**安全的外部 action 入口**。
   ///
   /// effect 在流的分片边界 / 每条工具之前调它，界面在这里把「用户在生成中敲的
@@ -45,9 +56,18 @@ pub fn noop_hooks() -> ProviderHooks {
     on_thinking: async fn(_) { () },
     on_tool_progress: async fn(_, _) { () },
     should_abort: fn() { false },
+    unattended: fn() { false },
     on_tick: async fn(_) { () },
   }
 }
+
+///|
+/// 本回合没人在看时附在请求尾部的一句：oppi 式自主收尾。只说工作方式，
+/// 不覆盖任务事实 —— 也不能进 system head（前缀缓存靠 head 逐字节不动），
+/// 只在请求尾部出现，切换只发生在读者增减时刻。
+pub let unattended_note : String =
+  "You are running unattended: no one will answer questions or confirm choices, so work until the task is complete, " +
+  "verify the result yourself (run the relevant checks), and end with a concise summary of what changed and what you verified."
 
 ///|
 /// 一次流式调用。
@@ -62,7 +82,11 @@ async fn stream_completion(
   dispatch : @runtime.Dispatch,
 ) -> Unit {
   dispatch.send(@action.LlmStarted)
-  let body = build_request_body(resolved, state, options, true).stringify()
+  // per-turn 自主收尾：真 → 请求尾部附一句 system note。放尾部而不是拼进
+  // head：OpenAI-compat 的自动前缀缓存要求前缀逐字节相同，尾部追加让 head
+  // 与全部历史仍命中缓存，只有新尾巴计费。
+  let system_note = if (hooks.unattended)() { unattended_note } else { "" }
+  let body = build_request_body(resolved, state, options, true, system_note~).stringify()
   // 预算式降级的一次性提示（纯函数 body 生成器留下的）。
   let notice = take_thinking_notice()
   if !notice.is_empty() {
