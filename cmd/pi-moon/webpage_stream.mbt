@@ -134,6 +134,23 @@ fn bridge_output_excerpt(text : String) -> String {
 }
 
 ///|
+/// 结果摘录：尾部 2000 字符照旧；头尾截断后标记在文本中段、会被尾部摘录裁掉
+/// 时，把标记补回最前面，让卡片看得到「有省略 + 完整输出路径」。标记格式
+/// 只在 core/tools 一处定义（find_truncation_marker），这里不重复解析。
+fn bridge_result_excerpt(text : String) -> String {
+  let excerpt = bridge_output_excerpt(text)
+  match @tools.find_truncation_marker(text) {
+    Some(marker) =>
+      if excerpt.contains(marker) {
+        excerpt
+      } else {
+        marker + "\n…\n" + excerpt
+      }
+    None => excerpt
+  }
+}
+
+///|
 /// 工具卡片块的 content_block_start 载荷（原子下发 id / name / args，status=wip）。
 fn bridge_tool_start_json(index : Int, id : String, name : String, args : String) -> String {
   "{\"type\":\"content_block_start\",\"index\":" +
@@ -238,7 +255,7 @@ fn pi_tool_event_frames(
             } else {
               "ok"
             },
-            bridge_output_excerpt(@message.contents_text(result.content)),
+            bridge_result_excerpt(@message.contents_text(result.content)),
           ),
         ),
       )
