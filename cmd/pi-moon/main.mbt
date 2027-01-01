@@ -1235,7 +1235,13 @@ async fn run(args : CliArgs) -> Unit {
   let tool_lookup : (Array[String]) -> Array[@action.PromptToolDefinition] =
     match remote {
       Some(session) => fn(names) { session.definitions_for(names) }
-      None => fn(names) { @tools.definitions_for(names) }
+      None =>
+        fn(names) {
+          @tools.definitions_for(
+            names,
+            shell_default_timeout_seconds=config.shell.default_timeout_seconds,
+          )
+        }
     }
   // 新会话的声明清单：选择规则（`-t` 替换 / settings.defaultTools 的 +/- /
   // `--no-tools` / `--exclude-tools`）两种模式共用同一份（`selected_tools`，

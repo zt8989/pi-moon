@@ -117,6 +117,12 @@ pub fn is_builtin_tool(name : String) -> Bool {
 }
 
 ///|
+/// shell 工具的默认超时（秒）：单一事实源。settings.json 的
+/// `shell.defaultTimeoutSeconds` 缺省 / 非法时回落到这里；schema 文案、
+/// 工具描述与 exec 的实际生效值都引用它。`0` 表示显式关闭默认超时。
+pub let default_shell_timeout_seconds : Int32 = 300
+
+///|
 /// 把名字清单翻成「发给模型的工具定义」。
 ///
 /// 输出按 `builtin_tool_names` 的**声明顺序**排列（与 pi 的 `getTools()` 一致：
@@ -124,11 +130,12 @@ pub fn is_builtin_tool(name : String) -> Bool {
 /// `defaultTools` 的书写顺序变）。未知名字直接跳过。
 pub fn definitions_for(
   names : Array[String],
+  shell_default_timeout_seconds~ : Int32 = default_shell_timeout_seconds,
 ) -> Array[@action.PromptToolDefinition] {
   let out : Array[@action.PromptToolDefinition] = []
   for name in builtin_tool_names {
     if names.contains(name) {
-      match builtin_tool_definition(name) {
+      match builtin_tool_definition(name, shell_default_timeout_seconds~) {
         Some(definition) => out.push(definition)
         None => ()
       }
@@ -141,7 +148,10 @@ pub fn definitions_for(
 /// 一个工具的完整定义（名字 / 描述 / JSON schema 文本）。
 ///
 /// `parameters` 是 JSON 文本：provider 原样塞进请求体的 `function.parameters`。
-pub fn builtin_tool_definition(name : String) -> @action.PromptToolDefinition? {
+pub fn builtin_tool_definition(
+  name : String,
+  shell_default_timeout_seconds~ : Int32 = default_shell_timeout_seconds,
+) -> @action.PromptToolDefinition? {
   match name {
     "read" =>
       Some({
@@ -164,14 +174,14 @@ pub fn builtin_tool_definition(name : String) -> @action.PromptToolDefinition? {
     "bash" =>
       Some({
         name: "bash",
-        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Optionally provide a timeout in seconds.",
-        parameters: shell_parameters(),
+        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call.",
+        parameters: shell_parameters(shell_default_timeout_seconds~),
       })
     "powershell" =>
       Some({
         name: "powershell",
-        description: "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Optionally provide a timeout in seconds.",
-        parameters: shell_parameters(),
+        description: "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after " + shell_default_timeout_seconds.to_string() + "s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call.",
+        parameters: shell_parameters(shell_default_timeout_seconds~),
       })
     "grep" =>
       Some({
@@ -260,8 +270,10 @@ fn edit_parameters() -> String {
 }
 
 ///|
-fn shell_parameters() -> String {
-  "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}"
+fn shell_parameters(
+  shell_default_timeout_seconds~ : Int32 = default_shell_timeout_seconds,
+) -> String {
+  "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (default " + shell_default_timeout_seconds.to_string() + "; omit to use the default)\"}},\"required\":[\"command\"]}"
 }
 
 ///|

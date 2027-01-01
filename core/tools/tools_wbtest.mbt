@@ -245,6 +245,91 @@ async test "T10：bash 长输出头尾都在，标记路径的文件真实存在
 }
 
 ///|
+async test "T1/T2：bash 默认超时触发，文案平台分支正确" {
+  let t0 = @async.now()
+  let outcome = execute(".", {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"sleep 5\"}",
+  }, default_timeout_seconds=1)
+  let elapsed = @async.now() - t0
+  let text = @message.contents_text(outcome.content)
+  assert_eq(outcome.is_error, true)
+  assert_true(text.contains("timed out after 1 seconds"))
+  assert_true(text.contains("background"))
+  assert_true(text.contains("timeout"))
+  assert_true(elapsed < 4000)
+  // 平台分支（T2）：都说实话 —— 停了什么、后台怎么办、两条出路。
+  assert_true(text.contains("pass \"timeout\""))
+  if is_windows_env(@env.get_env_vars()) {
+    assert_true(text.contains("including background jobs, were stopped"))
+    assert_true(text.contains("detached from the shell"))
+  } else {
+    assert_true(text.contains("left running"))
+    assert_true(text.contains("poll the output file"))
+  }
+}
+
+///|
+async test "T3：单次 timeout 压过默认超时" {
+  let outcome = execute(".", {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"sleep 1.5; echo late\",\"timeout\":5}",
+  }, default_timeout_seconds=1)
+  assert_eq(outcome.is_error, false)
+  assert_true(@message.contents_text(outcome.content).contains("late"))
+}
+
+///|
+async test "T4：非法单次 timeout 不回落默认，大声失败" {
+  let outcome = execute(".", {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"echo hi\",\"timeout\":0}",
+  }, default_timeout_seconds=1)
+  assert_eq(outcome.is_error, true)
+  assert_true(@message.contents_text(outcome.content).contains("Invalid timeout"))
+}
+
+///|
+async test "T5：耗时附注只在 ≥ 阈值出现，非零退出保留既有句子" {
+  let slow = execute(".", {
+    id: "1",
+    name: "bash",
+    arguments: "{\"command\":\"sleep 1.3; echo done\"}",
+  }, slow_notice_seconds=1)
+  assert_true(@message.contents_text(slow.content).contains("[took "))
+  let fast = execute(".", {
+    id: "2",
+    name: "bash",
+    arguments: "{\"command\":\"echo quick\"}",
+  })
+  assert_false(@message.contents_text(fast.content).contains("[took"))
+  let failed = execute(".", {
+    id: "3",
+    name: "bash",
+    arguments: "{\"command\":\"exit 3\"}",
+  })
+  let text = @message.contents_text(failed.content)
+  assert_eq(failed.is_error, true)
+  assert_true(text.contains("exited with code 3"))
+  assert_false(text.contains("[took"))
+}
+
+///|
+test "T17：definitions_for 反映传入的默认超时，默认值是 300" {
+  let customized = definitions_for(["bash"], shell_default_timeout_seconds=600)
+  assert_eq(customized.length(), 1)
+  assert_true(customized[0].description.contains("600"))
+  assert_true(customized[0].parameters.contains("600"))
+  let default = definitions_for(["bash"])
+  assert_true(default[0].description.contains("300"))
+  assert_true(default[0].parameters.contains("300"))
+  assert_false(default[0].parameters.contains("no default timeout"))
+}
+
+///|
 async test "T22：输出文件保留规则 —— 未截断不留文件，截断保留且标记指向它" {
   // 未截断：save_full_output 不该被调，临时目录里没有本次的 output 文件。
   let quiet = execute(".", { id: "1", name: "bash", arguments: "{\"command\":\"echo hi\"}" })

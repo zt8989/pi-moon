@@ -27,6 +27,7 @@ fn test_config(
     },
     default_tools: field_string_array(settings_obj, "defaultTools"),
     compaction: @compact.default_settings(),
+    shell: { default_timeout_seconds: 300 },
     auth: parse_auth(Some(auth)),
     env: Map([]),
     agent_dir: "/tmp/pi",
@@ -139,6 +140,7 @@ test "内置 provider：deepseek + 环境变量 key，不需要 models.json" {
     default_thinking_level: "off",
     default_tools: None,
     compaction: @compact.default_settings(),
+    shell: { default_timeout_seconds: 300 },
     auth: Map([]),
     env,
     agent_dir: "/tmp/pi",
@@ -2717,6 +2719,7 @@ test "内置 anthropic：ANTHROPIC_API_KEY + api.anthropic.com；未知模型按
     default_thinking_level: "off",
     default_tools: None,
     compaction: @compact.default_settings(),
+    shell: { default_timeout_seconds: 300 },
     auth: Map([]),
     env,
     agent_dir: "/tmp/pi",
@@ -2747,6 +2750,7 @@ test "--list-models：模型级 api 差异标注；内置提示含 anthropic" {
     default_thinking_level: "off",
     default_tools: None,
     compaction: @compact.default_settings(),
+    shell: { default_timeout_seconds: 300 },
     auth: Map([]),
     env: Map([]),
     agent_dir: "/tmp/pi",
@@ -3762,4 +3766,36 @@ async test "anthropic summarization_call：URL、体、解析与 length 判定" 
         )
     }
   }
+}
+
+///|
+/// settings JSON → parse_shell 的取值与诊断数。
+fn shell_setting_of(settings_text : String) -> (Int32, Int) {
+  let parsed : Json = @json.parse(settings_text) catch { _ => Json::null() }
+  let settings : Map[String, Json] = match parsed {
+    Object(obj) => obj
+    _ => Map([])
+  }
+  let diagnostics : Array[String] = []
+  let shell = parse_shell(settings, diagnostics)
+  (shell.default_timeout_seconds, diagnostics.length())
+}
+
+///|
+test "T18：shell.defaultTimeoutSeconds 解析 —— 合法收、非法回落带诊断、0 关闭、24h 封顶" {
+  // 合法整数：直接收。
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":600}}"), (600, 0))
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":300.0}}"), (300, 0))
+  // 0 = 显式关闭默认超时，无诊断。
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":0}}"), (0, 0))
+  // 非法：负数 / 字符串 / 小数 / 布尔 → 回落 300 + 一条诊断。
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":-5}}"), (300, 1))
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":\"abc\"}}"), (300, 1))
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":0.5}}"), (300, 1))
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":true}}"), (300, 1))
+  // 超过 24h：夹到 86400 + 诊断。
+  assert_eq(shell_setting_of("{\"shell\":{\"defaultTimeoutSeconds\":999999}}"), (86400, 1))
+  // 缺键 / shell 不是对象：默认，无诊断。
+  assert_eq(shell_setting_of("{}"), (300, 0))
+  assert_eq(shell_setting_of("{\"shell\":[1,2]}"), (300, 0))
 }

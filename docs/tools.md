@@ -46,7 +46,8 @@ reducer ──► Cmd::RunTools(calls)
   `outcome_of`）；无重连、无超时 —— 失败折成 `is_error` 的结果，环照常走。
   会话中途断线 / fatal 后，当前调用折错误、之后的调用**立刻**失败（不挂死、
   不重连），路由链其余部分（本地 / 扩展）照常；逐行诊断以 `[rtools]` 前缀进
-  stderr（措辞带上宿主最近的噪音行）。
+  stderr（措辞带上宿主最近的噪音行）。远程工具不经 `execute_shell`：默认
+  超时与耗时附注不生效，由远程宿主自己管。
 - **启动**：连不上 / 握手失败直接退出（stderr `[rtools]` 前缀），不静默退回
   本地工具 —— 模型声明与真实可执行的必须一致。启动横幅出 `[Remote tools]`
   段：来源地址 + 当次生效的远程工具清单。
@@ -93,9 +94,15 @@ reducer ──► Cmd::RunTools(calls)
 
 ```json
 {
-  "defaultTools": ["bash", "powershell", "-powershell"]
+  "defaultTools": ["bash", "powershell", "-powershell"],
+  "shell": { "defaultTimeoutSeconds": 300 }
 }
 ```
+
+`shell.defaultTimeoutSeconds` 是 shell 工具的默认超时（秒）：不传 `timeout`
+参数时按它限时；`0` = 关闭默认超时（不限时，旧行为）；最大 86400（24h）。
+单次调用传合法 `timeout` 压过它；单次值非法仍是 `Invalid timeout` 错误，
+不会静默回落。
 
 解析规则（`core/tools` 的 `resolve_tool_selection`）：
 
@@ -160,7 +167,11 @@ spawn 进程（stdout / stderr → 同一个管道）
 ```
 
 - 输出**顺序**就是命令实际写的顺序（stdout / stderr 合并到一根管道，与 pi 同形）。
-- 超时会保留已经产生的输出：`Command timed out after N seconds` 追加在 partial 输出后面。
+- 默认超时 `shell.defaultTimeoutSeconds`（缺省 300s，`0` 关闭）：超时后保留已经
+  产生的输出，并把「停了什么、后台任务的下场、怎么改」（附`pass "timeout"`
+  与后台 / 加大超时两条出路）追加在 partial 输出后面；文案按平台说实话 ——
+  Unix 只杀 shell 本体与前台子进程（后台任务存活），Windows 连后台一并停。
+- 命令耗时 ≥ 30s 时结果末尾附 `[took Ns]`。
 - 完整输出最多留 8MB（`max_stream_bytes`），模型看到的仍是头尾各一份（头 1/3、尾 2/3，50KB / 2000 行上限）。超过 8MB 时留存的是**前** 8MB，截断标记会注明「尾」止于第 8388608 字节。
 - 进度不是状态：`ToolProgress` 只写 `state.tool_progress`，终值才进 `messages`。
 

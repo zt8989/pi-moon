@@ -324,6 +324,7 @@ fn web_test_config() -> @provider.PiConfig {
     default_thinking_level: "off",
     default_tools: None,
     compaction: { enabled: true, reserve_tokens: 16384, keep_recent_tokens: 20000 },
+    shell: { default_timeout_seconds: 300 },
     auth: Map([]),
     env: Map([]),
     agent_dir: "/tmp/pi",

@@ -19,6 +19,11 @@ import {
 
 supported_targets = "js+native"
 
+// shell 用例各自拉真的 bash 进程，且都带 1s 量级的超时窗口（T1/T3/T5 与
+// 既有的「超时保留输出」）；并发跑时 spawn 挤占 CPU 会输掉超时竞赛
+// （Windows 上 MSYS bash 初始化就要几百 ms）。串行跑才 deterministic。
+max_concurrent_tests = 1
+
 // 临时关 27/33（0027 弃用语法、0033 字面量段超长）：全仓统一压制渲染，B2 derive 迁移后移除本行
 warnings = "-79-67-27-33"
 
