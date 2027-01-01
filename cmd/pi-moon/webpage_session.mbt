@@ -46,6 +46,12 @@ struct KernelSession {
   /// 这条会话自己的中断标志：effect 表的 should_abort 读它；只由 /api/abort 置真
   /// （新回合开工时 observer 复位）。
   abort : @ref.Ref[Bool]
+  /// 本回合没人在看（per-turn 自主收尾）：最后一个读者离开且回合仍在跑时置真，
+  /// 新回合开工按当时读者重估，回合结束清零；中途挂读者不清（粘到回合结束 ——
+  /// 中途挂上的通常是排队请求的读者，它跳过当前回合的事件，当前回合的问题
+  /// 仍无人能答）。effect 组装请求时读它决定是否附自主收尾 note。与 abort
+  /// 同源规则：0 号条目必须与 main 传入的是同一个 Ref。
+  unattended : @ref.Ref[Bool]
   /// 事件日志：observer 同步追加；SSE 读者各持绝对游标（base + 下标）。
   events : @ref.Ref[Array[@action.AgentAction]]
   /// events[0] 的绝对序号（裁剪前缀时前移）。
@@ -67,13 +73,15 @@ struct KernelSession {
 /// 闭包进来。0 号条目与后续条目都经它造，保证 hooks / effect 表同一套。
 struct WebAgentFactory {
   /// restore 有值 → SessionRestored 装回；没有 → seed（prompt.init + model.init）。
-  /// abort 是这个 Agent 自己的中断标志。第四个参数是会话文件路径（state 的
-  /// session_path，工具执行时注入为 PI_MOON_SESSION —— 自会话编辑的集成口径；
-  /// --no-session 传空串）。造出来的 Agent 没有驱动任务，
+  /// abort 是这个 Agent 自己的中断标志；unattended 是它自己的「没人看」标志
+  /// （hooks 读，条目与工厂必须同一份，同 abort 的同源规则）。第五个参数是
+  /// 会话文件路径（state 的 session_path，工具执行时注入为 PI_MOON_SESSION ——
+  /// 自会话编辑的集成口径；--no-session 传空串）。造出来的 Agent 没有驱动任务，
   /// 工厂内部用 send 是安全的；observer 由调用方（web_attach_observer）另挂。
   create : async (
     String,
     @action.SessionRestoredData?,
+    @ref.Ref[Bool],
     @ref.Ref[Bool],
     String,
   ) -> @runtime.Agent
@@ -434,6 +442,8 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
     }
   }
   let abort = @ref.Ref(false)
+  // unattended 与 abort 同一同源规则：工厂 hooks 读的必须是条目上的这份。
+  let unattended = @ref.Ref(false)
   let session_id = match paths {
     Some(paths) => paths.id
     None =>
@@ -446,6 +456,7 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
     session_id,
     data,
     abort,
+    unattended,
     match paths {
       Some(paths) => paths.file
       None => ""
@@ -464,6 +475,7 @@ async fn web_registry_create(shared : WebShared, page_id : String) -> KernelSess
     writer: @ref.Ref(writer),
     agent,
     abort,
+    unattended,
     events: @ref.Ref([]),
     base: @ref.Ref(0),
     readers: @ref.Ref([]),
@@ -644,6 +656,7 @@ async fn web_recycle_agent(shared : WebShared, entry : KernelSession) -> Unit {
     snapshot.session_id,
     Some(web_saved_data(snapshot, writer_seq(entry.writer.val))),
     entry.abort,
+    entry.unattended,
     snapshot.session_path,
   )
   let carried : Array[@action.AgentAction] = []
@@ -716,12 +729,24 @@ fn web_attach_observer(entry : KernelSession) -> Unit {
       @action.UserMessage(_) => {
         // 新回合开工：上一轮的中断标志清掉，否则 provider 一进来就自我掐断。
         entry.abort.val = false
+        // 自主收尾标志按当时的读者重估（谁在开工时看着，谁就算有人看）。
+        entry.unattended.val = entry.readers.val.is_empty()
+        entry.dirty.val = true
+      }
+      @action.QueueDelivered(input) =>
+        // FollowUp 开工只发 QueueDelivered（内联开回合，不发 UserMessage /
+        // TurnStart），所以这里同样按当时读者重估；Steer 是回合内投递，
+        // 不重估。
+        if input.kind == @common.FollowUp {
+          entry.unattended.val = entry.readers.val.is_empty()
+        }
+      @action.TurnEnd => {
+        entry.unattended.val = false
         entry.dirty.val = true
       }
       @action.ToolResult(_)
       | @action.CompactDone(_)
-      | @action.ConversationReset(_)
-      | @action.TurnEnd => entry.dirty.val = true
+      | @action.ConversationReset(_) => entry.dirty.val = true
       _ => ()
     }
     if action is @action.TurnEnd && entry.readers.val.is_empty() {
@@ -921,7 +946,9 @@ fn web_reader_add(entry : KernelSession, cursor : @ref.Ref[Int]) -> Int {
 }
 
 ///|
-/// 摘除读者（正常收尾与连接断开都要走）。
+/// 摘除读者（正常收尾与连接断开都要走）。摘掉最后一个读者且回合仍在跑 →
+/// 本回合已无人看，置自主收尾标志（粘到回合结束；中途再挂读者不清 ——
+/// 那是排队请求的读者，当前回合的问题仍无人能答）。
 fn web_reader_release(entry : KernelSession, id : Int) -> Unit {
   let kept : Array[(Int, @ref.Ref[Int])] = []
   for reader in entry.readers.val {
@@ -930,6 +957,9 @@ fn web_reader_release(entry : KernelSession, id : Int) -> Unit {
     }
   }
   entry.readers.val = kept
+  if kept.is_empty() && entry.running.val {
+    entry.unattended.val = true
+  }
 }
 
 ///|

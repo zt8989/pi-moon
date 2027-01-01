@@ -6,7 +6,11 @@ import {
 }
 
 // Values
+pub let builtin_session_skill : String
+
 pub fn context_display_path(String, String, String) -> String
+
+pub async fn ensure_builtin_skills(String, Array[String]) -> Unit
 
 pub fn escape_xml(String) -> String
 

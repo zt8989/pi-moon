@@ -369,10 +369,6 @@ fn build_system_prompt(
         lines.push(guideline)
       }
     }
-    lines.push("")
-    lines.push(
-      "In addition to the tools above, you may have access to other custom tools depending on the project.",
-    )
   }
   if !context_files.is_empty() {
     lines.push("")
@@ -1154,6 +1150,14 @@ async fn run(args : CliArgs) -> Unit {
     Some(home) => home
     None => env.get("HOME").unwrap_or("")
   }
+  // 内置 session 技能首启物化（<agent dir>/skills/session/SKILL.md，已存在
+  // 则不碰）：prompt 里只留一行指引，全文走普通技能装载。写在技能装载前，
+  // 这样首次启动的清单里就有它。写失败只记诊断，与技能装载同一口径。
+  let builtin_skill_diagnostics : Array[String] = []
+  @context.ensure_builtin_skills(config.agent_dir, builtin_skill_diagnostics)
+  for diagnostic in builtin_skill_diagnostics {
+    eprintln("[skills] " + diagnostic)
+  }
   let skill_registry = @context.load_skill_registry(
     cwd,
     config.agent_dir,
@@ -1437,8 +1441,10 @@ async fn run(args : CliArgs) -> Unit {
   // 0 号条目与后续条目都经工厂造，保证 hooks / effect 表 / 宿主锁同一套。
   if web_mode {
     let web_factory : WebAgentFactory = {
-      create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
-        let hooks = provider_hooks(abort, true, args.show_thinking, args.show_tool_progress)
+      create: async fn(session_id, restore, abort, unattended, session_path) -> @runtime.Agent {
+        // unattended 读条目自己的 Ref（同 abort 的同源规则）：读者增减时刻由
+        // 桥置位，hooks 只在组装请求时问一次。
+        let hooks = provider_hooks(abort, true, args.show_thinking, args.show_tool_progress, unattended=fn() { unattended.val })
         let table = match remote_executor {
           Some(runner) =>
             @provider.effect_table_with_hooks(config, options, hooks, external?, remote=runner)
@@ -1486,14 +1492,16 @@ async fn run(args : CliArgs) -> Unit {
         agent
       },
     }
-    // abort Ref 必须同源：工厂造 agent0 时 hooks 的 should_abort 读它，
-    // run_web_server 里 0 号条目的 abort 也是它 —— /api/abort 对 0 号/被收养
-    // 条目才有效（评审 F1）。
+    // abort / unattended Ref 必须同源：工厂造 agent0 时 hooks 读它们，
+    // run_web_server 里 0 号条目的两个字段也是它们 —— /api/abort 对 0 号/被收养
+    // 条目才有效，0 号条目的无头 API 请求（有读者在读）不算「没人看」（评审 F1）。
     let abort0 : @ref.Ref[Bool] = @ref.Ref(false)
+    let unattended0 : @ref.Ref[Bool] = @ref.Ref(false)
     let agent0 = (web_factory.create)(
       session_id,
       restore_data,
       abort0,
+      unattended0,
       match paths {
         Some(paths) => paths.file
         None => ""
@@ -1521,6 +1529,7 @@ async fn run(args : CliArgs) -> Unit {
       agent0,
       config,
       abort0,
+      unattended0,
       web_factory,
       writer,
       paths,

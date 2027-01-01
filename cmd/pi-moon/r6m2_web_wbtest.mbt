@@ -13,9 +13,10 @@
 /// 指定的累计用量（超不超阈值由它决定）。
 fn web_compact_factory(usage_total : Int32) -> WebAgentFactory {
   {
-    create: async fn(session_id, restore, abort, session_path) -> @runtime.Agent {
+    create: async fn(session_id, restore, abort, unattended, session_path) -> @runtime.Agent {
       let _ = session_path
       let _ = abort
+      let _ = unattended
       let table : @runtime.EffectTable = {
         run_agent: async fn(state, dispatch) {
           dispatch.send(@action.LlmStarted)
