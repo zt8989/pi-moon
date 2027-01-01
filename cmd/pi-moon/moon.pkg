@@ -62,5 +62,7 @@ options(
     // per-turn 自主收尾（unattended）的桥侧接线测试：复用 webpage_wbtest 的
     // helper（native-only，同 r6m2 的规限）。
     "webpage_unattended_wbtest.mbt": [ "native" ],
+    // 工具卡片帧的状态机测试（native-only，同 webpage_stream 的规限）。
+    "webpage_card_wbtest.mbt": [ "native" ],
   },
 )
