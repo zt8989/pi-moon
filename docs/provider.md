@@ -258,11 +258,49 @@ input_json_delta / thinking_delta）/ `content_block_stop` / `message_delta` /
 
 ### usage
 
-`input_tokens + cache_creation + cache_read` 全算进 prompt（Anthropic 的
-`input_tokens` 不含缓存命中，而压缩阈值靠 input 正确）；`output_tokens`（含
-thinking）进 completion；`output_tokens_details.thinking_tokens` 进 reasoning
-（用于 `reasoning_ratio`）。usage 分两拍：`message_start` 记初值、`message_delta`
-记终值，非零字段覆盖。
+两种协议形态统一解析到同一套分口径字段，与网关台账（magpie
+`usage.jsonl`）一一对应：
+
+| pi-moon 字段 | openai-completions 上游字段 | anthropic-messages 上游字段 | 台账字段 | 计价 |
+| --- | --- | --- | --- | --- |
+| `input_tokens` | `max(0, prompt_tokens − cached − cache_write)`（`prompt_tokens` **含**缓存，要减） | `input_tokens`（**不含**缓存，直接取） | `in` | `cost.input` |
+| `cache_read_tokens` | `prompt_tokens_details.cached_tokens` → `prompt_cache_hit_tokens`（DeepSeek）→ 顶层 `cached_tokens`（Kimi），按优先级取第一个**存在**的键（显式 0 也算存在） | `cache_read_input_tokens` | `cache_read` | `cost.cacheRead`（缺键 = input 全价） |
+| `cache_creation_tokens` | `prompt_tokens_details.cache_write_tokens` | `cache_creation_input_tokens` | `cache_write` | `cost.cacheWrite`（缺键 = input 全价；显式 0 = 免费） |
+| `output_tokens` | `completion_tokens`（**含** reasoning） | `output_tokens`（**含** thinking） | `out` | `cost.output` |
+| `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` → 顶层 `reasoning_tokens` | `output_tokens_details.thinking_tokens` | `reasoning` | ⊂ output，不单独计价 |
+| `total_tokens` | input + cache_read + cache_creation + output | 同左 | — | 上下文占用（压缩阈值用），不展示 |
+
+openai 侧唯一解析实现在 `parse_usage`（独立 `choices:[]` usage 帧与搭在收尾
+chunk 上的 usage 同一份代码）；anthropic 侧 `message_start` / `message_delta`
+共用 `anthropic_usage`。usage 分两拍时按字段**非零替换**（两拍是快照不是两次
+调用）；跨调用相加发生在会话累计（`session_usage`），不在流内。
+
+成本公式（与 pi 的 `calculateCost` 同形）：
+`(input×cost.input + cacheRead×cost.cacheRead + cacheWrite×cost.cacheWrite +
+output×cost.output) / 1e6`。`models.json` 的 `cost.cacheRead` /
+`cost.cacheWrite` 键缺失时按 `cost.input` 全价计（宁可多报不少报；显式 0 =
+免费）。
+
+#### 末行展示与对账
+
+`-p` 跑完后 stderr 末行是两行：行 1 = 会话累计（前缀
+`[provider/model] <stop>  步=N  tokens:` 与修前逐字节一致；`in` 不含缓存；
+`(+N cache)` 仅缓存命中非零时出现），行 2 缩进，是「本次 / 末步」明细：
+
+```text
+[p/m] 模型说完了  步=2  tokens: 7451 in (+7296 cache) / 156 out  cost: 0.0014145
+  本次 7451 in (+7296 cache) / 156 out（思考 132）· 末步 104 in (+7296 cache) / 23 out
+```
+
+与台账对账（`node scripts/reconcile-usage.mjs --model <provider/model> --
+<pi-moon 参数…>`）：任一窗口内 `Σ 台账.in == 行1 in`、`Σ cache_read ==
+(+N cache)`、`Σ out == 行1 out`、`Σ reasoning == 思考`、`Σ cache_write ==
+cache写`、台账行数 == 本进程 LLM 调用次数，逐字段误差为 0。台账没有 cost
+字段，成本只能按价目表验算。
+
+口径注意：台账的 `in` 不含缓存；修前版本的会话文件里 `input_tokens` 含缓存
+且无缓存分栏 —— 恢复旧文件后累计的 `in` 仍是旧口径，与台账不可比（新文件
+才是分口径）。
 
 ### 错误信封
 
@@ -364,6 +402,7 @@ echo "总结这段日志" | pi-moon --no-trace
 $ pi-moon -p "用一句话解释什么是 Elm 架构" --thinking off --no-trace
 Elm 架构是一种把界面程序拆成 Model、View、Update 三部分、以单向数据流运转的 UI 组织模式。
 [workbuddy/cn:deepseek-v4.1-flash] 模型说完了  步=1  tokens: 90 in / 67 out
+  本次 90 in / 67 out · 末步 90 in / 67 out
 ```
 
 轨迹（stderr）：
@@ -390,8 +429,17 @@ Elm 架构是一种把界面程序拆成 Model、View、Update 三部分、以�
   不掐回合。
 - **OAuth 凭证不认。** `auth.json` 里只有 `key`（api_key）会被使用。
 - **价格**：`models.json` 的模型没写 `cost` 时，`tokens` 照常显示，`cost` 不显示。
+  缓存单价缺键按 input 全价计；显式 0 免费。不实现 `cacheWrite1h`（1 小时写入
+  2× input）与阶梯价（`tiers`）。
 - **不读系统代理环境变量**：`@http` 客户端不会自动用 `HTTPS_PROXY`。需要走代理时
   目前只能直连；加 `--proxy` 是后续的事。
+- **网关 anthropic 路径的两拍口径可能不一致**：个别兼容网关（实测 zai
+  anthropic-compat 专线）的 `message_delta` 会把缓存命中的 token 重新计入
+  `input_tokens`（delta.input = start.input + cache_read），而 `message_start`
+  按标准语义只报非缓存部分。非零替换（pi 同口径）后这类调用的 `in` 会比
+  台账多出恰一份 `cache_read`（台账只取 delta 拍、缓存记 0）。这是上游两拍
+  自相矛盾，不是记账错误；冒烟对账遇到 `Σ台账.in − 行1 in == Σcache_read`
+  先查这个。
 - **静默但存活的阶段会被 idle 掐（设计取舍，不是 bug）**：连接活着但
   **没有模型事件**的阶段 —— 上游排队只发 `: ping` / 空包（#59 的 12 分钟
   排队正是此类）、服务端工具执行（OpenRouter web-search 的

@@ -37,7 +37,7 @@ trace JSONL 的格式直接作为 session 文件格式，独立的 trace 层级�
 | `type: session`（header） | version / id / timestamp / cwd | 文件第一次落盘时（恢复旧文件不重写） |
 | `model.init` | provider / model / thinking / 能力 / context window | 首次，以及模型或档位变化时 |
 | `message` | 一条对话消息（user / assistant / toolResult / system） | 消息第一次出现时 |
-| `compact` | 压缩后的**整份** messages（重置历史） | `state.compaction_epoch` 变化时 |
+| `compact` | 压缩后的**整份** messages（重置历史）；可选 `usage`：摘要那一次调用的用量（修前文件没有） | `state.compaction_epoch` 变化时 |
 | `prompt.init` | system prompt + **装载时**那批工具（head） | 会话第一次落盘时 |
 | `tools.changed` | **当前**工具集（中途换过才有） | 工具集第一次落盘时，以及此后每次变化时 |
 | `add` | 轨迹节点的**完整**字段（带 `seq`） | 节点第一次出现时 |
@@ -47,6 +47,21 @@ trace JSONL 的格式直接作为 session 文件格式，独立的 trace 层级�
 轨迹用 `add` + `close` 而不是每次写整棵树：长会话里只有新节点和「刚闭合」的
 节点会产生新行。回放时先逐条 `add`，再应用 `close`，最后重算 tip
 （`@trace.recompute_tip`：按插入顺序最后一个闭合且会推进 tip 的节点）。
+
+### 用量累计怎么回放
+
+恢复会话时 `session_usage`（CLI 末行的「会话累计」）从文件全量重算：
+
+- 每条 `message` 记录里 assistant 消息的 `usage` 逐条相加（含后来被 compact
+  吞掉的历史 —— 它们作为 `message` 记录计过费，compact 重置历史不会重置账）；
+- 每条 `compact` 记录的顶层 `usage`（摘要那一次调用的用量）相加；
+- `compact.messages` 里的 usage **不**重复计（kept 尾巴此前已作为 `message`
+  记录计过）；`project` 记录不计（投影不是计费调用）；
+- 修前文件没有缓存分栏与 `compact.usage`：缺键按 0，摘要调用用量缺失不可
+  补；且旧文件 `input_tokens` 含缓存，恢复后的 `in` 与台账不可比。
+
+压缩完成时 `last_compaction.usage` 记下摘要调用的用量，落盘器写 `compact`
+记录时带上，下次恢复才能把这次摘要计回累计。
 
 坏行直接跳过——崩溃时最后一行可能是截断的 JSON，不影响前面的记录。
 
