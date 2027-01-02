@@ -1,6 +1,6 @@
 # pi-moon 全量迁移到 Go：分阶段迁移总计划
 
-> 状态：**已拍板**（D1–D11 与舍弃清单 X1–X13（X13 已定案关闭）于 2027-01-02 由 owner 确认，r8 落实三点确认，见 §0.3 与附录 E 修订记录）· 日期 2027-01-02
+> 状态：**已拍板**（D1–D11 与舍弃清单 X1–X13（X13 已定案关闭）于 2027-01-02 由 owner 确认，r9 补入 issue 覆盖对照，见 §0.3 与附录 E / F）· 日期 2027-01-02
 > 基线：`origin/master` = `2963739`（2027-01-01，P1–P4 已合入）；集成分支 `zt8989/go-migration` 已建并推远端（查证日指向 `bee1492`，自主分支切出，已含阶段 0 脚手架 / CI / golden 首批语料），阶段分支 `zt8989/go-phase0` 已建；本计划文档在 `zt8989/plan-go-migration`（在 master 之上三个文档提交）
 > 输入：[docs/research/go-migration.md](../research/go-migration.md)（调研，b3ad875）· owner 指令（全量迁移到 Go；基于 zendev-sh/goai；可适当舍弃特性；流程 = GLM-5.4 规划 → pi 编码 → GLM-5.4 评审循环）· **工具行为双态：核心默认 = pi 上游 tools 源码（`earendil-works/pi` @ `fb582c9`，v1.12.0）；插件 `oppi` = oppi 派生行为（`huggingface/oppi` @ `7524422`，`extension/oppi.ts`；规范参照 = MoonBit P1–P4 实现）**
 > 性质：本轮只出计划；pi-moon 主线（MoonBit 树）不在本计划改动范围。本文所有外部事实除注明外均于 2027-01-02 用 `gh api` 与本地克隆（goai `7673054`；pi `fb582c9`；oppi `7524422`）核实。
@@ -10,7 +10,7 @@
 
 ### 0.1 一句话
 
-把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（**直接依赖上游 tag，不 fork、不 vendor、不打补丁**；它不覆盖的特性按舍弃处理），其余按包自底向上直译，**以 MoonBit 实现（冻结基线）与 golden 语料为行为规范；仅工具行为与工具相关 prompt（阶段 3）改为双态：核心默认按 pi 上游形态，oppi 派生的 P1–P4 做成插件、启用后覆盖默认（D10 / D11）**；分 8 个阶段（0–7）**全程在独立分支体系上推进**（阶段分支 `zt8989/go-phase<n>` → 集成分支 `zt8989/go-migration`），全部阶段完成并总验收后由一次终局 PR 合入 master；**MoonBit 主线已立即完全冻结**（在途的 oppi P1–P4 修复收尾后仍合入，其最终实现 = Go 移植的行为规范参照，之后不再有任何 MoonBit 改动）；终局 PR = 加入 `go/` 全部代码 + 删除 MoonBit 代码（§5.5）；单人口径 4.5–6 人月（含评审返工）。
+把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（**直接依赖上游 tag，不 fork、不 vendor、不打补丁**；它不覆盖的特性按舍弃处理），其余按包自底向上直译，**以 MoonBit 实现（冻结基线）与 golden 语料为行为规范；仅工具行为与工具相关 prompt（阶段 3）改为双态：核心默认按 pi 上游形态，oppi 派生的 P1–P4 做成插件、启用后覆盖默认（D10 / D11）**；分 8 个阶段（0–7）**全程在独立分支体系上推进**（阶段分支 `zt8989/go-phase<n>` → 集成分支 `zt8989/go-migration`），全部阶段完成并总验收后由一次终局 PR 合入 master；**MoonBit 主线已立即完全冻结**（在途的 oppi P1–P4 修复收尾后仍合入，其最终实现 = Go 移植的行为规范参照，之后不再有任何 MoonBit 改动）；终局 PR = 加入 `go/` 全部代码 + 删除 MoonBit 代码（§5.5）；单人口径 4.5–6 人月（含评审返工）。**全部历史 issue（含已关闭）的 Go 处置见附录 F。**
 
 ### 0.2 与调研结论的对齐与分歧
 
@@ -554,4 +554,76 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 | 2027-01-02 | r5（9eaf2f1） | owner 指示基准切换（经一次范围收窄）：**仅工具实现改以上游 pi 的 tools 源码为基准**（D10，`earendil-works/pi` @ `fb582c9`，v1.12.0；超时 / 输出处理 / 截断 / 错误语义以 pi 为准）；provider / loop / session / Web / compact / context 维持 pi-moon 冻结实现 + golden 语料为规范。新增 §0.4「工具行为基准」（映射表、翻转项 T1–T6：P1 默认超时、P2 输出文件直写、P3 头尾截断、仅 shell 暴露面、`edit` 严格匹配、`read` / `find` 差异，及不在范围的非工具项清单；工具类 golden 冲突以 pi 为准并标注 `deviation-from-pi`）；X13（工具增强默认按 pi、owner 勾选保留）；C3 改为 pi 基准并把 P4 移到 C6（规范仍是 MoonBit）；§3.0 工具行、阶段 0 项 5、阶段 3（目标 / 工作项 / 验收）、§3.2 录制纪律、§3.3 项 5 同步；附录 D 补 pi 工具事实。曾一度把基准切换到全部章节（provider / loop / usage / 重试等），经 owner 澄清收窄，未提交 |
 | 2027-01-02 | r6（31ec631） | owner 补充：工具行为的参照源**从「仅 pi 上游」扩展为「pi 上游 + oppi 插件更新」**（D10；`huggingface/oppi` @ `7524422`，`extension/oppi.ts` 替换四个默认工具与 system prompt；冲突以 oppi 为准）。§0.4 重写：基准两件套、裁定规则（P1–P4 正是来自 oppi，r5 的 T1–T3 翻转作废）、三方对照表（默认超时、超时停谁、输出处理、截断、进度条、工具集、参数校验、edit、read、失败语义、流式更新、工具相关 prompt）、引用 `oppi-optimization.md` §1.4 七条不要 / 七条高分共性作为负面 / 正面清单（逐条对应实现点与场景用例）、X13 重定位（只剩无来源扩展与 owner 决策项）、golden 规则改标 `deviation-from-baseline`；阶段 3 验收增加 oppi 源码与 `tests/scenarios.py` 12 场景（W8，与 §2 X10 互引）、`mock_llm.py` 驱动 Go 二进制的对照方式；C3 / C6（工具相关 prompt 段落基准 = oppi `systemPrompt`）/ X10 / §3.0 工具行 / 附录 D 同步 |
 | 2027-01-02 | r7（93bb6f5） | owner 定案（X13 关闭）：**核心工具默认行为 = pi 上游形态**（无默认超时、滚动缓冲 + 超限临时文件、尾部截断 2000 行 / 50KB、默认暴露面 read / bash / edit / write；T1–T6 全部按 pi 侧，P1–P4 不带入默认）；**oppi 派生行为（P1–P4）做成插件**（D11：内置插件包 `go/internal/plugins/oppi`，对标 oppi 的 `registerTool` + `before_agent_start` 形态，启用后覆盖默认；规范参照 = MoonBit P1–P4 实现，oppi.ts 为来源与对照）。§0.4 重写为双态对照表（默认 = pi / 插件 = oppi）+ 负面 / 正面清单逐条标归属 + 12 场景到两态的映射 + 插件形态；阶段 3 验收拆为默认态（pi 用例 + `scenarios.py` pi 列）与插件开启态（`scenarios.py` oppi 列 + MoonBit P1–P4 用例 + 工具类 golden）；阶段 2 补「插件接缝」设计要求（分层注册表、prompt / 请求组装钩子、定义由注册项提供、进度开关、插件配置）与假插件验收；§1.2 增 `plugins/oppi`；C3 / C6 / X10 / X13（定案）/ §3.0 / §5.5 / §7 K4 / §6 R16 同步 |
-| 2027-01-02 | r8（本次） | owner 三点确认落实：① 默认暴露面按 pi 四件套执行，powershell 保持内置、经 `defaultTools` 可开启，README 提示（D10 / D11、§0.4、§5.5 README 行）；② W4（`\r` 折叠）/ W5（别名与缺参全表）/ W6（`edits[]` + diff 回显 + 图片带路径）并入 `oppi` 插件，插件开启态可过 `scenarios.py` 全部 12 场景，issue #82 的 W4 / W5 / W6 标注「随 oppi 插件落地」（§0.4 双态对照表与清单的归属列由「插件候选」改「插件」、12 场景映射、X10 / X13 / C3 / 阶段 3 验收同步）；③ 确认 `oppi.ts` 不直接复用、插件逻辑按 MoonBit P1–P4（含 W4–W6）移植进 `go/internal/plugins/oppi`，与阶段 6 bun 宿主扩展为同一接缝两条通道（§0.4 插件形态、D11） |
+| 2027-01-02 | r8（8677bc3） | owner 三点确认落实：① 默认暴露面按 pi 四件套执行，powershell 保持内置、经 `defaultTools` 可开启，README 提示（D10 / D11、§0.4、§5.5 README 行）；② W4（`\r` 折叠）/ W5（别名与缺参全表）/ W6（`edits[]` + diff 回显 + 图片带路径）并入 `oppi` 插件，插件开启态可过 `scenarios.py` 全部 12 场景，issue #82 的 W4 / W5 / W6 标注「随 oppi 插件落地」（§0.4 双态对照表与清单的归属列由「插件候选」改「插件」、12 场景映射、X10 / X13 / C3 / 阶段 3 验收同步）；③ 确认 `oppi.ts` 不直接复用、插件逻辑按 MoonBit P1–P4（含 W4–W6）移植进 `go/internal/plugins/oppi`，与阶段 6 bun 宿主扩展为同一接缝两条通道（§0.4 插件形态、D11） |
+| 2027-01-02 | r9（本次） | owner 指示「被关闭的 issue 也要加入」：新增**附录 F「issue 覆盖对照」**——A 功能已实现类（#8、#13、#49、#37、#38、#77、#80、PR #79）逐条映射到阶段与验收面（#49 的校验落点修正为 `webpage_bridge.mbt`，属阶段 5，依赖阶段 1 模型目录）；B 产品方向类 #22–#35（14 项）标注「永久关闭，除非 owner 复活 rabbita 方向」并单行说明去留现状；C 缺陷类 #48（随 js 后端舍弃）、#46（后端阶段 5，前端按钮接线推迟到迁移后）；另补 D「其余已关闭 issue」逐条归组（#1–#7、#9–#12、#14–#20、#36、#41、#45、#51、#59、#60、#62、#68、#70）与 E「仍 open 的 issue 登记」（含 X1 / X10 / 阶段 1 已覆盖项），确保无范围静默消失；§0.1 加指引句 |
+
+## 附录 F · issue 覆盖对照（含已关闭；状态与关闭落点于 2027-01-02 用 `gh` 核实）
+
+### F.A 功能已实现类（Go 版对齐行为，标注阶段与验收面）
+
+| issue | Go 版处置 | 一句话理由（含 MoonBit 落点） | 验收面 |
+| --- | --- | --- | --- |
+| #8 settings.json 包消费 + 横幅全名册 | **阶段 0**（config：`packages` 解析与诊断）+ **阶段 6**（包声明进扩展 / 技能 / prompt 模板注册表）+ **阶段 7**（横幅名册） | 已在 master 实现：`core/packages/packages.mbt`（`npm:` 条目解析、诊断）、`cmd/pi-moon/main.mbt`（一次解析三处消费、横幅列模型与工具全名册）；Go 版同口径 | settings.json 含 `packages` 时横幅列全名册；三项消费各一条用例 |
+| #13 包扩展进发现与装载 | **阶段 6**（ext 为降级项 X2）：对齐口径 = 发现顺序 explicit → user → project → package、本地赢重名、包扩展标签用包名前缀（`包名` / `包名:目录` / `包名:全路径`）、与本地扩展同一条装载管线；不追求 pi 官方示例之外的边角 | 已在 master 实现：`core/ext/discover.mbt`、`prepare.mbt`（`ExtOrigin::Package`）；Go 版按 X2 降到阶段 6，先把发现 + 装载 + 标签做齐 | `prepare_wbtest` / `serve_wbtest` 假宿主用例；真 bun 组与 70/70 装载率 |
+| #49 模型头校验（占位模型名经 `x-pi-moon-model` 污染内核 → 404） | **阶段 5**（桥的 `x-pi-moon-model` 头按内核模型清单校验，不在清单即忽略当前模型并打诊断），依赖 **阶段 1** 的模型目录 | 修正在 `cmd/pi-moon/webpage_bridge.mbt`（头 → `ModelSpec` 解析、「忽略 x-pi-moon-model=…」日志；提交 4364ceb），不在 `core/provider`；Go 版同口径 | `webpage_wbtest` 的模型头用例（未选模型 / 非法 id / 同 id 多 provider） |
+| #37 页面「新会话」重置内核会话 | **阶段 5**（新会话 = 新文件 + 新 Agent，不借 ConversationReset；删会话只解绑，文件保留） | 已在 master 实现：`cmd/pi-moon/webpage_session.mbt`（`web-bindings.jsonl` 索引与墓碑） | `webpage_wbtest` / `r6m2_web_wbtest` 的新会话与解绑用例 |
+| #38 页面多会话 ↔ 内核会话绑定 | **阶段 5**（`x-pi-moon-session` → 内核会话；注册表、服务重启按索引懒加载） | 已在 master 实现：`webpage_session.mbt`、`webpage_server.mbt`（`web_bindings_load`） | 同上 + 重启懒加载用例 |
+| #77 usage 记账与网关台账对齐 | **阶段 1**（已覆盖 C1）：usage 六字段归一（input 减缓存、三级回落、两拍非零替换）、成本公式、末两行展示、`reconcile-usage.mjs` 对账 | 已在 master 实现：`core/provider/endpoint.mbt`（`TokenUsage`）、`anthropic_sse.mbt`（`anthropic_usage`）、`scripts/reconcile-usage.mjs` | magpie 实跑对账逐字段误差 0 |
+| #80 SSE 心跳与删静默看门狗 | **阶段 5**（已覆盖 C5）：出站 SSE 静默期每 15s 一条 `: keepalive`，删 2 分钟静默看门狗，连接层写失败才摘读者 | 已在 master 实现：`cmd/pi-moon/webpage_stream.mbt`（`WEB_KEEPALIVE_MS = 15000`；提交 e2f194f） | 长工具执行 ≥ 2 分钟不收流 |
+| #79（PR，已关闭未合并）webui s3 轨迹标签页 | **重评估，排在迁移之后**：阶段 5 保留 `GET /api/sessions/{id}/trace` 契约并登记其未合并后端需求（`webpage_trace.mbt` 的记录表 / 时间轴数据）；前端标签页（`web/chat-demo` 的 SessionTabs 等补丁）在终局 PR 后另立 issue | 已按冻结处置关闭（§5.4）；迁移期「前端零改动」，不在迁移内做 | 阶段 5 契约测试覆盖 trace 路由；重评估 issue 在阶段 7 总验收后开 |
+
+### F.B 产品方向类
+
+| issue | Go 版处置 | 一句话理由 | 验收面 |
+| --- | --- | --- | --- |
+| #22–#35「Web 端 rabbita 平台」系列（14 项：bot 形态、服务骨架、prefactor、工作台、群聊、chief 名册、脑手分离、异步车道、通知、交互组件、轨迹抽屉、会话运转、附件、文档） | **永久关闭，除非 owner 复活 rabbita 方向** | 2026-11 chat-demo 路线确定前的旧产品方向规划，经核实从未实施，已被 chat-demo 嵌入页路线取代（#36，落地于 #45 / #52）；关闭评论已注明可随时重开 | — |
+
+**rabbita 方向去留现状（单行说明，不展开设计）**：已归档、未实施、被 chat-demo 嵌入页路线取代；Go 版沿用 chat-demo 路线（C5），不设计、不实现 rabbita 平台。
+
+### F.C 缺陷类
+
+| issue | Go 版处置 | 一句话理由 | 验收面 |
+| --- | --- | --- | --- |
+| #48（open）js 目标 ToolCallDraft 启动即 panic | **舍弃**（随 js 后端按 X1 舍弃而关闭，建议标 wontfix） | Go 后端无此问题；`*_js.mbt` 不迁 | — |
+| #46（open）页面「停止生成」按钮应中断内核回合 | **阶段 5**（后端：`POST /api/abort` 定向中断 → 内核 `AbortRequest`，LLM 流与运行中的工具都停；中断接缝在阶段 2 预留）+ **前端按钮接线推迟到迁移后**的前端迭代 | 后端契约已在 C5；页面按钮接 `/api/abort` 是 chat-demo 补丁，受「前端零改动」约束 | 阶段 5：中断运行中回合（含工具执行中）的契约测试；前端 issue 在阶段 7 总验收后开 |
+
+### F.D 其余已关闭 issue（归组登记，防丢失）
+
+| issue | Go 版处置 | 一句话理由 |
+| --- | --- | --- |
+| #1–#7 RemoteReActAgent 系列（loop 与 execute 分离、行协议 RPC 解耦、远程工具客户端、失败与生命周期、真工具宿主、开关与横幅、文档与验收） | **阶段 6**（rtools 为降级项 X3，与 ext 共用 `internal/rpc`） | 已在 master 实现（`core/rtools`、`core/rpc`、`tool_host.mjs`），Go 版按 X3 降到阶段 6 |
+| #9 包清单解析（settings.json packages） | **阶段 0**（config） | 与 #8 同批（`core/packages/packages.mbt`） |
+| #10 横幅 [Skills] 全名册 | **阶段 7**（横幅），数据来自 **阶段 2**（`internal/context` 技能注册表） | 已在 `main.mbt` |
+| #11 扩展装载结果与运行期名册分离 | **阶段 6**（ext 装载结果 vs 运行期名册） | 已在 `core/ext` |
+| #12 包技能与包 prompt 模板进注册表 | **阶段 6**（packages → skills / prompt 模板） | 已在 `core/packages` + `core/context` |
+| #14–#20 扩展宿主系列（重包扩展装载、移除 JS 层路径沙盒、直接装载源码、删打包与产物、缓存键 / 计划分叉退役、文档口径、真机名册验收） | **阶段 6**（ext 降级口径：无沙盒、直接装载源码、缓存键、真 bun 组） | 已在 master 实现；Go 版按 X2 降到阶段 6，验收面 70/70 装载率 |
+| #36 Web UI 改为嵌入 DeepSeek chat-demo | **阶段 5**（伺服 vendor 页面，已覆盖 C5） | 前端补丁在 `web/chat-demo`，Go 版 `go:embed` 其 `dist` |
+| #41 工具卡片（chat-demo 通用工具块渲染） | **阶段 5**（`pi_tool` / `pi_tool_delta` 自定义块契约） | 已覆盖 C5 / R7 |
+| #45 退役旧手写单文件页面 + 代码卫生 | **保持**（不复活旧页面） | 已退役，无 Go 对应物 |
+| #51 页面模型选择器（`/models`、`x-pi-moon-model`、选择持久化） | **阶段 5**（`GET /models` 形状与请求头契约） | 已覆盖 C5 |
+| #59 LLM 调用重试可视化与报错展示增强 | **阶段 5**（error 帧、重试展示）+ **阶段 7**（stderr 轨迹与文案） | 已覆盖 C5 / C8 |
+| #60 上游协议支持 Anthropic Messages API | **阶段 1**（已覆盖 C1） | goai `provider/anthropic` |
+| #62 传输层早期取消后回合循环无限挂起（abort 未传导） | **阶段 2**（取消语义 P2 / P5）+ **阶段 1**（`should_abort` 轮询） | 已覆盖 C9 / C1 |
+| #68 大响应下 SSE 行被 TCP / 分块边界撕裂导致解析 abort | **阶段 1**（goai 的 SSE 解析处理分块 / 多行 / CRLF，附录 C 第 5 条） | 已覆盖 C1 / R8 |
+| #70 默认 agent 目录改为 `~/.pi-moon/agent` | **阶段 0**（config：`--agent-dir` / `PI_MOON_AGENT_DIR` / `PI_CODING_AGENT_DIR` 回落） | 已覆盖 C1 |
+
+### F.E 仍 open 的 issue（登记，防丢失）
+
+| issue | Go 版处置 | 一句话理由 |
+| --- | --- | --- |
+| #21 扩展渲染：宿主把扩展的渲染器折成文本行 | **阶段 6 之后**（ext 降级项的后续） | 依赖 ext 宿主先落地 |
+| #39 会话历史里的二进制 / 超大 toolResult 污染多模态请求 | **阶段 2 / 4**（消息模型与会话回放的 toolResult 上限） | 与 W3（输入模态）同批 |
+| #40 Anthropic 桥协议保真补齐（usage / title / search / stop_reason / thinking 映射） | **阶段 5**（桥契约，与 `PI_MOON_PATCHES.md` 服务端约定同批） | 已覆盖 C5 |
+| #42 PDF / 文档附件正文进入对话 | **推迟**（迁移后前端 / 内核迭代） | 不在迁移范围 |
+| #43 chat 页 Playwright 端到端测试 | **推迟**（迁移后；阶段 5 以契约测试 + 手动冒烟代替） | 前端零改动约束 |
+| #44 语音 asr / tts 接入 | **推迟**（保持 501） | 不在迁移范围 |
+| #53 多会话绑定评审备注 N1–N5 | **阶段 5**（随多会话注册表一并处理） | 与 #37 / #38 同批 |
+| #55 session-store 弧线遗留 R10 / R11 | **阶段 4**（随会话存储移植复核） | 与 C4 同批 |
+| #61 OpenAI Responses API（客户端） | **阶段 1**（`openai-responses` opt-in，关闭 #61） | 已覆盖 C1 |
+| #64 沙盒执行模式 | **推迟**（迁移后另立） | 不在迁移范围 |
+| #69 `--list-models` 对凭证缺失静默 | **阶段 7**（CLI 文案） | 小项，随旗标对齐 |
+| #71 js 目标支持 Web UI | **舍弃**（随 js 后端 X1 关闭） | Go 后端无 js 目标 |
+| #72 旧 `~/.pi-moon/sessions` 的兼容 / 迁移 | **阶段 4**（会话目录解析按 id 只找新目录；旧文件仅显式路径可达，已在 C4） | 已覆盖 C4 |
+| #74 `core/ext` select_wbtest 偶发 flake | **阶段 6**（Go 侧测试串行化，不复现） | 已在 §3.1 阶段 6 验收 |
+| #76 README 与 docs 全面更新 | **阶段 7**（文档同步） | 已在 C11 / §5.5 |
+| #82 oppi 调研 W1–W9 | **X10**（W1 / W4–W6 随 `oppi` 插件，W2 / W3 阶段 1 / 3，W7 / W9 另立） | 见 X10 / §0.4 |
