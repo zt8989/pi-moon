@@ -5,7 +5,9 @@ package tools
 
 import (
 	"context"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/zt8989/pi-moon/go/internal/message"
@@ -69,23 +71,60 @@ func executeRead(ctx context.Context, cwd string, args map[string]any, opts Opti
 
 	offset, hasOffset := argNumber(args, "offset")
 	limit, hasLimit := argNumber(args, "limit")
-	// pi: offset is 1-indexed; past-the-end is an error.
+	// pi: offset is 1-indexed; past-the-end is an error. Guard against extreme
+	// values overflowing int before bounds-checking.
 	startLine := 0
-	if hasOffset && offset > 0 {
-		startLine = int(offset) - 1
+	if hasOffset && !math.IsNaN(offset) && !math.IsInf(offset, 0) {
+		if offset >= float64(totalFileLines+1) {
+			startLine = totalFileLines
+		} else if offset >= 1 {
+			startLine = int(offset) - 1
+		}
 	}
 	if startLine >= totalFileLines {
-		return Result{}, errText("Offset " + numberText(offset, hasOffset) + " is beyond end of file (" + itoa(totalFileLines) + " lines total)")
+		return Result{}, errText("Offset " + formatNumber(offset) + " is beyond end of file (" + itoa(totalFileLines) + " lines total)")
 	}
 	startLineDisplay := startLine + 1
 
-	endLine := totalFileLines
-	userLimitedLines := -1
-	if hasLimit && startLine+int(limit) < totalFileLines {
-		endLine = startLine + int(limit)
-		userLimitedLines = endLine - startLine
+	// Mirror pi read.ts (JS Array.prototype.slice(startLine, endLine)):
+	// endLine = min(startLine + limit, totalFileLines); when endLine < 0, JS
+	// resolves it relative to totalFileLines (e.g. limit=-1 selects all lines
+	// except the last), then clamps the slice end into [startLine, totalFileLines].
+	sliceEnd := totalFileLines
+	var rawUserLimitedLines int
+	hasRawUserLimit := false
+	if hasLimit && !math.IsNaN(limit) && !math.IsInf(limit, 0) {
+		var rawEnd int
+		switch {
+		case limit < 0:
+			// Keep rawEnd = startLine + limit (clamped only to avoid int
+			// overflow when limit <= -1e9); JS slice then maps end < 0 to
+			// max(totalFileLines + end, 0) -> empty before startLine.
+			if limit <= -1e9 {
+				rawEnd = -1_000_000_000
+			} else {
+				rawEnd = startLine + int(limit)
+			}
+		case limit >= float64(totalFileLines-startLine):
+			rawEnd = totalFileLines
+		default:
+			rawEnd = startLine + int(limit)
+		}
+		resolvedEnd := rawEnd
+		if resolvedEnd < 0 {
+			resolvedEnd = totalFileLines + resolvedEnd
+		}
+		sliceEnd = resolvedEnd
+		if sliceEnd < startLine {
+			sliceEnd = startLine
+		}
+		if sliceEnd > totalFileLines {
+			sliceEnd = totalFileLines
+		}
+		rawUserLimitedLines = rawEnd - startLine
+		hasRawUserLimit = true
 	}
-	selected := strings.Join(allLines[startLine:minInt(endLine, totalFileLines)], "\n")
+	selected := strings.Join(allLines[startLine:sliceEnd], "\n")
 
 	truncation := TruncateHead(selected, DefaultMaxLines, DefaultMaxBytes)
 	var outputText string
@@ -108,10 +147,10 @@ func executeRead(ctx context.Context, cwd string, args map[string]any, opts Opti
 				" of " + itoa(totalFileLines) + " (" + FormatSize(DefaultMaxBytes) + " limit). Use offset=" +
 				itoa(nextOffset) + " to continue.]"
 		}
-	case userLimitedLines >= 0 && startLine+userLimitedLines < totalFileLines:
+	case hasRawUserLimit && startLine+rawUserLimitedLines < totalFileLines:
 		// A user-specified limit stopped early; the file still has content.
-		remaining := totalFileLines - (startLine + userLimitedLines)
-		nextOffset := startLine + userLimitedLines + 1
+		remaining := totalFileLines - (startLine + rawUserLimitedLines)
+		nextOffset := startLine + rawUserLimitedLines + 1
 		outputText = truncation.Content + "\n\n[" + itoa(remaining) +
 			" more lines in file. Use offset=" + itoa(nextOffset) + " to continue.]"
 	default:
@@ -124,32 +163,12 @@ func executeRead(ctx context.Context, cwd string, args map[string]any, opts Opti
 	return result, nil
 }
 
-func numberText(value float64, _ bool) string {
-	return formatNumber(value)
-}
-
-// formatNumber renders a JSON-decoded float the way the model sent it for
-// whole numbers ("2", not "2e+00").
+// formatNumber renders a JSON-decoded float matching JS String(n).
 func formatNumber(value float64) string {
-	if value == float64(int64(value)) {
-		return itoa(int(value))
+	if !math.IsNaN(value) && !math.IsInf(value, 0) && value == float64(int64(value)) {
+		return strconv.FormatInt(int64(value), 10)
 	}
-	return strings.TrimRight(strings.TrimRight(
-		strings.ReplaceAll(strings.TrimSpace(formatFloat(value)), "e", "e"), "0"), ".")
-}
-
-func formatFloat(value float64) string {
-	// strconv-free formatting adequate for error copy: one decimal when
-	// fractional.
-	whole := int(value)
-	fraction := value - float64(whole)
-	if fraction < 0 {
-		fraction = -fraction
-	}
-	if fraction < 0.0001 {
-		return itoa(whole)
-	}
-	return itoa(whole) + "." + itoa(int(fraction*10+0.5))
+	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
 func minInt(a, b int) int {

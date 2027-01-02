@@ -11,9 +11,34 @@ import (
 	"strings"
 )
 
+// AliasPair is one ordered alias mapping (from → to). Ordered slices keep
+// alias precedence deterministic when two aliases for the same canonical key
+// appear together (matching JS Object.entries declaration order, F11).
+type AliasPair struct {
+	From string
+	To   string
+}
+
 // Alias renames keys per map (from → to), never overwriting a canonical key
 // already present (oppi alias).
 func Alias(args map[string]any, aliases map[string]string) map[string]any {
+	if args == nil {
+		return args
+	}
+	keys := make([]string, 0, len(aliases))
+	for from := range aliases {
+		keys = append(keys, from)
+	}
+	sort.Strings(keys)
+	ordered := make([]AliasPair, len(keys))
+	for i, from := range keys {
+		ordered[i] = AliasPair{From: from, To: aliases[from]}
+	}
+	return AliasOrdered(args, ordered)
+}
+
+// AliasOrdered applies aliases in exact declaration order (F11).
+func AliasOrdered(args map[string]any, aliases []AliasPair) map[string]any {
 	if args == nil {
 		return args
 	}
@@ -21,20 +46,20 @@ func Alias(args map[string]any, aliases map[string]string) map[string]any {
 	for key, value := range args {
 		out[key] = value
 	}
-	for from, to := range aliases {
-		if value, present := out[from]; present {
-			if _, canonicalExists := out[to]; !canonicalExists {
-				out[to] = value
+	for _, pair := range aliases {
+		if value, present := out[pair.From]; present {
+			if _, canonicalExists := out[pair.To]; !canonicalExists {
+				out[pair.To] = value
 			}
-			delete(out, from)
+			delete(out, pair.From)
 		}
 	}
 	return out
 }
 
-// AliasEdits applies an alias map to every edits[] entry (the edit tool's
-// old_string → oldText face).
-func AliasEdits(args map[string]any, aliases map[string]string) map[string]any {
+// AliasEdits applies an ordered alias list to every edits[] entry (the edit
+// tool's old_string → oldText face).
+func AliasEdits(args map[string]any, aliases []AliasPair) map[string]any {
 	edits, ok := args["edits"].([]any)
 	if !ok {
 		return args
@@ -42,7 +67,7 @@ func AliasEdits(args map[string]any, aliases map[string]string) map[string]any {
 	aliased := make([]any, len(edits))
 	for i, item := range edits {
 		if entry, entryOk := item.(map[string]any); entryOk {
-			aliased[i] = Alias(entry, aliases)
+			aliased[i] = AliasOrdered(entry, aliases)
 		} else {
 			aliased[i] = item
 		}

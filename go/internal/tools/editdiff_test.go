@@ -122,6 +122,24 @@ func TestEditLegacySingleEditArgumentsFold(t *testing.T) {
 	}
 }
 
+// F12: when both edits[] and legacy top-level oldText/newText are supplied,
+// pi edit.ts appends the legacy pair as the trailing entry.
+func TestEditLegacyAndEditsCombinedAppendsLegacy(t *testing.T) {
+	dir := t.TempDir()
+	editFixtureIn(t, dir, "one\ntwo\n")
+	result := runEdit(t, dir, `{"path":"fixture.txt","edits":[{"oldText":"one","newText":"ONE"}],"oldText":"two","newText":"TWO"}`)
+	if result.IsError {
+		t.Fatalf("combined edit failed: %v", result.Content[0].Text)
+	}
+	if got := result.Content[0].Text; got != "Successfully replaced 2 block(s) in fixture.txt." {
+		t.Fatalf("message = %q", got)
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "fixture.txt"))
+	if string(data) != "ONE\nTWO\n" {
+		t.Fatalf("content = %q", string(data))
+	}
+}
+
 func TestEditEmptyEditsRejected(t *testing.T) {
 	dir := t.TempDir()
 	result := runEdit(t, dir, `{"path":"fixture.txt","edits":[]}`)

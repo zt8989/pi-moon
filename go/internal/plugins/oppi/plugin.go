@@ -120,13 +120,16 @@ func ownsName(name string) func(string) bool {
 
 // --- bash: P1 + P2 + W4 + W5 ---
 
-var bashAliases = map[string]string{
-	"cmd": "command", "script": "command",
-	"timeout_seconds": "timeout", "timeoutSeconds": "timeout", "timeout_sec": "timeout",
+var bashAliasOrder = []AliasPair{
+	{From: "cmd", To: "command"},
+	{From: "script", To: "command"},
+	{From: "timeout_seconds", To: "timeout"},
+	{From: "timeoutSeconds", To: "timeout"},
+	{From: "timeout_sec", To: "timeout"},
 }
 
 func (p *Plugin) runBash(ctx context.Context, call message.ToolCall, progress func([]message.Content)) runtime.ToolOutcome {
-	args, failure := p.prepare("bash", call.Arguments, bashAliases, nil, []ParamDoc{
+	args, failure := p.prepare("bash", call.Arguments, bashAliasOrder, nil, []ParamDoc{
 		{Name: "command", Type: "string", Required: true},
 		{Name: "timeout", Type: "seconds", Required: false},
 	})
@@ -164,27 +167,30 @@ func appendStatusContent(content []message.Content, status string) []message.Con
 
 // --- read: pi semantics + W5 + W6 (image text names the file) ---
 
-var pathAliases = map[string]string{
-	"file_path": "path", "filePath": "path", "filename": "path", "file": "path", "absolute_path": "path",
+var pathAliasOrder = []AliasPair{
+	{From: "file_path", To: "path"},
+	{From: "filePath", To: "path"},
+	{From: "filename", To: "path"},
+	{From: "file", To: "path"},
+	{From: "absolute_path", To: "path"},
 }
 
-var readAliases = mergeAliases(pathAliases, map[string]string{
-	"start_line": "offset", "line": "offset", "lines": "limit", "max_lines": "limit",
+var readAliasOrder = concatAliases(pathAliasOrder, []AliasPair{
+	{From: "start_line", To: "offset"},
+	{From: "line", To: "offset"},
+	{From: "lines", To: "limit"},
+	{From: "max_lines", To: "limit"},
 })
 
-func mergeAliases(base, extra map[string]string) map[string]string {
-	merged := make(map[string]string, len(base)+len(extra))
-	for key, value := range base {
-		merged[key] = value
-	}
-	for key, value := range extra {
-		merged[key] = value
-	}
+func concatAliases(base, extra []AliasPair) []AliasPair {
+	merged := make([]AliasPair, 0, len(base)+len(extra))
+	merged = append(merged, base...)
+	merged = append(merged, extra...)
 	return merged
 }
 
 func (p *Plugin) runRead(ctx context.Context, call message.ToolCall, _ func([]message.Content)) runtime.ToolOutcome {
-	args, failure := p.prepare("read", call.Arguments, readAliases, nil, []ParamDoc{
+	args, failure := p.prepare("read", call.Arguments, readAliasOrder, nil, []ParamDoc{
 		{Name: "path", Type: "string", Required: true},
 		{Name: "offset", Type: "first line, 1-based", Required: false},
 		{Name: "limit", Type: "number of lines", Required: false},
@@ -213,15 +219,19 @@ func (p *Plugin) runRead(ctx context.Context, call message.ToolCall, _ func([]me
 
 // --- edit: pi matching + W5 + W6 (diff echo) ---
 
-var editArgAliases = map[string]string{
-	"old_string": "oldText", "new_string": "newText", "old_str": "oldText", "new_str": "newText",
-	"old": "oldText", "new": "newText",
+var editArgAliasOrder = []AliasPair{
+	{From: "old_string", To: "oldText"},
+	{From: "new_string", To: "newText"},
+	{From: "old_str", To: "oldText"},
+	{From: "new_str", To: "newText"},
+	{From: "old", To: "oldText"},
+	{From: "new", To: "newText"},
 }
 
-var editAliases = mergeAliases(pathAliases, editArgAliases)
+var editAliasOrder = concatAliases(pathAliasOrder, editArgAliasOrder)
 
 func (p *Plugin) runEdit(ctx context.Context, call message.ToolCall, _ func([]message.Content)) runtime.ToolOutcome {
-	args, failure := p.prepare("edit", call.Arguments, editAliases, editArgAliases, []ParamDoc{
+	args, failure := p.prepare("edit", call.Arguments, editAliasOrder, editArgAliasOrder, []ParamDoc{
 		{Name: "path", Type: "string", Required: true},
 		{Name: "edits", Type: "list of {oldText, newText}", Required: true},
 	})
@@ -256,12 +266,14 @@ func (p *Plugin) runEdit(ctx context.Context, call message.ToolCall, _ func([]me
 
 // --- write: pi semantics + W5 + W6 (what was written) ---
 
-var writeAliases = mergeAliases(pathAliases, map[string]string{
-	"contents": "content", "text": "content", "data": "content",
+var writeAliasOrder = concatAliases(pathAliasOrder, []AliasPair{
+	{From: "contents", To: "content"},
+	{From: "text", To: "content"},
+	{From: "data", To: "content"},
 })
 
 func (p *Plugin) runWrite(ctx context.Context, call message.ToolCall, _ func([]message.Content)) runtime.ToolOutcome {
-	args, failure := p.prepare("write", call.Arguments, writeAliases, nil, []ParamDoc{
+	args, failure := p.prepare("write", call.Arguments, writeAliasOrder, nil, []ParamDoc{
 		{Name: "path", Type: "string", Required: true},
 		{Name: "content", Type: "string", Required: true},
 	})
@@ -294,9 +306,9 @@ func countWrittenLines(content string) int {
 	return len(splitLines(content))
 }
 
-// prepare is the W5 face shared by all four tools: alias, edit-item alias,
-// then the full-table requirement check.
-func (p *Plugin) prepare(toolName, arguments string, aliases, editAliases map[string]string, params []ParamDoc) (map[string]any, *runtime.ToolOutcome) {
+// prepare is the W5 face shared by all four tools: ordered alias, edit-item
+// alias + legacy/edit fold (F12), then the full-table requirement check.
+func (p *Plugin) prepare(toolName, arguments string, aliases, editAliases []AliasPair, params []ParamDoc) (map[string]any, *runtime.ToolOutcome) {
 	var args map[string]any
 	if strings.TrimSpace(arguments) != "" {
 		if err := json.Unmarshal([]byte(arguments), &args); err != nil {
@@ -306,31 +318,44 @@ func (p *Plugin) prepare(toolName, arguments string, aliases, editAliases map[st
 	if args == nil {
 		args = map[string]any{}
 	}
-	args = Alias(args, aliases)
+	args = AliasOrdered(args, aliases)
 	if editAliases != nil {
 		args = AliasEdits(args, editAliases)
-		// Mirror oppi / pi prepareEditArguments: fold a single top-level
-		// {oldText, newText} into a one-element edits[] array.
+		// Mirror oppi / pi prepareEditArguments: normalize edits[] and fold a
+		// top-level {oldText, newText} as trailing entry when both coexist.
+		oldText, oldOk := args["oldText"].(string)
+		newText, newOk := args["newText"].(string)
+		hasLegacy := oldOk && newOk
 		if _, hasEdits := args["edits"]; !hasEdits {
-			oldText, oldOk := args["oldText"].(string)
-			newText, newOk := args["newText"].(string)
-			if oldOk && newOk {
+			if hasLegacy {
 				args["edits"] = []any{map[string]any{"oldText": oldText, "newText": newText}}
 				delete(args, "oldText")
 				delete(args, "newText")
 			}
-		} else if single, ok := args["edits"].(map[string]any); ok {
-			args["edits"] = []any{single}
-		} else if encoded, ok := args["edits"].(string); ok {
-			var parsed any
-			if err := json.Unmarshal([]byte(encoded), &parsed); err == nil {
-				switch v := parsed.(type) {
-				case []any:
-					args["edits"] = v
-				case map[string]any:
-					args["edits"] = []any{v}
+		} else {
+			var list []any
+			switch v := args["edits"].(type) {
+			case []any:
+				list = append(list, v...)
+			case map[string]any:
+				list = []any{v}
+			case string:
+				var parsed any
+				if err := json.Unmarshal([]byte(v), &parsed); err == nil {
+					switch p := parsed.(type) {
+					case []any:
+						list = append(list, p...)
+					case map[string]any:
+						list = []any{p}
+					}
 				}
 			}
+			if hasLegacy {
+				list = append(list, map[string]any{"oldText": oldText, "newText": newText})
+				delete(args, "oldText")
+				delete(args, "newText")
+			}
+			args["edits"] = list
 		}
 	}
 	if err := RequireArgs(toolName, args, params); err != nil {

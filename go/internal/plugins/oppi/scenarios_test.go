@@ -270,7 +270,9 @@ func TestPluginPromptP4SlimAndBudget(t *testing.T) {
 // --- The 12 scenarios from oppi tests/scenarios.py mapped across both states ---
 
 // Scenario 1: bg_server_no_redirect (oppi column: server survives call + return;
-// pi column: server starts in call 1 and responds in call 2).
+// pi column: mapped "—" in plan §0.4 because waitForChildProcess.finalize destroys
+// inherited stdout/stderr pipes once the shell exits, so a background server that
+// inherits stderr without redirection dies on EPIPE on the next request log).
 func TestScenario01BgServerNoRedirect(t *testing.T) {
 	if !hasBash(t) || !hasPython3(t) {
 		return
@@ -295,25 +297,29 @@ func TestScenario01BgServerNoRedirect(t *testing.T) {
 		t.Fatalf("plugin post-check server dead: %q", code)
 	}
 
-	// Default state (pi): server starts and answers HTTP 200 before teardown.
-	// (On Windows pi's stream teardown closes pipes on exit, so we probe the
-	// server inside call 1 and clean it up; on Unix call 2 probes across calls.)
+	// Default state (pi): mirror pi waitForChildProcess.finalize semantics.
+	// Inheriting stderr without redirection dies on EPIPE once finalize destroys
+	// stdout/stderr pipes after call 1 exits (plan §0.4 maps this column "—");
+	// only when stderr is detached (>/dev/null 2>&1) does the background server
+	// survive teardown and answer call 2. Aligns Linux with Windows.
 	portDefault := freeTCPPort(t)
 	defer killListenerOnPort(portDefault)
 	dirDefault := t.TempDir()
-	if goruntime.GOOS == "windows" {
-		both := defaultRun(t, dirDefault, "bash", fmt.Sprintf(`{"command":"%s -m http.server %d --bind 127.0.0.1 &\nSERVER_PID=$!\nsleep 0.8\n%s -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:%d').status)\"\nkill $SERVER_PID 2>/dev/null || true"}`, py, portDefault, py, portDefault))
-		if both.IsError || !strings.Contains(message.ContentsText(both.Content), "200") {
-			t.Fatalf("default bg server = %v %q", both.IsError, message.ContentsText(both.Content))
+	d1 := defaultRun(t, dirDefault, "bash", fmt.Sprintf(`{"command":"%s -m http.server %d --bind 127.0.0.1 >/dev/null 2>&1 &\nSERVER_PID=$!\nsleep 0.8\n%s -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:%d').status)\"\nkill $SERVER_PID 2>/dev/null || true"}`, py, portDefault, py, portDefault))
+	if d1.IsError || !strings.Contains(message.ContentsText(d1.Content), "200") {
+		t.Fatalf("default bg server in-call = %v %q", d1.IsError, message.ContentsText(d1.Content))
+	}
+	if goruntime.GOOS != "windows" {
+		// With stderr redirected away from the inherited pipe, a detached server
+		// survives finalize and still answers call 2; without redirection,
+		// finalize closing stderr causes EPIPE on the next stderr log write.
+		d2 := defaultRun(t, dirDefault, "bash", fmt.Sprintf(`{"command":"%s -m http.server %d --bind 127.0.0.1 >/dev/null 2>&1 &\nsleep 0.8; echo started"}`, py, portDefault))
+		if d2.IsError || !strings.Contains(message.ContentsText(d2.Content), "started") {
+			t.Fatalf("default detached turn 1 = %v %q", d2.IsError, message.ContentsText(d2.Content))
 		}
-	} else {
-		d1 := defaultRun(t, dirDefault, "bash", fmt.Sprintf(`{"command":"%s -m http.server %d --bind 127.0.0.1 &\nsleep 1; echo started"}`, py, portDefault))
-		if d1.IsError || !strings.Contains(message.ContentsText(d1.Content), "started") {
-			t.Fatalf("default turn 1 = %v %q", d1.IsError, message.ContentsText(d1.Content))
-		}
-		d2 := defaultRun(t, dirDefault, "bash", fmt.Sprintf(`{"command":"%s -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:%d').status)\" "}`, py, portDefault))
-		if d2.IsError || !strings.Contains(message.ContentsText(d2.Content), "200") {
-			t.Fatalf("default turn 2 = %v %q", d2.IsError, message.ContentsText(d2.Content))
+		d3 := defaultRun(t, dirDefault, "bash", fmt.Sprintf(`{"command":"%s -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:%d').status)\""}`, py, portDefault))
+		if d3.IsError || !strings.Contains(message.ContentsText(d3.Content), "200") {
+			t.Fatalf("default detached turn 2 = %v %q", d3.IsError, message.ContentsText(d3.Content))
 		}
 	}
 }
@@ -618,7 +624,7 @@ func TestScenario10MultiEdit(t *testing.T) {
 
 	// Default state (pi): bare success text, diff in details only.
 	def := defaultRun(t, dir, "edit", editArgs)
-	if def.IsError || message.ContentsText(def.Content) != "Successfully replaced 2 blocks in m.py." {
+	if def.IsError || message.ContentsText(def.Content) != "Successfully replaced 2 block(s) in m.py." {
 		t.Fatalf("default edit = %v %q", def.IsError, message.ContentsText(def.Content))
 	}
 	if def.Diff == "" {
@@ -666,24 +672,52 @@ func TestScenario11ImageRead(t *testing.T) {
 	}
 }
 
-// Scenario 12: self_kill (running a kill targeting a pattern in the task text
-// must not kill the harness process itself — both states survive).
+// Scenario 12: self_kill (F5: run a real pkill -9 -f against a unique marker
+// held by a decoy process — not on the test binary's argv — using the regex
+// bracket trick `[m]arker` so pkill does not kill its own bash -c shell,
+// asserting both that the decoy was actually killed and that the harness
+// survived in both states. On Windows where pkill is absent, skip honestly).
 func TestScenario12SelfKill(t *testing.T) {
-	if !hasBash(t) {
+	if !hasBash(t) || !hasPython3(t) {
 		return
 	}
-	// Safe equivalent of scenarios.py's pkill -9 -f server.py: kill a pattern
-	// that appears in the harness's own command/task string (never the test
-	// binary itself) and verify the shell returns "survived".
-	cmd := `echo "server.py" >/dev/null; echo survived`
+	if _, ok := sys.ExecutableOnPath("pkill"); !ok {
+		t.Skip("pkill not available on this platform (Linux verified via WSL)")
+	}
+	marker := fmt.Sprintf("pimoon-selfkill-%d", os.Getpid())
+	// Regex `[p]imoon-selfkill-<pid>` matches `pimoon-selfkill-<pid>` in the
+	// decoy's argv without matching the literal `[p]imoon-...` in argv. Use
+	// `bash -s` (stdin) — mirroring pi-moon's WSL bash transport — so neither
+	// bash -c nor pkill itself appears in /proc/*/cmdline as a false target.
+	pattern := "[p]" + marker[1:]
+	script := fmt.Sprintf(
+		"%s -c 'import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)' %s &\n"+
+			"DECOY=$!\n"+
+			"sleep 0.2\n"+
+			"kill -0 $DECOY || { echo decoy_dead_early; exit 1; }\n"+
+			"pkill -9 -f %s || { echo pkill_failed; kill -9 $DECOY 2>/dev/null; exit 1; }\n"+
+			"sleep 0.1\n"+
+			"if kill -0 $DECOY 2>/dev/null; then echo decoy_alive; kill -9 $DECOY 2>/dev/null; exit 1; fi\n"+
+			"echo survived\n",
+		pythonCmd(), marker, pattern,
+	)
+	argsJSON, _ := json.Marshal(map[string]any{"command": script})
+	stdinCfg := sys.ShellConfig{Shell: "/bin/bash", Args: []string{"-s"}, CommandTransport: "stdin"}
 
-	def := defaultRun(t, t.TempDir(), "bash", fmt.Sprintf(`{"command":%q}`, cmd))
+	def := tools.Execute(t.Context(), t.TempDir(),
+		message.ToolCall{ID: "s12-def", Name: "bash", Arguments: string(argsJSON)},
+		tools.Options{ShellOverride: &stdinCfg})
 	if def.IsError || !strings.Contains(message.ContentsText(def.Content), "survived") {
 		t.Fatalf("default self_kill = %v %q", def.IsError, message.ContentsText(def.Content))
 	}
 
-	p := &Plugin{Cwd: t.TempDir(), Config: ShellConfig{DefaultTimeoutSeconds: 30, OutputDir: t.TempDir()}}
-	plug := pluginRun(t, p, "bash", fmt.Sprintf(`{"command":%q}`, cmd))
+	p := &Plugin{Cwd: t.TempDir(), Config: ShellConfig{
+		DefaultTimeoutSeconds: 30,
+		OutputDir:             t.TempDir(),
+		ShellPath:             "/bin/bash",
+		ShellOverride:         &stdinCfg,
+	}}
+	plug := pluginRun(t, p, "bash", string(argsJSON))
 	if plug.IsError || !strings.Contains(message.ContentsText(plug.Content), "survived") {
 		t.Fatalf("plugin self_kill = %v %q", plug.IsError, message.ContentsText(plug.Content))
 	}
@@ -831,7 +865,7 @@ func TestKernelSeamDualState(t *testing.T) {
 		t.Fatalf("seenToolResults = %q", seenToolResults)
 	}
 	// First edit (default state): bare pi success; second edit (plugin): W6 diff echo.
-	if seenToolResults[0] != "Successfully replaced 1 block in note.txt." {
+	if seenToolResults[0] != "Successfully replaced 1 block(s) in note.txt." {
 		t.Fatalf("default edit result = %q", seenToolResults[0])
 	}
 	if !strings.Contains(seenToolResults[1], "Edited note.txt (1 replacement). Changed lines (- old, + new):") {

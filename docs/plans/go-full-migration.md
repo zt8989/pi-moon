@@ -171,7 +171,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 #### 阶段 3 · tools + sys（L）
 
 - **目标**：C3 的全部行为（含 P1–P4）在 Windows 与 Linux 上成立。
-- **工作项**：八个工具定义 / 执行 / `resolve_tool_selection`；`truncate_middle` 与 `find_truncation_marker`（格式单一事实源）；`execute_shell`：`cmd.Stdout = f; cmd.Stderr = cmd.Stdout`（fd 直传）+ `ReadAt` 尾读 + `cmd.Cancel`（SIGTERM）+ `cmd.WaitDelay`（5s → SIGKILL）+ Unix `Setpgid` 进程组；Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，约 40 行自写）；`spawn_session` 常驻宿主（stdin 关闭即退）；终端三件事（`x/term.IsTerminal`、`SetConsoleMode` VT、`SetConsoleOutputCP(65001)` + 退出还原）；bun / pwsh 定位保留「找 `.cmd` 旁边真 exe」策略。
+- **工作项**：八个工具定义 / 执行 / `resolve_tool_selection`；`truncate_middle` 与 `find_truncation_marker`（格式单一事实源）；`execute_shell`：`cmd.Stdout = f; cmd.Stderr = cmd.Stdout`（fd 直传）+ `ReadAt` 尾读 + `cmd.Cancel`（SIGTERM）+ `cmd.WaitDelay`（5s → SIGKILL）+ Unix `Setpgid` 进程组；Windows Job Object（约 40 行自写，不设 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 以免 `CloseJob` 误杀后台存活任务，见附录 C #25）；`spawn_session` 常驻宿主（stdin 关闭即退，阶段 6 接入）；终端三件事（`x/term.IsTerminal`、`SetConsoleMode` VT、`SetConsoleOutputCP(65001)` + 退出还原，延后至阶段 7 CLI 启动接线，见附录 C #28）；bun / pwsh 定位保留「找 `.cmd` 旁边真 exe」策略。
 - **验收**：`tools_wbtest`（36 个测试块）/ `sys_wbtest`（16）语料；T1–T5 / T11–T13 / T17 / T18 / T22 在 Windows 与 WSL 双平台通过并留运行记录（照 P1–P4 notes 的格式）；W8 的 12 个 scripted 场景（bg_server_no_redirect、timeout_keeps_bg、hang_no_timeout、long_output、progress_bar 等）作为 Go 契约测试；P3 标记在 Web 卡片中补回（与阶段 5 联调）。
 - **注意**：W1（超时对前台进程组发信号、放过后台）在 Go 侧按 `Setpgid` + 组信号实现，不等 MoonBit 侧（D7）。
 
@@ -422,6 +422,18 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 | 22 | Anthropic `refusal` 的 `stop_details.explanation` 不透出（goai 只给 content-filter finish），失败文案固定为「model refused」（MoonBit 带 explanation 时附上） | 边缘差异 | 已按 MoonBit 口径将 refusal/model_context_window_exceeded 映射为 Model 不可重试错误（含压缩触发文案）；explanation 缺失登记 |
 | 23 | Anthropic 线 tool_result 之后的连续多段 user text 保持多 text 块（MoonBit 合并为一块，文本拼接结果相同） | 等价 | goai 消息级合并的副产物；字节层面不同、语义等价 |
 | 24 | thinking 工具循环降级提示每次降级都进 `Outcome.Notices`（MoonBit 全局 cell 每进程一次） | 待阶段 2 | 阶段 2 接管 stderr surface 时去重 |
+
+以下为阶段 2 / 阶段 3 评审后新增登记（含阶段 2 待补的 rune 项与阶段 3 F7/F8/F9/F13/F14/F15/F16 取舍）：
+
+| # | 差异 | 方向 | 处理 |
+| --- | --- | --- | --- |
+| 25 | Windows Job Object **故意不设** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（计划原稿要求设）：若设置会在 `CloseJob()` 释放句柄时终止仍在运行的后台进程，违背 P1/P2「后台任务在 shell 退出后继续存活」语义（阶段 3 评审 F14） | 有意偏离计划文案，对齐 MoonBit 行为 | 保留；仅在显式超时或用户中断时调用 `TerminateJobObject` 整树终止，正常退出调用 `CloseJob` 仅关句柄不杀进程 |
+| 26 | 工具类 golden 语料（`testdata/golden/tools/`）未在阶段 0 录制：工具执行高度依赖宿主机平台（Windows Job / taskkill / Git Bash vs Linux `/proc` / `SIGINT` / `pkill`）、临时目录路径、计时阈值与进程调度，静态文件回放难以覆盖进程生命周期与信号语义（阶段 3 评审 F16） | 验收方式替代 | **推荐以「MoonBit `tools_wbtest` 34 块 + `prompt_wbtest` P4 2 块 + oppi 12 scripted 场景（两态对照）+ pi 默认态单测」替代工具类 golden 目录**，不再补录；线格式与状态机类（provider / kernel / session / web）仍坚持 golden 语料对照 |
+| 27 | 默认态图片管线（`internal/tools/image.go`）与 pi `image-resize-core.ts` 的五处实现差异：①BMP→PNG 转换后未再进缩放/体积上限检查；②缺「质量阶梯全部超限后再按 0.75 逐步缩尺寸到 1×1」的兜底循环；③无 EXIF Orientation 自动旋转（手机竖拍 JPEG 保持原方向）；④`MaxImageBytes = 4_500_000`（十进制 4.5 MB）vs pi `4.5 * 1024 * 1024 = 4_718_592`；⑤重采样核 CatmullRom vs pi Lanczos3（阶段 3 评审 F8；默认态模型可见文案 F7 5 处漂移已于本轮全部对齐 pi，不计偏差） | 已知边界 / 低影响差异 | 登记接受，不阻塞阶段 3；若后续出现大 BMP 或手机竖拍 EXIF 旋转需求，另立独立小单补齐（约 120 行） |
+| 28 | 终端三件事（`x/term.IsTerminal`、Windows `SetConsoleMode` 开启 VT、`SetConsoleOutputCP(65001)` + 退出还原）未放在阶段 3 `internal/sys`，延后至阶段 7 CLI 启动入口落地（阶段 3 评审 F13） | 阶段排期调整 | 合理延后：三件事依赖进程级 stdout/stderr 句柄与 CLI 生命周期（`defer` 还原代码页），归入阶段 7 启动接线更自然；`go/internal/sys/doc.go` 与 `go-behavior-baseline.md` 阶段 3 行已显式登记以免遗漏 |
+| 29 | `internal/tools/accumulator.go` 的 `streamDecoder` 假设非法 UTF-8 只出现在块尾：当块中间出现孤立非法字节（如 GBK 控制台输出）时，中间快照保留原字节而非即时替换为 `U+FFFD`，且其后一个合法字节被暂扣至下一块（阶段 3 评审 F9） | 极窄边缘差异 | 登记接受：最终发给模型与落盘前经 `encoding/json` / 终结 flush 仍转为合法 UTF-8（`U+FFFD`），仅影响极端混合编码下中间流式快照的 1 字节位移 |
+| 30 | 插件态 `[took Ns]` 耗时附注在超时面同样附带（当 `elapsed ≥ 30s`），与 oppi.ts 及计划中「未超时且耗时 ≥ 30s」的括注不同，但与 MoonBit `core/tools/exec.mbt:821-829` 规范源码一致（阶段 3 评审 F15） | 对齐 MoonBit 规范 | 按「细节不同处以 MoonBit 为准」规则保留 Go 实现（超时面同样附 `[took Ns]`）；计划 C3 描述以 MoonBit 实测行为为准 |
+| 31 | （补阶段 2 欠账）token 估算与上下文摘要长度统计按 Unicode rune 计数而非 UTF-16 code unit（对应附录 C #2 同一原则） | 改善（仅星体字符估算略小） | 保留；与阶段 1 截断按 rune 截断口径统一，无功能回归 |
 
 ## 附录 D · 本计划引用的仓库事实
 

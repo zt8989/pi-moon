@@ -4,11 +4,15 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zt8989/pi-moon/go/internal/message"
 	"github.com/zt8989/pi-moon/go/internal/sys"
@@ -98,6 +102,42 @@ func TestReadOffsetBeyondEndErrors(t *testing.T) {
 	}
 }
 
+// F1: negative limit follows pi read.ts / JS Array.prototype.slice semantics
+// (e.g. limit=-1 selects all lines except the last; extreme negatives and
+// offset+limit < startLine clamp to an empty selection without panicking).
+func TestReadNegativeLimitMatchesPiSlice(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "small.txt"), []byte("a\nb\nc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"limit -1 selects all but last", `{"path":"small.txt","limit":-1}`, "a\nb\n\n[4 more lines in file. Use offset=0 to continue.]"},
+		{"offset 1 limit -1 selects all but last", `{"path":"small.txt","offset":1,"limit":-1}`, "a\nb\n\n[4 more lines in file. Use offset=0 to continue.]"},
+		{"offset 2 limit -1 clamps empty", `{"path":"small.txt","offset":2,"limit":-1}`, "\n\n[3 more lines in file. Use offset=1 to continue.]"},
+		{"limit -2 keeps first line", `{"path":"small.txt","limit":-2}`, "a\n\n[5 more lines in file. Use offset=-1 to continue.]"},
+		{"limit -3 clamps empty", `{"path":"small.txt","limit":-3}`, "\n\n[6 more lines in file. Use offset=-2 to continue.]"},
+		{"limit -100 clamps empty without panic", `{"path":"small.txt","limit":-100}`, "\n\n[103 more lines in file. Use offset=-99 to continue.]"},
+		{"limit 0 returns empty with notice", `{"path":"small.txt","limit":0}`, "\n\n[3 more lines in file. Use offset=1 to continue.]"},
+		{"offset 2 limit 0", `{"path":"small.txt","offset":2,"limit":0}`, "\n\n[2 more lines in file. Use offset=2 to continue.]"},
+		{"huge positive limit clamps to EOF", `{"path":"small.txt","limit":1000000000000}`, "a\nb\nc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := Execute(t.Context(), dir, toolCall("read", tc.args), Options{})
+			if res.IsError {
+				t.Fatalf("error: %q", text(t, res))
+			}
+			if got := text(t, res); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestReadImageFace(t *testing.T) {
 	dir := t.TempDir()
 	// A real 2×2 PNG (scenarios.py's PNG).
@@ -133,7 +173,7 @@ func TestReadImageResizedFace(t *testing.T) {
 		t.Fatalf("read = %v", text(t, read))
 	}
 	note := read.Content[0].Text
-	if !strings.Contains(note, "resized from 2200x40 to 2000x") {
+	if !strings.Contains(note, "[Image: original 2200x40, displayed at 2000x36. Multiply coordinates by 1.10 to map to original image.]") {
 		t.Fatalf("note = %q", note)
 	}
 }
@@ -297,6 +337,11 @@ func TestFindFace(t *testing.T) {
 	if text(t, none) != "No files found matching pattern" {
 		t.Fatalf("none = %q", text(t, none))
 	}
+	// Limit notice includes actionable "Use limit=2N" hint (pi find.ts:347).
+	limited := Execute(t.Context(), dir, toolCall("find", `{"pattern":"*.ts","limit":1}`), Options{})
+	if limited.IsError || !strings.Contains(text(t, limited), "1 results limit reached. Use limit=2 for more, or refine pattern") {
+		t.Fatalf("limited = %v %q", limited.IsError, text(t, limited))
+	}
 }
 
 func TestFindRespectsGitignoreWithFd(t *testing.T) {
@@ -342,11 +387,95 @@ func TestBashFace(t *testing.T) {
 	}
 }
 
+// F3: stdout and stderr use two independent pipes pumped concurrently (same as
+// pi); assert both streams arrive, stdout keeps its own relative order
+// ("first" before "second"), without assuming cross-pipe interleaving order.
 func TestBashMergesStdoutAndStderr(t *testing.T) {
 	dir := t.TempDir()
 	result := Execute(t.Context(), dir, toolCall("bash", `{"command":"printf first; printf E >&2; printf second"}`), Options{})
-	if result.IsError || text(t, result) != "firstEsecond" {
-		t.Fatalf("bash = %v %q", result.IsError, text(t, result))
+	if result.IsError {
+		t.Fatalf("bash error: %q", text(t, result))
+	}
+	body := text(t, result)
+	for _, needle := range []string{"first", "E", "second"} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("missing %q in %q", needle, body)
+		}
+	}
+	if strings.Index(body, "first") > strings.Index(body, "second") {
+		t.Fatalf("stdout order broken: %q", body)
+	}
+}
+
+// F4: pi bash-close-hang-windows equivalent — shell exits immediately while a
+// long-lived detached descendant still holds inherited stdout/stderr open.
+// StreamRun's WaitIdle grace + teardown must let the call return promptly,
+// and the test cleans up the descendant PID explicitly so TempDir removal never
+// races a lingering handle holder.
+func TestBashCloseHangBackgroundDoesNotPinCall(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "holder.pid")
+	var command string
+	if nodePath, ok := sys.ExecutableOnPath("node"); ok {
+		quotedPid := "'" + strings.ReplaceAll(filepath.ToSlash(pidFile), "'", "'") + "'"
+		command = `"` + filepath.ToSlash(nodePath) + `" -e "` +
+			`const fs=require('fs');const {spawn}=require('child_process');` +
+			`const child=spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'inherit',detached:true});` +
+			`fs.writeFileSync(process.argv[1],String(child.pid));child.unref();console.log('child-exiting');" ` +
+			quotedPid
+	} else {
+		py, ok := sys.ExecutableOnPath("python3")
+		if !ok {
+			py, ok = sys.ExecutableOnPath("python")
+		}
+		if !ok {
+			t.Skip("neither node nor python3/python available on PATH")
+		}
+		quotedPid := "'" + strings.ReplaceAll(filepath.ToSlash(pidFile), "'", "'") + "'"
+		command = `"` + filepath.ToSlash(py) + `" -c "` +
+			`import os, subprocess, sys; ` +
+			`flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if os.name == 'nt' else 0; ` +
+			`child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], creationflags=flags); ` +
+			`open(sys.argv[1], 'w').write(str(child.pid)); print('child-exiting', flush=True)" ` +
+			quotedPid
+	}
+	defer func() {
+		raw, err := os.ReadFile(pidFile)
+		if err != nil {
+			return
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || pid <= 0 {
+			return
+		}
+		if filepath.Separator == '\\' {
+			_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
+		} else {
+			if proc, err := os.FindProcess(pid); err == nil {
+				_ = proc.Kill()
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	result := Execute(ctx, dir, toolCall("bash", `{"command":`+strconv.Quote(command)+`}`), Options{})
+	elapsed := time.Since(t0)
+	if ctx.Err() != nil {
+		t.Fatalf("bash close hang timed out after %v: %v", elapsed, ctx.Err())
+	}
+	if result.IsError {
+		t.Fatalf("bash error: %q", text(t, result))
+	}
+	if !strings.Contains(text(t, result), "child-exiting") {
+		t.Fatalf("missing child-exiting: %q", text(t, result))
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("background holder pinned call for %v", elapsed)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Fatalf("holder pid file not written (detached holder did not run): %v", err)
 	}
 }
 
@@ -382,8 +511,16 @@ func TestBashTimeoutInvalidValuesFailLoudly(t *testing.T) {
 		t.Fatalf("zero = %q", text(t, zero))
 	}
 	huge := Execute(t.Context(), dir, toolCall("bash", `{"command":"echo hi","timeout":99999999}`), Options{})
-	if !huge.IsError || !strings.Contains(text(t, huge), "Invalid timeout: maximum is 2147483 seconds") {
+	if !huge.IsError || !strings.Contains(text(t, huge), "Invalid timeout: maximum is 2147483.647 seconds") {
 		t.Fatalf("huge = %q", text(t, huge))
+	}
+}
+
+func TestBashFractionalTimeoutFormatsLikePi(t *testing.T) {
+	dir := t.TempDir()
+	result := Execute(t.Context(), dir, toolCall("bash", `{"command":"echo began; sleep 5","timeout":0.5}`), Options{})
+	if !result.IsError || !strings.Contains(text(t, result), "Command timed out after 0.5 seconds") {
+		t.Fatalf("fractional timeout = %v %q", result.IsError, text(t, result))
 	}
 }
 

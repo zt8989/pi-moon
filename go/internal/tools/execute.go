@@ -23,6 +23,9 @@ type Options struct {
 	Env func() []string
 	// ShellPath is an explicit bash path (settings shell.path).
 	ShellPath string
+	// ShellOverride bypasses GetShellConfig for bash when non-nil (used by tests
+	// that exercise alternate transports such as bash -s stdin).
+	ShellOverride *sys.ShellConfig
 	// Now stamps wall time; nil = time.Now.
 	Now func() time.Time
 	// OnProgress receives bash streaming output updates, throttled to one
@@ -326,26 +329,33 @@ func invalidEdits(name, detail string) *Result {
 }
 
 // prepareEditArguments folds the legacy single oldText/newText face into
-// edits[] (pi prepareEditArguments; some models still send the old shape).
+// edits[] (pi edit.ts prepareEditArguments: when both edits[] and legacy
+// oldText/newText are supplied, legacy is appended as the trailing entry).
 func prepareEditArguments(raw map[string]any, callName string) (map[string]any, *Result) {
+	oldText, oldOk := raw["oldText"].(string)
+	newText, newOk := raw["newText"].(string)
+	hasLegacy := oldOk && newOk
 	if _, hasEdits := raw["edits"]; !hasEdits {
-		oldText, oldOk := raw["oldText"].(string)
-		newText, newOk := raw["newText"].(string)
-		if oldOk && newOk {
+		if hasLegacy {
 			raw["edits"] = []any{map[string]any{"oldText": oldText, "newText": newText}}
 			delete(raw, "oldText")
 			delete(raw, "newText")
 		}
-	} else {
-		edits, invalid := argEdits(raw, callName)
-		if invalid != nil {
-			return nil, invalid
-		}
-		list := make([]any, len(edits))
-		for i, edit := range edits {
-			list[i] = map[string]any{"oldText": edit.OldText, "newText": edit.NewText}
-		}
-		raw["edits"] = list
+		return raw, nil
 	}
+	edits, invalid := argEdits(raw, callName)
+	if invalid != nil {
+		return nil, invalid
+	}
+	list := make([]any, 0, len(edits)+1)
+	for _, edit := range edits {
+		list = append(list, map[string]any{"oldText": edit.OldText, "newText": edit.NewText})
+	}
+	if hasLegacy {
+		list = append(list, map[string]any{"oldText": oldText, "newText": newText})
+		delete(raw, "oldText")
+		delete(raw, "newText")
+	}
+	raw["edits"] = list
 	return raw, nil
 }

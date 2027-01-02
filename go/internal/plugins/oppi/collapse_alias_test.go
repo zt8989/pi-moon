@@ -4,8 +4,14 @@
 package oppi
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zt8989/pi-moon/go/internal/message"
+	"github.com/zt8989/pi-moon/go/internal/runtime"
 )
 
 func TestCollapseCarriageReturnsW4(t *testing.T) {
@@ -34,7 +40,7 @@ func TestCollapseCarriageReturnsW4(t *testing.T) {
 }
 
 func TestAliasAndRequireArgsW5(t *testing.T) {
-	aliases := Alias(map[string]any{"file_path": "/app/a.py", "start_line": 2}, readAliases)
+	aliases := AliasOrdered(map[string]any{"file_path": "/app/a.py", "start_line": 2}, readAliasOrder)
 	if aliases["path"] != "/app/a.py" || aliases["offset"] != 2 {
 		t.Fatalf("aliased = %+v", aliases)
 	}
@@ -42,9 +48,15 @@ func TestAliasAndRequireArgsW5(t *testing.T) {
 		t.Fatalf("old key kept: %+v", aliases)
 	}
 	// Canonical key wins when both are supplied.
-	both := Alias(map[string]any{"path": "/real", "file_path": "/alias"}, pathAliases)
+	both := AliasOrdered(map[string]any{"path": "/real", "file_path": "/alias"}, pathAliasOrder)
 	if both["path"] != "/real" {
 		t.Fatalf("canonical overwritten: %+v", both)
+	}
+	// F11: when two aliases for the same canonical key coexist, declaration
+	// order decides deterministically (first alias in oppi's table wins).
+	multi := AliasOrdered(map[string]any{"old_str": "first", "old_string": "second", "new_string": "n"}, editArgAliasOrder)
+	if multi["oldText"] != "second" {
+		t.Fatalf("declaration order not honored: got %v, want second", multi["oldText"])
 	}
 	// Missing required argument fails loudly naming the missing param,
 	// unknown params, and the full parameter table.
@@ -84,8 +96,8 @@ func TestAliasEditsW5(t *testing.T) {
 			map[string]any{"old_string": "x = 1", "new_string": "x = 2"},
 		},
 	}
-	args = Alias(args, editAliases)
-	args = AliasEdits(args, editArgAliases)
+	args = AliasOrdered(args, editAliasOrder)
+	args = AliasEdits(args, editArgAliasOrder)
 	edits, ok := args["edits"].([]any)
 	if !ok || len(edits) != 1 {
 		t.Fatalf("edits = %+v", args["edits"])
@@ -93,5 +105,30 @@ func TestAliasEditsW5(t *testing.T) {
 	first := edits[0].(map[string]any)
 	if first["oldText"] != "x = 1" || first["newText"] != "x = 2" {
 		t.Fatalf("first = %+v", first)
+	}
+}
+
+// F12: plugin prepare appends top-level legacy {oldText, newText} as trailing
+// entry when edits[] is also present (matching pi edit.ts prepareEditArguments).
+func TestPluginPrepareEditLegacyAndEditsCoexistF12(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("one\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := &Plugin{Cwd: dir}
+	var editRun func(context.Context, message.ToolCall, func([]message.Content)) runtime.ToolOutcome
+	for _, r := range p.Routes() {
+		if r.Owns != nil && r.Owns("edit") {
+			editRun = r.Run
+		}
+	}
+	args := `{"file_path":"f.txt","edits":[{"old_string":"one","new_string":"ONE"}],"oldText":"two","newText":"TWO"}`
+	out := editRun(t.Context(), message.ToolCall{ID: "1", Name: "edit", Arguments: args}, nil)
+	if out.IsError {
+		t.Fatalf("plugin combined edit failed: %q", message.ContentsText(out.Content))
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "f.txt"))
+	if string(data) != "ONE\nTWO\n" {
+		t.Fatalf("file content = %q", string(data))
 	}
 }

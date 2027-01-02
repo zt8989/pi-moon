@@ -55,6 +55,9 @@ type ShellConfig struct {
 	SlowNoticeSeconds int
 	// ShellPath is an explicit bash path (settings shell.path).
 	ShellPath string
+	// ShellOverride bypasses GetShellConfig when non-nil (used by tests such as
+	// WSL stdin-transport Scenario 12).
+	ShellOverride *sys.ShellConfig
 	// Env is the shell environment; nil = sys.ShellEnv.
 	Env func() []string
 	// OutputDir overrides the temp directory (tests).
@@ -196,22 +199,37 @@ func RunShell(
 		}
 	}
 	defer closeFile()
+	// Track whether we own the parent dir (auto-created per-run temp dir):
+	// if so, remove the empty dir alongside the file; if caller passed
+	// OutputDir, leave the dir intact.
+	cleanupPath := func() {
+		_ = os.Remove(outputPath)
+		if cfg.OutputDir == "" {
+			_ = os.Remove(dir)
+		}
+	}
 
 	// The pre-spawn abort check: a stop pressed in the gap between tools must
 	// not spawn a half-run process (MoonBit execute_shell).
 	if shouldAbort() {
 		closeFile()
-		removeQuiet(outputPath)
+		cleanupPath()
 		return RunResult{
 			Content: []message.Content{message.TextContent("用户中断，未执行")},
 			IsError: true,
 		}, nil
 	}
 
-	shellCfg, shellErr := sys.GetShellConfig(cfg.ShellPath)
+	var shellCfg sys.ShellConfig
+	var shellErr error
+	if cfg.ShellOverride != nil {
+		shellCfg = *cfg.ShellOverride
+	} else {
+		shellCfg, shellErr = sys.GetShellConfig(cfg.ShellPath)
+	}
 	if shellErr != nil {
 		closeFile()
-		removeQuiet(outputPath)
+		cleanupPath()
 		return RunResult{}, fmt.Errorf("Failed to resolve bash: %s", shellErr.Error())
 	}
 
@@ -224,7 +242,7 @@ func RunShell(
 	spawned, spawnErr := sys.Spawn(ctx, shellCfg, command, cwd, env(), sys.FileTarget{File: file})
 	if spawnErr != nil {
 		closeFile()
-		removeQuiet(outputPath)
+		cleanupPath()
 		return RunResult{}, fmt.Errorf("Failed to run bash: %s", spawnErr.Error())
 	}
 	// The child holds its own inherited handle; drop the parent's copy now.
@@ -367,7 +385,7 @@ func RunShell(
 		// F3: a timeout with any output keeps the file (the Unix copy
 		// promises background jobs still write to it); an empty one deletes.
 		if combined == "" {
-			removeQuiet(outputPath)
+			cleanupPath()
 			result.Content = []message.Content{message.TextContent(status)}
 		} else {
 			truncated := TruncateMiddle(combined, DefaultMaxLines, DefaultMaxBytes, outputPath, retentionNote(collected))
@@ -377,14 +395,14 @@ func RunShell(
 		result.IsError = true
 	case abortedHere:
 		if combined == "" {
-			removeQuiet(outputPath)
+			cleanupPath()
 			result.Content = []message.Content{message.TextContent(appendText("(no output)", "用户中断（进程已终止）"))}
 		} else {
 			truncated := TruncateMiddle(combined, DefaultMaxLines, DefaultMaxBytes, outputPath, retentionNote(collected))
 			// The user's stop keeps the partial output only when the marker
 			// face says something was omitted (MoonBit's cancelled face).
 			if !truncated.Truncated {
-				removeQuiet(outputPath)
+				cleanupPath()
 			}
 			result.Content = []message.Content{message.TextContent(appendText(truncated.Content, "用户中断（进程已终止）"))}
 		}
@@ -396,7 +414,7 @@ func RunShell(
 		// clean output deletes it best effort (Unix unlink / Windows
 		// delete-pending; a failure just leaves the file behind).
 		if !truncated.Truncated {
-			removeQuiet(outputPath)
+			cleanupPath()
 		}
 		// When a background descendant still holds outputPath open on Windows,
 		// the OS defers deletion until the process exits (same as MoonBit's
@@ -435,8 +453,10 @@ func elapsedDisplaySeconds(elapsed time.Duration) int {
 	return int((ms + 999) / 1000)
 }
 
-// outputDir is the per-process directory the run files live in
-// (MoonBit shell_output_dir: "<temp>/pi-moon-bash.<pid>.<rand>").
+// outputDir resolves the directory run files live in. When OutputDir is not
+// overridden it creates one temp dir per run and removeQuiet cleans up both
+// the file and the empty dir once the command finishes (so no empty dirs
+// accumulate in %TEMP% while keeping tests isolated).
 func outputDir(override string) (string, error) {
 	if override != "" {
 		if err := os.MkdirAll(override, 0o755); err != nil {
@@ -560,7 +580,9 @@ func retentionNote(collected []byte) string {
 	return ""
 }
 
-func removeQuiet(path string) { _ = os.Remove(path) }
+func removeQuiet(path string) {
+	_ = os.Remove(path)
+}
 
 func appendText(text, status string) string {
 	if text == "" {

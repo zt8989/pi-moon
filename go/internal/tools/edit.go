@@ -80,12 +80,8 @@ func executeEdit(ctx context.Context, cwd string, args map[string]any, _ Options
 	if err := sys.WriteText(absolutePath, finalContent); err != nil {
 		return Result{}, err
 	}
-	plural := "block"
-	if len(edits) != 1 {
-		plural = "blocks"
-	}
 	return Result{
-		Content:          []message.Content{message.TextContent("Successfully replaced " + itoa(len(edits)) + " " + plural + " in " + shown + ".")},
+		Content:          []message.Content{message.TextContent("Successfully replaced " + itoa(len(edits)) + " block(s) in " + shown + ".")},
 		Diff:             diff.Diff,
 		Patch:            diff.Patch,
 		FirstChangedLine: diff.FirstChangedLine,

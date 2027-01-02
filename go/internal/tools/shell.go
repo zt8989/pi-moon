@@ -7,6 +7,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -25,7 +26,9 @@ const bashUpdateThrottle = 100 * time.Millisecond
 const waitIdleGrace = 100 * time.Millisecond
 
 const (
-	maxTimeoutSeconds        = 2_147_483 // MAX_TIMEOUT_MS / 1000
+	// maxTimeoutSecondsText is pi MAX_TIMEOUT_MS / 1000 (2_147_483.647).
+	maxTimeoutSecondsText    = "2147483.647"
+	maxTimeoutMs             = 2_147_483_647
 	structuredOutputMaxBytes = 1024 * 1024
 )
 
@@ -44,6 +47,7 @@ func executeShell(ctx context.Context, cwd string, kind string, args map[string]
 	// The optional timeout: undefined = no timeout (pi's face — the model
 	// decides); invalid values fail loudly before anything spawns.
 	var timeoutMs int64 = -1
+	var timeoutSecArg float64
 	if raw, present := args["timeout"]; present {
 		seconds, ok := toNumber(raw)
 		if !ok {
@@ -53,16 +57,21 @@ func executeShell(ctx context.Context, cwd string, kind string, args map[string]
 			return Result{}, errText("Invalid timeout: must be a finite number of seconds")
 		}
 		ms := seconds * 1000
-		if ms > 2_147_483_647 {
-			return Result{}, errText("Invalid timeout: maximum is " + itoa(maxTimeoutSeconds) + " seconds")
+		if ms > maxTimeoutMs {
+			return Result{}, errText("Invalid timeout: maximum is " + maxTimeoutSecondsText + " seconds")
 		}
 		timeoutMs = int64(ms)
+		timeoutSecArg = seconds
 	}
 
 	var cfg sys.ShellConfig
 	var err error
 	if kind == "bash" {
-		cfg, err = sys.GetShellConfig(opts.ShellPath)
+		if opts.ShellOverride != nil {
+			cfg = *opts.ShellOverride
+		} else {
+			cfg, err = sys.GetShellConfig(opts.ShellPath)
+		}
 	} else {
 		cfg, err = sys.GetPowerShellConfig()
 		if err == nil {
@@ -132,9 +141,8 @@ func executeShell(ctx context.Context, cwd string, kind string, args map[string]
 		}, nil
 	}
 	if timedOut {
-		seconds := timeoutMs / 1000
 		return Result{
-			Content: []message.Content{message.TextContent(appendStatus(text, "Command timed out after "+itoa(int(seconds))+" seconds"))},
+			Content: []message.Content{message.TextContent(appendStatus(text, "Command timed out after "+formatSecondsArg(timeoutSecArg)+" seconds"))},
 			IsError: true,
 		}, nil
 	}
@@ -177,12 +185,14 @@ func executeShell(ctx context.Context, cwd string, kind string, args map[string]
 // survived, and where the full output lives.
 func formatTruncatedShellOutput(text string, snapshot OutputSnapshot, lastLineBytes int) string {
 	truncation := snapshot.Truncation
-	fullOutput := "Full output: " + snapshot.FullOutput.Path
-	if snapshot.FullOutput != nil && !snapshot.FullOutput.Saved {
-		fullOutput = "Could not save the full output: " + snapshot.FullOutput.Error
-	}
-	if snapshot.FullOutput == nil {
+	var fullOutput string
+	switch {
+	case snapshot.FullOutput == nil:
 		fullOutput = "Full output could not be saved"
+	case !snapshot.FullOutput.Saved:
+		fullOutput = "Could not save the full output: " + snapshot.FullOutput.Error
+	default:
+		fullOutput = "Full output: " + snapshot.FullOutput.Path
 	}
 	startLine := truncation.TotalLines - truncation.OutputLines + 1
 	endLine := truncation.TotalLines
@@ -211,4 +221,14 @@ func PowerShellCommand(command string, shellBase string) string {
 		padded += windowsPowerShellExitSuffix
 	}
 	return padded
+}
+
+// formatSecondsArg formats timeout seconds matching JS template string
+// interpolation (`${timeout}`: whole numbers without decimal, fractional
+// numbers with minimal decimals, e.g. 5 -> "5", 5.5 -> "5.5").
+func formatSecondsArg(seconds float64) string {
+	if seconds == float64(int64(seconds)) {
+		return itoa(int(seconds))
+	}
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", seconds), "0"), ".")
 }

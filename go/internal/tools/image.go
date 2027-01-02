@@ -9,6 +9,7 @@ package tools
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/gif"
 	"image/jpeg"
@@ -199,13 +200,15 @@ func decodeImage(data []byte, mimeType string) (image.Image, string) {
 	return nil, ""
 }
 
-// dimensionHint is pi formatDimensionNote: only when the size changed.
+// dimensionHint is pi formatDimensionNote (utils/image-resize.ts): only when
+// the size changed, including the coordinate scale factor.
 func dimensionHint(originalWidth, originalHeight, width, height int) []string {
 	if originalWidth == width && originalHeight == height {
 		return nil
 	}
-	return []string{"[Image resized from " + itoa(originalWidth) + "x" + itoa(originalHeight) +
-		" to " + itoa(width) + "x" + itoa(height) + ".]"}
+	scale := float64(originalWidth) / float64(width)
+	return []string{fmt.Sprintf("[Image: original %dx%d, displayed at %dx%d. Multiply coordinates by %.2f to map to original image.]",
+		originalWidth, originalHeight, width, height, scale)}
 }
 
 // readFileHead reads at most the first limit bytes of a file (magic-byte

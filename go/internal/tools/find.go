@@ -55,7 +55,7 @@ func executeFind(ctx context.Context, cwd string, args map[string]any, opts Opti
 	output := truncation.Content
 	var notices []string
 	if limitReached {
-		notices = append(notices, itoa(effectiveLimit)+" results limit reached")
+		notices = append(notices, itoa(effectiveLimit)+" results limit reached. Use limit="+itoa(effectiveLimit*2)+" for more, or refine pattern")
 	}
 	if truncation.Truncated {
 		notices = append(notices, FormatSize(DefaultMaxBytes)+" limit reached")
