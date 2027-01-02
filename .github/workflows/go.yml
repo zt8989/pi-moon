@@ -9,7 +9,10 @@ permissions:
 
 on:
   push:
-    branches: [master]
+    branches:
+      - master
+      - zt8989/go-migration
+      - "zt8989/go-phase**"
     paths:
       - "go/**"
       - "testdata/golden/**"
