@@ -400,9 +400,28 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 | 8 | OpenAI 线不再发工具结果 `name` 字段、不再发空 `tools: []` 变通（`compat.requiresToolResultName` 保留但失效） | 降级 | X12；README 已知边界 |
 | 9 | 配置 baseUrl 恰为 `https://api.openai.com/v1` 且设置了 `OPENAI_BASE_URL` 时，goai 会用环境变量改写地址 | 已知边界 | X12；README 说明，建议不设该环境变量 |
 | 10 | 库内 stderr 写入被应用层替换的 `os.Stderr` 接住 | 对齐 | §4.3 处置 1 |
-| 5 | goai 的 SSE 解析支持多行 data 与 CRLF（MoonBit 只认单行 data） | 更宽容 | 保留；golden 用 `--crlf` / `--split` 验证 |
+| 5 | goai 的 SSE 解析支持多行 data 与 CRLF（MoonBit 只认单行 data） | 更宽容 | 修正：多行 data 仅 goai `NextEvent`（Responses 线）支持；Chat Completions / Anthropic 线用的 `Next()` 逐行解析，与 MoonBit 单行口径一致；CRLF 两线均支持。阶段 1 评审核实 |
 | 6 | 空闲判定由薄层实现，口径 = MoonBit「无模型事件」 | 对齐 | 阶段 1 验收 |
 | 7 | `find` 的 glob 由 `doublestar` 实现 | 等价 | 阶段 3 用例覆盖 `*` `?` `**` `[...]` |
+
+以下为阶段 1（provider 层）评审后新增登记（2027-01-02，评审轮提交）：
+
+| # | 差异 | 方向 | 处理 |
+| --- | --- | --- | --- |
+| 11 | anthropic 二拍 usage（message_delta 的 input/cache 计数）goai 不读；薄层用公开选项 `WithHTTPClient` 装透传 RoundTripper 在字节流过时顺线解析并按非零替换合并 | 实现方式（非行为差异） | 不改依赖、SSE 字节原样透传；合并后与 MoonBit 口径一致。**仅 mock 验证**——真网关（含两拍自相矛盾场景）冒烟作为阶段 2 消费 `RunChat` 前置；`reconcile-usage.mjs` 误差 0 对账随阶段 7 CLI 兑现（总验收清单 ②） |
+| 12 | `[DONE]`/`message_stop` 与干净 EOF 在 goai chunk 层不可区分 → 「无 finish reason 的完整空流」也判截断（Network 可重试）；MoonBit 会交付空 assistant 消息 | 边缘差异 | 接受：与 docs/provider.md「没有任何 content / 工具 / finish 就结束：按截断处理」文字口径一致；有 finish 的截断流两边都交付 |
+| 13 | assistant 带 tool_calls 时请求体省略 `content` 键（MoonBit 发空串 `""`） | 等价 | OpenAI 规范偏好 null/省略；goai 无 OpenAI 线 body transformer（X12 ③）无法补写 |
+| 14 | goai 恒发 `anthropic-beta: interleaved-thinking-2025-05-14` 请求头（MoonBit 不发；公开 API 只能覆盖值不能去除） | 已知边界 | 官方端点思考块布局可能不同于 MoonBit 录制（一轮多个 thinking 块）；对「thinking 不回传 + 工具循环降级」无额外 400 风险；网关一般忽略；模型级 `headers` 可覆盖值 |
+| 15 | `stream_options.include_usage` 恒发（`compat.supportsUsageInStreaming=false` 失效；goai `provider/openai` 硬编码，无公开选项可关） | 降级 | 配置诊断提示；老版 vLLM / 对未知 `stream_options` 回 400 的网关不兼容；README 已知边界 |
+| 16 | `requiresReasoningContentOnAssistantMessages` 在 OpenAI 线失效：思考历史仍以 reasoning part 进 goai 消息，但 goai `provider/openai` 无 `IncludeReasoningContent` 选项，线格式不回传 `reasoning_content` | 降级 | 配置诊断提示（DeepSeek 类推理模型的工具循环可能被上游拒绝）；X12 ③ 范围；需求出现时唯一途径是上游升级 |
+| 17 | `supportsDeveloperRole=true` 降级为 system（goai 无 developer 角色） | 降级 | 配置诊断提示；MoonBit `default_compat` 也是 false，影响面小 |
+| 18 | 进度判定收窄到 goai chunk 层：role 片与未知非空 delta 字段（MoonBit 点名的 `reasoning_text`）不计进度，`reasoning_text` 思考文本整段丢失（goai 不解析） | 边缘差异 | TTFT 与流上空闲共用预算，静默期仍受 idle 保护，不会无限挂起；`reasoning_content` / `reasoning` / `reasoning_details` 三种思考口径已覆盖；`reasoning_text` 需求出现时评估 tap 回传或上游升级 |
+| 19 | 400 overflow 经 goai 成为无状态码的 `ContextOverflowError`，文案缺 `http 400: <type>:` 前缀（压缩触发短语仍在） | 已修复 | tap 记录响应状态码后走 `HTTPFailure` 还原完整前缀；随本轮提交 |
+| 20 | Responses 线 goai 对 `error.code` ∈ {context_length_exceeded, insufficient_quota, usage_not_included, invalid_prompt} 改写 `error.message`（非原样） | 边缘差异 | opt-in 线；压缩触发短语「context window」仍在；接受 |
+| 21 | Anthropic 空 key 时仍发空值 `x-api-key:` 头（MoonBit 不发）；配置 `Authorization` 头在有 token 时被 goai 覆盖（MoonBit 配置头优先） | 边缘差异 | goai 鉴权头在构造器末尾无条件设置，公开 API 无法去除；空 key 本身不可用，无实际影响 |
+| 22 | Anthropic `refusal` 的 `stop_details.explanation` 不透出（goai 只给 content-filter finish），失败文案固定为「model refused」（MoonBit 带 explanation 时附上） | 边缘差异 | 已按 MoonBit 口径将 refusal/model_context_window_exceeded 映射为 Model 不可重试错误（含压缩触发文案）；explanation 缺失登记 |
+| 23 | Anthropic 线 tool_result 之后的连续多段 user text 保持多 text 块（MoonBit 合并为一块，文本拼接结果相同） | 等价 | goai 消息级合并的副产物；字节层面不同、语义等价 |
+| 24 | thinking 工具循环降级提示每次降级都进 `Outcome.Notices`（MoonBit 全局 cell 每进程一次） | 待阶段 2 | 阶段 2 接管 stderr surface 时去重 |
 
 ## 附录 D · 本计划引用的仓库事实
 
