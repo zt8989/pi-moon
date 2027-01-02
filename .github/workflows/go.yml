@@ -4,6 +4,9 @@
 # go/internal/web/dist 后再加，阶段 0 没有消费方。
 name: go
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [master]
@@ -26,6 +29,7 @@ jobs:
         os: [windows-latest, ubuntu-latest]
         go: ["1.26.x", "1.27.x"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: go
@@ -50,4 +54,7 @@ jobs:
           GOOS=linux go build ./...
           GOOS=windows go build ./...
           GOOS=darwin go build ./...
+      # §5.3 括注要求 go.mod 无 replace；go mod verify 只校验缓存一致性，
+      # 不检查指令，这里显式钉住（exclude / retract 同理不进依赖策略）。
+      - run: '! grep -Eq ''^[[:space:]]*(replace|exclude|retract)[[:space:]]'' go.mod'
       - run: go mod verify
