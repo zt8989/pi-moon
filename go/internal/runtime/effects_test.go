@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zt8989/pi-moon/go/internal/action"
@@ -60,48 +61,71 @@ func callingToolsState(t *testing.T) state.AgentState {
 }
 
 // The route chain is the plugin seam: the first route owning a name executes
-// it, overriding the fallback executor; unclaimed names land on the fallback;
-// with no route and no fallback the call gets the 未知工具 error result.
+// it, overriding the fallback executor — but only for names DECLARED to the
+// model (F1): a route claiming an undeclared name must not execute, the call
+// gets 未知工具; unclaimed-but-declared names land on the fallback.
 func TestToolRouteChainOverridesFallback(t *testing.T) {
 	s := callingToolsState(t)
-	// The batch carries two calls; the snapshot's pending list must carry
-	// both (a result for a call outside the pending list is correctly
-	// rejected by the reducer as unowned).
+	// The batch carries three calls; the snapshot's pending list must carry
+	// all (a result for a call outside the pending list is correctly
+	// rejected by the reducer as unowned). bash is declared alongside read;
+	// write is route-claimed but never declared (F1's hard-call case).
 	s.PendingToolCalls = []message.ToolCall{
 		{ID: "c1", Name: "read", Arguments: "{}"},
 		{ID: "c2", Name: "bash", Arguments: "{}"},
+		{ID: "c3", Name: "write", Arguments: "{}"},
 	}
+	s.Prompt.Tools = []action.PromptToolDefinition{
+		{Name: "read", Description: "读"},
+		{Name: "bash", Description: "跑命令"},
+	}
+	routeWriteRan := false
 	agent := NewAgent(s, NoopEffectTable(), runtimeTestClock())
 	d := &Dispatch{agent: agent}
 	cfg := KernelConfig{Now: func() int64 { return 100 }}
 	cfg.ToolRoutes = []ToolRoute{{
-		Owns: func(name string) bool { return name == "read" },
-		Run: func(_ context.Context, _ message.ToolCall, _ func([]message.Content)) ToolOutcome {
+		Owns: func(name string) bool { return name == "read" || name == "write" },
+		Run: func(_ context.Context, call message.ToolCall, _ func([]message.Content)) ToolOutcome {
+			if call.Name == "write" {
+				routeWriteRan = true
+			}
 			return ToolOutcome{Content: []message.Content{message.TextContent("插件覆盖的结果")}}
 		},
 	}}
 	cfg.Tools = func(_ context.Context, call message.ToolCall, _ func([]message.Content)) ToolOutcome {
 		return ToolOutcome{Content: []message.Content{message.TextContent("本地回退：" + call.Name)}}
 	}
-	if err := runToolsEffect(context.Background(), cfg, provider.NoopHooks(), s, []message.ToolCall{
-		{ID: "c1", Name: "read", Arguments: "{}"},
-		{ID: "c2", Name: "bash", Arguments: "{}"},
-	}, d); err != nil {
+	if err := runToolsEffect(context.Background(), cfg, provider.NoopHooks(), s, s.PendingToolCalls, d); err != nil {
 		t.Fatal(err)
 	}
 	final := agent.State()
-	if len(final.Messages) < 4 {
-		t.Fatalf("messages = %d", len(final.Messages))
+	// Batch close spins the next step (AgentRun appends a [toolset changed]
+	// declaration for the widened set) — assert on the toolResult messages,
+	// not raw tail slices.
+	var results []message.Message
+	for _, m := range final.Messages {
+		if m.Kind == message.KindToolResult {
+			results = append(results, m)
+		}
 	}
-	// c1 (read): the route wins.
-	r1 := final.Messages[len(final.Messages)-2]
-	if r1.Kind != message.KindToolResult || message.ContentsText(r1.Result.Content) != "插件覆盖的结果" {
-		t.Fatalf("route result = %+v content=%q", r1, message.ContentsText(r1.Result.Content))
+	if len(results) != 3 {
+		t.Fatalf("tool results = %d", len(results))
 	}
-	// c2 (bash): unclaimed → fallback.
-	r2 := final.Messages[len(final.Messages)-1]
-	if r2.Kind != message.KindToolResult || message.ContentsText(r2.Result.Content) != "本地回退：bash" {
-		t.Fatalf("fallback result = %+v content=%q", r2, message.ContentsText(r2.Result.Content))
+	// c1 (read, declared): the route wins.
+	if got := message.ContentsText(results[0].Result.Content); results[0].Kind != message.KindToolResult || got != "插件覆盖的结果" {
+		t.Fatalf("route result = %q", got)
+	}
+	// c2 (bash, declared): unclaimed → fallback.
+	if got := message.ContentsText(results[1].Result.Content); results[1].Kind != message.KindToolResult || got != "本地回退：bash" {
+		t.Fatalf("fallback result = %q", got)
+	}
+	// c3 (write, claimed but NOT declared): 未知工具, the route never ran.
+	if got := message.ContentsText(results[2].Result.Content); results[2].Kind != message.KindToolResult ||
+		!results[2].Result.IsError || got != "未知工具：write" {
+		t.Fatalf("undeclared result = %q", got)
+	}
+	if routeWriteRan {
+		t.Fatal("the route must not execute an undeclared tool")
 	}
 	// Batch closed, phase back to thinking.
 	if final.Phase != common.PhaseThinking {
@@ -109,6 +133,8 @@ func TestToolRouteChainOverridesFallback(t *testing.T) {
 	}
 }
 
+// Nobody claims the name and it is not declared either: 未知工具 on both
+// grounds (F1 enablement + no fallback).
 func TestToolRouteMissingFallsToUnknownTool(t *testing.T) {
 	s := callingToolsState(t)
 	agent := NewAgent(s, NoopEffectTable(), runtimeTestClock())
@@ -180,15 +206,24 @@ func sseOK(w http.ResponseWriter) {
 
 func kernelAgent(t *testing.T, cfg KernelConfig) *Agent {
 	t.Helper()
+	return kernelAgentDeclaring(t, cfg, "read")
+}
+
+func kernelAgentDeclaring(t *testing.T, cfg KernelConfig, tools ...string) *Agent {
+	t.Helper()
 	s := state.CreateInitialState(state.InitialStateOptions{
 		SystemPrompt: "你是助手", ProviderName: "test", ModelID: "test-model",
-		ToolNames: []string{"read"}, MaxLlmAttempts: 2,
+		ToolNames: tools, MaxLlmAttempts: 2,
 		SessionID: "s-int", Cwd: "/tmp",
 	})
 	agent := NewAgent(s, KernelEffects(cfg), runtimeTestClock())
+	defs := make([]action.PromptToolDefinition, 0, len(tools))
+	for _, name := range tools {
+		defs = append(defs, action.PromptToolDefinition{Name: name, Description: name, Parameters: "{}"})
+	}
 	mustSend(t, agent, action.PromptInitAction{Data: action.PromptInitData{
 		SystemPrompt: "你是助手",
-		Tools:        []action.PromptToolDefinition{{Name: "read", Description: "读", Parameters: "{}"}},
+		Tools:        defs,
 	}})
 	mustSend(t, agent, action.ModelInitAction{Spec: action.ModelSpec{
 		Provider: "test", ModelID: "test-model", ThinkingLevel: "off",
@@ -344,4 +379,188 @@ func TestKernelUnattendedHookPassthrough(t *testing.T) {
 
 func readAllBody(r *http.Request) ([]byte, error) {
 	return io.ReadAll(r.Body)
+}
+
+// F2: with Config set the effect re-resolves per call from the snapshot's
+// current provider / model / thinking (MoonBit effect.mbt:905-949) — a
+// mid-session ModelChanged takes effect on the very next request, and an
+// unknown provider is llm.failed(kind=model) before llm.started.
+func TestKernelConfigReResolvesPerCall(t *testing.T) {
+	var mu sync.Mutex
+	var models []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := readAllBody(r)
+		parsed := map[string]any{}
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		models = append(models, parsed["model"].(string))
+		mu.Unlock()
+		sseOK(w)
+	}))
+	defer srv.Close()
+	cfgP := provider.LoadPiConfigWithEnv(writeKernelTestConfig2(t, srv.URL), map[string]string{})
+	agent := kernelAgent(t, KernelConfig{Config: cfgP, Options: provider.ChatOptionsDefaults()})
+	// Pre-load resolves fine: model test-model on the wire.
+	if err := agent.Send(action.ModelChangedAction{Spec: action.ModelSpec{
+		Provider: "test", ModelID: "test-model", ThinkingLevel: "off",
+		Capabilities: action.NoCapabilities, ContextWindow: 1000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// /model to another id: synthetic model under the same provider; the
+	// next request must carry it.
+	if err := agent.Send(action.ModelChangedAction{Spec: action.ModelSpec{
+		Provider: "test", ModelID: "test-model-2", ThinkingLevel: "off",
+		Capabilities: action.NoCapabilities, ContextWindow: 1000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	mustSend(t, agent, action.UserMessageAction{Input: action.UserInput{Text: "查"}})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(models) != 1 || models[0] != "test-model-2" {
+		t.Fatalf("wire models = %v, want [test-model-2]", models)
+	}
+}
+
+// F2's error face: an unknown provider fails the call as llm.failed
+// (kind=model) and no stream ever opens (no llm.started booked, no request
+// hits the wire).
+func TestKernelConfigResolveErrorIsModelFailure(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		sseOK(w)
+	}))
+	defer srv.Close()
+	cfgP := provider.LoadPiConfigWithEnv(writeKernelTestConfig2(t, srv.URL), map[string]string{})
+	agent := kernelAgent(t, KernelConfig{Config: cfgP, Options: provider.ChatOptionsDefaults()})
+	if err := agent.Send(action.ModelChangedAction{Spec: action.ModelSpec{
+		Provider: "不存在的供应商", ModelID: "m", ThinkingLevel: "off",
+		Capabilities: action.NoCapabilities, ContextWindow: 1000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.Send(action.UserMessageAction{Input: action.UserInput{Text: "查"}}); err != nil {
+		t.Fatal(err)
+	}
+	s := agent.State()
+	if hits != 0 {
+		t.Fatalf("wire hits = %d, want 0", hits)
+	}
+	if s.Phase != common.PhaseIdle {
+		t.Fatalf("phase = %v", s.Phase)
+	}
+	if s.ErrorKind == nil || *s.ErrorKind != common.KindModel {
+		t.Fatalf("error kind = %v", s.ErrorKind)
+	}
+	if s.StreamSeq != 0 {
+		t.Fatalf("llm.started must not book before resolve: seq = %d", s.StreamSeq)
+	}
+}
+
+// ─── K4：假插件路由下的整环 composition ─────────────────────────────────────
+
+// sseToolThen builds a two-beat mock: the first hit streams a bash tool call
+// (openai wire shape goai parses into a toolUse reply); later hits stream the
+// final answer.
+func serveToolLoop(t *testing.T) *httptest.Server {
+	t.Helper()
+	hits := 0
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if hits == 1 {
+			_, _ = w.Write([]byte("event: chunk\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}\n\n" +
+				"event: chunk\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n" +
+				"event: chunk\ndata: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte("event: chunk\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"查完了\"}}]}\n\n" +
+			"event: chunk\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\n" +
+			"event: chunk\ndata: [DONE]\n\n"))
+	}))
+}
+
+// K4 (review F6): a fake bash plugin registered through the ToolRoute seam,
+// the whole loop on KernelEffects over the real provider layer — properties
+// hold with the plugin on (composition watch), the route's result pairs, the
+// loop closes completed.
+func TestKernelPluginRouteComposition(t *testing.T) {
+	srv := serveToolLoop(t)
+	defer srv.Close()
+	cfgP := provider.LoadPiConfigWithEnv(writeKernelTestConfig2(t, srv.URL), map[string]string{})
+	var failures []string
+	agent := kernelAgentDeclaring(t, KernelConfig{
+		Config:  cfgP,
+		Options: provider.ChatOptionsDefaults(),
+		ToolRoutes: []ToolRoute{{
+			Owns: func(name string) bool { return name == "bash" },
+			Run: func(_ context.Context, _ message.ToolCall, _ func([]message.Content)) ToolOutcome {
+				return ToolOutcome{Content: []message.Content{message.TextContent("假插件跑的 bash")}}
+			},
+		}},
+	}, "read", "bash")
+	compositionWatch(agent, &failures)
+	mustSend(t, agent, action.UserMessageAction{Input: action.UserInput{Text: "查一下"}})
+	s := agent.State()
+	if s.Phase != common.PhaseIdle || s.StopReason == nil || *s.StopReason != common.StopCompleted {
+		t.Fatalf("phase = %v stop = %v", s.Phase, s.StopReason)
+	}
+	// u / a(toolcall) / toolResult(插件) / a(final)
+	if len(s.Messages) != 4 {
+		t.Fatalf("messages = %d", len(s.Messages))
+	}
+	if got := message.ContentsText(s.Messages[2].Result.Content); got != "假插件跑的 bash" {
+		t.Fatalf("plugin result = %q", got)
+	}
+	if s.Messages[3].Text() != "查完了" {
+		t.Fatalf("final = %q", s.Messages[3].Text())
+	}
+	if len(failures) != 0 {
+		t.Fatalf("composition failures = %v", failures)
+	}
+}
+
+// K4's interruption face: the fake plugin's runner flips should_abort while
+// it runs — the orchestrator cuts the batch after the running call's result,
+// dispatches llm.failed(Aborted), and the turn closes as user-interrupted
+// with zero violations (the second LLM call never happens: one wire hit).
+func TestKernelPluginInterruptThroughBatch(t *testing.T) {
+	srv := serveToolLoop(t)
+	defer srv.Close()
+	cfgP := provider.LoadPiConfigWithEnv(writeKernelTestConfig2(t, srv.URL), map[string]string{})
+	var abortFlag atomic.Bool
+	var failures []string
+	agent := kernelAgentDeclaring(t, KernelConfig{
+		Config:  cfgP,
+		Options: provider.ChatOptionsDefaults(),
+		Hooks:   provider.ProviderHooks{ShouldAbort: func() bool { return abortFlag.Load() }},
+		ToolRoutes: []ToolRoute{{
+			Owns: func(name string) bool { return name == "bash" },
+			Run: func(_ context.Context, _ message.ToolCall, _ func([]message.Content)) ToolOutcome {
+				abortFlag.Store(true)
+				return ToolOutcome{Content: []message.Content{message.TextContent("插件在跑时被中断")}}
+			},
+		}},
+	}, "read", "bash")
+	compositionWatch(agent, &failures)
+	mustSend(t, agent, action.UserMessageAction{Input: action.UserInput{Text: "查一下"}})
+	s := agent.State()
+	if s.Phase != common.PhaseIdle {
+		t.Fatalf("phase = %v", s.Phase)
+	}
+	if s.StopReason == nil || *s.StopReason != common.StopAborted ||
+		s.StopCause == nil || *s.StopCause != common.CauseUser {
+		t.Fatalf("stop = %v / %v", s.StopReason, s.StopCause)
+	}
+	// The plugin's own result survives (the running call is not cut); the
+	// pairing stays legal.
+	if got := message.ContentsText(s.Messages[2].Result.Content); got != "插件在跑时被中断" {
+		t.Fatalf("result = %q", got)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("composition failures = %v", failures)
+	}
 }

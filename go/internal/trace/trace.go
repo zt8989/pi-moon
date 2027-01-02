@@ -272,11 +272,14 @@ func RecomputeTip(tree Tree) Tree {
 // NodeSeq parses "n12" → 12; unparsable ids yield 0 (bad ids never crash a
 // replay).
 func NodeSeq(id string) int {
-	if !strings.HasPrefix(id, "n") {
-		return 0
+	// MoonBit parses digits from index 1 when the "n" prefix is present,
+	// from index 0 otherwise — a pure-digit id keeps its value (F8).
+	digits := id
+	if strings.HasPrefix(id, "n") {
+		digits = id[1:]
 	}
 	value := 0
-	for _, r := range id[1:] {
+	for _, r := range digits {
 		if r < '0' || r > '9' {
 			break
 		}

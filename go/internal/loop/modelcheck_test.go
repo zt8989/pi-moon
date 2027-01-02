@@ -15,7 +15,12 @@
 package loop
 
 import (
+	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/zt8989/pi-moon/go/internal/action"
@@ -171,7 +176,17 @@ func mcDFS(s state.AgentState, alphabet []action.AgentAction, depth int, visited
 	}
 }
 
-func runModelCheck(t *testing.T, s state.AgentState, alphabet []action.AgentAction, depth int) {
+// updateFingerprints regenerates the golden fingerprint files under
+// testdata/golden/kernel/ (plan §3.2's kernel corpus; review F5 / deviation 4
+// disposition). Normal runs compare byte-for-byte.
+var updateFingerprints = flag.Bool("update-fingerprints", false, "rewrite testdata/golden/kernel fingerprint files")
+
+// goldenPath locates the repo-root kernel corpus from the loop package dir.
+func goldenPath(name string) string {
+	return filepath.Join("..", "..", "..", "testdata", "golden", "kernel", name)
+}
+
+func runModelCheck(t *testing.T, corpus string, s state.AgentState, alphabet []action.AgentAction, depth int) {
 	t.Helper()
 	visited := map[string]bool{}
 	var failures []string
@@ -189,12 +204,40 @@ func runModelCheck(t *testing.T, s state.AgentState, alphabet []action.AgentActi
 	if len(failures) != 0 {
 		t.Fatalf("%d reachable states violate async safety", len(failures))
 	}
+	// The visited count is the cheap cross-side anchor (review F5); the full
+	// set is the golden corpus.
+	t.Logf("visited=%d alphabet=%d depth=%d", len(visited), len(alphabet), depth)
+	keys := make([]string, 0, len(visited))
+	for k := range visited {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	content := fmt.Sprintf("# Go model-check state fingerprints (sorted, deduped).\n"+
+		"# corpus=%s alphabet=%d depth=%d visited=%d\n", corpus, len(alphabet), depth, len(keys)) +
+		strings.Join(keys, "\n") + "\n"
+	if *updateFingerprints {
+		if err := os.MkdirAll(filepath.Dir(goldenPath(corpus+".txt")), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(goldenPath(corpus+".txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(goldenPath(corpus + ".txt"))
+	if err != nil {
+		t.Fatalf("golden fingerprints missing (run go test -update-fingerprints): %v", err)
+	}
+	if string(want) != content {
+		t.Fatalf("fingerprint set drift in %s: regenerate with go test -update-fingerprints "+
+			"and diff before accepting", corpus)
+	}
 }
 
 func TestModelCheckFullAlphabetDepth3(t *testing.T) {
-	runModelCheck(t, mcLoaded(), mcAlphabet(), 3)
+	runModelCheck(t, "modelcheck-depth3-full", mcLoaded(), mcAlphabet(), 3)
 }
 
 func TestModelCheckAbortSubsetDepth5(t *testing.T) {
-	runModelCheck(t, mcLoaded(), mcAbortAlphabet(), 5)
+	runModelCheck(t, "modelcheck-depth5-abort", mcLoaded(), mcAbortAlphabet(), 5)
 }

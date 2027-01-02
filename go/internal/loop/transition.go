@@ -22,7 +22,9 @@ func dropFirst(items []state.QueuedInput) []state.QueuedInput {
 	if len(items) == 0 {
 		return items
 	}
-	out := make([]state.QueuedInput, 0, len(items)-1)
+	// Keep everything after the head (MoonBit drop_first); a make(len:0)
+	// + copy would copy nothing and silently wipe the whole queue.
+	out := make([]state.QueuedInput, len(items)-1)
 	copy(out, items[1:])
 	return out
 }

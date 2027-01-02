@@ -85,13 +85,38 @@ func (cfg KernelConfig) resolveTool(name string) ToolRunner {
 	return cfg.Tools
 }
 
+// clientFor resolves the client for THIS call. With Config set it mirrors
+// MoonBit run_agent_effect: resolve per run from the snapshot's current
+// provider / model / thinking level, so a mid-session ModelChanged takes
+// effect on the very next request (review F2). With only Client set, the
+// fixed resolution stands and model switches rebuild the table (the phase-7
+// CLI wires that).
+func (cfg KernelConfig) clientFor(snap state.AgentState) (*provider.Client, error) {
+	if cfg.Config != nil {
+		resolved, err := cfg.Config.Resolve(
+			snap.Model.Provider, snap.Model.ModelID,
+			cfg.Options.APIKey, snap.Model.ThinkingLevel,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return provider.NewClient(resolved), nil
+	}
+	return cfg.Client, nil
+}
+
 // KernelConfig wires the kernel effects to the phase-1 provider layer.
 type KernelConfig struct {
-	// Client is a resolved client (provider.NewClient(resolved)). The
-	// MoonBit effect resolves per run from state's provider/model; phase 2
-	// receives the resolution — model switches rebuild the table (the CLI
-	// wires this in phase 7).
+	// Client is a resolved client (provider.NewClient(resolved)). Used as-is
+	// when Config is nil; model switches rebuild the table (the phase-7 CLI
+	// wires this).
 	Client *provider.Client
+	// Config enables per-call re-resolution (review F2): with it set, every
+	// RunAgent resolves provider / model / thinking from the snapshot's
+	// current state — MoonBit effect.mbt:905-949's contract, so /model
+	// switches take effect immediately. Exactly one of Client / Config
+	// should be set; Config wins.
+	Config *provider.PiConfig
 	// Options are the per-call knobs (idle timeout, --max-call-time,
 	// --max-tokens, ...). Attempt / MaxAttempts are overwritten per run from
 	// the state snapshot: the KERNEL owns retry counting; the effect only
@@ -168,6 +193,16 @@ func providerFillHooks(h provider.ProviderHooks) provider.ProviderHooks {
 // at the loop, because "retry or give up" is the reducer's call. Only a
 // dispatch-side budget error propagates.
 func runAgentEffect(ctx context.Context, cfg KernelConfig, hooks provider.ProviderHooks, snap state.AgentState, d *Dispatch) error {
+	// Resolve first (MoonBit run_agent_effect: a resolve error is
+	// llm.failed(kind=model) BEFORE llm.started — the stream never opens).
+	client, err := cfg.clientFor(snap)
+	if err != nil {
+		kind := common.KindModel
+		return d.Send(action.LlmFailedAction{Data: action.LlmFailedData{
+			Error: err.Error(),
+			Kind:  kind,
+		}})
+	}
 	if err := d.Send(action.LlmStartedAction{}); err != nil {
 		return err
 	}
@@ -211,7 +246,7 @@ func runAgentEffect(ctx context.Context, cfg KernelConfig, hooks provider.Provid
 		hooks.OnThinking(text)
 		_ = d.Send(action.LlmThinkingAction{Delta: text})
 	}
-	outcome := provider.RunChat(ctx, cfg.Client, req, opts, provider.ProviderHooks{
+	outcome := provider.RunChat(ctx, client, req, opts, provider.ProviderHooks{
 		OnContent:   onContent,
 		OnThinking:  onThinking,
 		ShouldAbort: shouldAbort,
@@ -238,7 +273,16 @@ func runAgentEffect(ctx context.Context, cfg KernelConfig, hooks provider.Provid
 // runToolsEffect is run_tools_with_hooks' orchestration (the executor is
 // injected; the real tools land in phase 3). Sequential, one result per
 // call, batch done at the end.
-func runToolsEffect(ctx context.Context, cfg KernelConfig, hooks provider.ProviderHooks, _ state.AgentState, calls []message.ToolCall, d *Dispatch) error {
+//
+// The enablement check is kernel-owned (review F1; effect.mbt:1033-1116):
+// a name not declared to the model (state.prompt.tools) returns 未知工具 no
+// matter who claims it — the declaration surface is the execution surface,
+// and a route / executor can never widen it.
+func runToolsEffect(ctx context.Context, cfg KernelConfig, hooks provider.ProviderHooks, snap state.AgentState, calls []message.ToolCall, d *Dispatch) error {
+	enabled := make(map[string]bool, len(snap.Prompt.Tools))
+	for _, definition := range snap.Prompt.Tools {
+		enabled[definition.Name] = true
+	}
 	index := 0
 	for index < len(calls) {
 		hooks.OnTick()
@@ -258,7 +302,7 @@ func runToolsEffect(ctx context.Context, cfg KernelConfig, hooks provider.Provid
 			return err
 		}
 		var outcome ToolOutcome
-		if runner := cfg.resolveTool(call.Name); runner != nil {
+		if runner := cfg.resolveTool(call.Name); runner != nil && enabled[call.Name] {
 			progress := func(blocks []message.Content) {
 				_ = d.Send(action.ToolProgressAction{Data: action.ToolProgressData{
 					ToolCallID: call.ID,
@@ -267,6 +311,9 @@ func runToolsEffect(ctx context.Context, cfg KernelConfig, hooks provider.Provid
 			}
 			outcome = runner(ctx, call, progress)
 		} else {
+			// Unclaimed by any route, or claimed but never declared to the
+			// model: the hard call only gets 未知工具 (effect.mbt:1114-1116,
+			// pi's getTool() alignment).
 			outcome = ToolOutcome{
 				Content: []message.Content{message.TextContent("未知工具：" + call.Name)},
 				IsError: true,

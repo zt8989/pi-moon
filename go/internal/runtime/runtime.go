@@ -29,6 +29,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -123,6 +124,7 @@ type Agent struct {
 	sink      EventSink
 	events    []action.AgentAction
 	aborted   atomic.Bool
+	runMu     sync.Mutex
 }
 
 // NewAgent assembles the loop. clock is injected: the reducer is clock-free
@@ -245,7 +247,17 @@ func (a *Agent) Send(act action.AgentAction) error {
 
 // Run drives the loop until the external queue is empty and all deferred
 // effects have executed.
+//
+// Concurrent entry is serialized on runMu (review F3, phase-5 prep): a
+// second goroutine calling Send/Run while a turn is in flight waits for the
+// running driver to finish, instead of interleaving queue-head order and
+// running two effects against one state. MoonBit is single-tasked and names
+// this trap in effect.mbt; the Go contract is "one driver at a time, others
+// queue". DispatchUI / ReduceInline stay outside it (their semantics are
+// reduce-only).
 func (a *Agent) Run() error {
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
 	for {
 		a.drainEvents()
 		a.mu.Lock()
@@ -344,7 +356,18 @@ func (a *Agent) flushDeferred() error {
 		a.deferred = a.deferred[1:]
 		switch cmd.Kind {
 		case loop.CmdRedispatch:
-			err := a.pumpLocked(cmd.Action)
+			// Recover-wrapped (review F9): an observer panic inside
+			// pumpLocked must not skip the unlock and wedge every later
+			// caller. pump/DispatchUI/ReduceInline already hold the lock via
+			// defer; this inline branch is the only manual one.
+			err := func() (err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						err = fmt.Errorf("loop observer panicked: %v", r)
+					}
+				}()
+				return a.pumpLocked(cmd.Action)
+			}()
 			a.mu.Unlock()
 			if err != nil {
 				return err

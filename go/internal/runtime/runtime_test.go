@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/zt8989/pi-moon/go/internal/action"
@@ -672,5 +673,61 @@ func TestBudgetExhaustionKillsLoop(t *testing.T) {
 	}
 	if err := agent.ReduceInline(action.SessionPersistedAction{}); !errors.Is(err, ErrBudgetExhausted) {
 		t.Fatalf("reduce inline: %v", err)
+	}
+}
+
+// F3: concurrent drivers are serialized on runMu — N goroutines Send-ing
+// pure state actions all land, in no particular order, with no interleaved
+// reduction (the counter and the loop stay consistent). -race gives this its
+// real teeth in CI.
+func TestConcurrentRunsAreSerialized(t *testing.T) {
+	agent := seedAgent(t, NoopEffectTable())
+	baseline := agent.Processed() // PromptInit + ModelInit
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(seq int) {
+			defer wg.Done()
+			errs <- agent.Send(action.SessionPersistedAction{UpToSeq: seq + 1})
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	s := agent.State()
+	if s.PersistedSeq != workers {
+		t.Fatalf("persisted seq = %d, want %d", s.PersistedSeq, workers)
+	}
+	if got := agent.Processed(); got != baseline+workers {
+		t.Fatalf("processed = %d, want %d", got, baseline+workers)
+	}
+	if agent.Pending() || agent.Busy() {
+		t.Fatal("loop should be quiescent")
+	}
+}
+
+// F4: the event sink may call back into the agent (Enqueue) during delivery —
+// delivery happens outside the agent lock, so the re-entrant enqueue cannot
+// self-deadlock (the regression the drainEvents restructure fixed).
+func TestEventSinkCanEnqueueDuringDelivery(t *testing.T) {
+	agent := seedAgent(t, NoopEffectTable())
+	armed := true
+	agent.DeliverActions(func(a action.AgentAction) {
+		if _, ok := a.(action.SessionPersistedAction); ok && armed {
+			armed = false
+			agent.Enqueue(action.SessionPersistedAction{UpToSeq: 99})
+		}
+	})
+	mustSend(t, agent, action.SessionPersistedAction{UpToSeq: 5})
+	// The enqueued action reduced in the same drain cycle (its effect lands
+	// on state) — and the test returned at all, i.e. no deadlock.
+	if got := agent.State().PersistedSeq; got != 99 {
+		t.Fatalf("persisted seq = %d, want 99", got)
 	}
 }

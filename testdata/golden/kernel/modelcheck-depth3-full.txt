@@ -1,0 +1,17 @@
+# Go model-check state fingerprints (sorted, deduped).
+# corpus=modelcheck-depth3-full alphabet=21 depth=3 visited=15
+calling-tools|a=false|c=falsefalse|m=2ua.T|p=1|e=0|q=0/0|ot=1|os=1|sr=-
+idle|a=false|c=falsefalse|m=0|p=0|e=0|q=0/0|ot=0|os=0|sr=-
+idle|a=false|c=falsefalse|m=0|p=0|e=0|q=0/0|ot=0|os=0|sr=error
+idle|a=false|c=falsefalse|m=1u|p=0|e=0|q=0/0|ot=0|os=0|sr=error
+idle|a=false|c=falsefalse|m=2ua.|p=0|e=0|q=0/0|ot=0|os=0|sr=completed
+idle|a=true|c=falsefalse|m=0|p=0|e=0|q=0/0|ot=0|os=0|sr=-
+idle|a=true|c=falsefalse|m=0|p=0|e=0|q=0/0|ot=0|os=0|sr=aborted
+idle|a=true|c=falsefalse|m=0|p=0|e=0|q=0/0|ot=0|os=0|sr=error
+idle|a=true|c=falsefalse|m=1u|p=0|e=0|q=0/0|ot=0|os=0|sr=aborted
+idle|a=true|c=falsefalse|m=2ua.|p=0|e=0|q=0/0|ot=0|os=0|sr=aborted
+thinking|a=false|c=falsefalse|m=1u|p=0|e=0|q=0/0|ot=0|os=1|sr=-
+thinking|a=false|c=falsefalse|m=1u|p=0|e=0|q=0/0|ot=1|os=1|sr=-
+thinking|a=false|c=falsefalse|m=1u|p=0|e=0|q=0/1|ot=1|os=1|sr=-
+thinking|a=false|c=falsefalse|m=1u|p=0|e=0|q=1/0|ot=1|os=1|sr=-
+thinking|a=true|c=falsefalse|m=1u|p=0|e=0|q=0/0|ot=1|os=1|sr=-
