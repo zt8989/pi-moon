@@ -1,0 +1,9 @@
+{
+  "content-type": "application/json",
+  "accept": "text/event-stream",
+  "anthropic-version": "2023-06-01",
+  "x-api-key": "golden-recording-key",
+  "user-agent": "moonbit-http-client/1.1",
+  "accept-encoding": "gzip,identity",
+  "transfer-encoding": "chunked"
+}

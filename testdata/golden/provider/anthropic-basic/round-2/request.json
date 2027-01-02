@@ -1,0 +1,91 @@
+{
+  "model": "golden-mock",
+  "system": [
+    {
+      "type": "text",
+      "text": "You are pi-moon, a concise coding assistant running in a terminal.\nAnswer in the user's language.\n\nCurrent working directory: C:\\Users\\Public\\pi-moon-golden-iso\\run\n\nAvailable tools:\n- bash: Execute bash commands (ls, grep, find, etc.)\n- powershell: Execute PowerShell commands\n\nTool guidelines:\n- You can inspect PI_* environment variables for current model and session details.\n- PI_MOON_SESSION points at this conversation's session file (JSONL) and PI_MOON_BIN at the pi-moon binary. To inspect or edit the session, first read the `session` skill under <available_skills>: it has the exact session get / session patch usage, the --jsonpath subset and the patch JSON shape — never guess them.\n- You can inspect PI_* environment variables for current model and session details.\n- PI_MOON_SESSION points at this conversation's session file and $env:PI_MOON_BIN at the pi-moon binary. To inspect or edit the session, first read the `session` skill listed under <available_skills>: it has the exact session get / session patch usage — never guess them.\n\nThe following skills provide specialized instructions for specific tasks.\nUse the bash tool to load a skill's file when the task matches its description.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>\n  <skill>\n    <name>session</name>\n    <description>Inspect or edit this conversation&apos;s own pi-moon session file with `&quot;$PI_MOON_BIN&quot; session get` (transcript, --jsonpath subset) and `session patch` (append-only, integrity-checked; exact patch JSON shape inside). Read this before touching the session file.</description>\n    <location>C:\\Users\\Public\\pi-moon-golden-iso\\agent/skills/session/SKILL.md</location>\n  </skill>\n</available_skills>"
+    },
+    {
+      "type": "text",
+      "text": "You are running unattended: no one will answer questions or confirm choices, so work until the task is complete, verify the result yourself (run the relevant checks), and end with a concise summary of what changed and what you verified."
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Run the echo hello command and tell me the output"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "我来执行。"
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_mock_1",
+          "name": "bash",
+          "input": {
+            "command": "echo hello"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_mock_1",
+          "content": "hello\n",
+          "is_error": false
+        }
+      ]
+    }
+  ],
+  "stream": true,
+  "tools": [
+    {
+      "name": "bash",
+      "description": "Execute a bash command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after 300s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call. Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use nohup or setsid if they must survive the terminal closing).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Shell command to execute"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Timeout in seconds (default 300; omit to use the default)"
+          }
+        },
+        "required": [
+          "command"
+        ]
+      }
+    },
+    {
+      "name": "powershell",
+      "description": "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output over 50KB or 2000 lines is truncated to its first and last lines; the full output is saved to a temp file. Commands time out after 300s by default (settings.json shell.defaultTimeoutSeconds); pass timeout to change it per call. Background jobs started with & keep running after the call returns and their output keeps going to the same output file (use Start-Process if they must outlive the console).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Shell command to execute"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Timeout in seconds (default 300; omit to use the default)"
+          }
+        },
+        "required": [
+          "command"
+        ]
+      }
+    }
+  ],
+  "max_tokens": 8192
+}

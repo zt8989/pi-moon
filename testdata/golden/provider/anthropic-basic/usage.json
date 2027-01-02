@@ -1,0 +1,18 @@
+{
+  "source": "run.stderr.txt final usage lines",
+  "session_cumulative": {
+    "input": 731,
+    "output": 54,
+    "reasoning": 9,
+    "cache_read": 0,
+    "cache_creation": 0,
+    "total": 785
+  },
+  "last_step": {
+    "input": 410,
+    "output": 12,
+    "reasoning": 0
+  },
+  "cost": null,
+  "cost_note": "models.json has no cost for golden-mock; pi-moon omits cost display"
+}

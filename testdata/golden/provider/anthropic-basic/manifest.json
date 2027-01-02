@@ -1,0 +1,23 @@
+{
+  "recorded_at": "2027-01-02T02:44:53.905Z",
+  "recorder": "scripts/record-golden.mjs",
+  "node": "v24.21.0",
+  "upstream": "http://127.0.0.1:18471",
+  "binary": {
+    "commit": "2963739"
+  },
+  "model": "golden-mock",
+  "args": "--agent-dir C:/Users/Public/pi-moon-golden-iso/agent --model golden-mock --no-session",
+  "rounds": 2,
+  "moon_version": "0.1.20261218 (6ec65ea 2026-12-18)",
+  "binary_path": "_build/native/release/build/cmd/pi-moon/pi-moon.exe",
+  "mock": "scripts/mock-anthropic-messages.mjs (default mode)",
+  "protocol": "anthropic-messages",
+  "isolation": {
+    "userprofile_home": "C:/Users/Public/pi-moon-golden-iso/home (empty dir; no operator-global instruction files, no global skills)",
+    "agent_dir": "C:/Users/Public/pi-moon-golden-iso/agent (absolute path; minimal models.json + settings.json only)",
+    "cwd": "C:/Users/Public/pi-moon-golden-iso/run (outside the repo; no instruction files or extension dirs in any ancestor)",
+    "pi_env_cleared": "all PI_* variables unset for the recording run",
+    "username_free": "isolation root contains no username, no repo path, no operator data"
+  }
+}

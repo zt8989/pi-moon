@@ -1,0 +1,18 @@
+[golden/golden-mock (thinking=off)]  tools=bash,powershell  session=(不落盘)  按 Ctrl-C 中断（流式输出在 stdout，诊断在 stderr）
+[tool] bash
+○  n1 prompt.base: You are pi-moon, a concise coding assistant running in a te… 0ms
+○  n2 prompt.tools: bash, powershell 0ms (count=2)
+○  n3 model.init: golden/golden-mock 0ms (thinking=off, reasoning=true, midConvoSystem=false, midConvoTools=false, developerRole=false)
+○  n4 user: Run the echo hello command and tell me the output 0ms
+○  n5 turn.start: 回合 1
+│  ○  n6 step.start: 第 1 步 40ms (provider=golden, model=golden-mock)
+│  │  ○  n7 llm.result: 先跑一下 echo。 我来执行。 [调用 bash] 0ms
+│  │  ○  n8 tool.call: bash {"command": "echo hello"} 84ms (tool=bash)
+│  │  ○  n9 tool.result: hello 0ms (tool=bash)
+│  └─ n10 step.end: 第 1 步结束（1 个工具调用） 0ms (tools=1)
+│  ○  n11 step.start: 第 2 步 13ms (provider=golden, model=golden-mock)
+│  │  ○  n12 llm.result: 输出是 hello。 0ms
+│  └─ n13 step.end: 第 2 步结束（0 个工具调用） 0ms (tools=0)
+└─ n14 turn.end: 回合 1 结束：模型说完了 0ms (reason=completed, steps=2)
+[golden/golden-mock] 模型说完了  步=2  tokens: 731 in / 54 out
+  本次 731 in / 54 out（思考 9） · 末步 410 in / 12 out
