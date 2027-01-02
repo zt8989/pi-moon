@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"github.com/zendev-sh/goai"
 	"github.com/zendev-sh/goai/provider"
 	"github.com/zendev-sh/goai/provider/anthropic"
 	"github.com/zendev-sh/goai/provider/openai"
@@ -39,9 +38,5 @@ func NewDependencyProbe(system string, maxTokens int) DependencyProbe {
 	}
 }
 
-// IsContextOverflow reports whether an upstream error message indicates a
-// context-window overflow. Phase 1 adopts goai's pattern table as the
-// overflow classifier, an upgrade over MoonBit's hand list (plan §2 X5).
-func IsContextOverflow(message string) bool {
-	return goai.IsOverflow(message)
-}
+// IsContextOverflow moved to errors.go (same package, same goai pattern
+// table) when the phase-1 classifier landed.
