@@ -1,6 +1,6 @@
 # pi-moon 全量迁移到 Go：分阶段迁移总计划
 
-> 状态：**提案**（舍弃清单与 §0.3 决策项待 owner 拍板，拍板后生效）· 日期 2027-01-02
+> 状态：**已拍板**（D1–D7 与舍弃清单 X1–X10 于 2027-01-02 由 owner 确认，见 §0.3 与附录 E 修订记录）· 日期 2027-01-02
 > 基线：`origin/master` = `2963739`（2027-01-01，P1–P4 已合入；本分支 `zt8989/plan-go-migration` 在其上多两个文档提交）
 > 输入：[docs/research/go-migration.md](../research/go-migration.md)（调研，b3ad875）· owner 指令（全量迁移到 Go；基于 zendev-sh/goai；可适当舍弃特性；流程 = GLM-5.4 规划 → pi 编码 → GLM-5.4 评审循环）
 > 性质：本轮只出计划；pi-moon 主线（MoonBit 树）不在本计划改动范围。本文所有外部事实除注明外均于 2027-01-02 用 `gh api` 与本地克隆（goai `7673054`）核实。
@@ -10,7 +10,7 @@
 
 ### 0.1 一句话
 
-把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（fork + `replace` + `vendor/`），其余按包自底向上直译，**以 MoonBit 版录制的 golden 语料做行为对照**；分 8 个阶段（0–7），功能冻结点在阶段 5 验收通过后，切换点在阶段 7；单人口径 4.5–6 人月（含评审返工）。
+把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（**直接依赖上游 tag，不 fork、不 vendor、不打补丁**；它不覆盖的特性按舍弃处理），其余按包自底向上直译，**以 MoonBit 版录制的 golden 语料做行为对照**；分 8 个阶段（0–7），功能冻结点在阶段 5 验收通过后，切换点在阶段 7；单人口径 4.5–6 人月（含评审返工）。
 
 ### 0.2 与调研结论的对齐与分歧
 
@@ -21,17 +21,18 @@
 | ③ `moonbitlang/async` 将被 `core/async` 取代，继续投 MoonBit 有 2–4 人周的强制迁移成本 | 对齐 | 作为支持迁移的论据，并据此定义「功能冻结点后 MoonBit 树只接 bug fix」（§5.4） |
 | ④ TUI 已移除；现代码无 CJK 宽度 / diff / ReadConsoleInputW | 对齐 | 不列入迁移差距。Go 侧把 UTF-16 截断换成按 rune 截断是改善，登记为行为差异（附录 C）而非回归 |
 
-### 0.3 需 owner 拍板的决策（本计划给出默认建议）
+### 0.3 决策项（已拍板）
 
-| # | 决策 | 建议 | 备选 | 不拍的后果 |
-| --- | --- | --- | --- | --- |
-| D1 | Go 代码放哪 | **仓内 `go/` 目录（单仓双树）** | 独立仓库 `pi-moon-go` | 阶段 0 无法开工 |
-| D2 | provider 基座 | **方案甲：goai fork（`replace` + 提交 `vendor/`）** | 乙：官方 SDK 自组装 + 自研网关客户端；丙：全自研 HTTP+SSE | 阶段 1 无法开工 |
-| D3 | 舍弃清单（§2） | 按 §2「建议」列 | 逐项改 | 阶段 6 / 7 范围不定 |
-| D4 | `go/` 树何时进 master | **随阶段合入 master**（MoonBit 仍是发布物，`moon` 构建不受 `go/` 影响） | 全部完成后一次合入 | 长期分支与 master 漂移 |
-| D5 | MoonBit 功能冻结点 | **阶段 5 验收通过**（Go 版功能面齐全时） | 阶段 3 后更早冻结 | 并行期双修成本不可控 |
-| D6 | CI 矩阵 | **windows-latest + ubuntu-latest 必须，macos-latest 可选；Go 1.26.x 与 1.27.x 两档** | — | 阶段 0 的 CI 设计不定 |
-| D7 | W1–W9（issue #82）落点 | **整体改挂 Go 版**（冻结点前不在 MoonBit 侧实施） | 先在 MoonBit 做完再迁 | 双重实现 |
+| # | 决策 | 拍板结果 | 备注 |
+| --- | --- | --- | --- |
+| D1 | Go 代码放哪 | **仓内 `go/` 目录（单仓双树）** | §1.1 |
+| D2 | provider 基座 | **goai 直接依赖上游 tag（锁定版本，`go.sum` 入库）；不 fork、不 vendor、不打任何补丁**；goai 不覆盖的特性一律舍弃（§2 X11、X12），应用层能绕过的才绕过；官方 SDK 自组装不采用，HTTPS 强制问题不存在（goai 明文直连） | §4 |
+| D3 | 舍弃清单 | 按建议列：舍弃 js 后端（owner 确认无 `--target js` 用户）；ext / rtools 降级到阶段 6；compact 语义全部保留移植；其余 X4、X6–X10 按建议 | §2 |
+| D4 | `go/` 树何时进 master | **随阶段合入 master**（MoonBit 仍是发布物） | §5.1 |
+| D5 | MoonBit 功能冻结点 | **阶段 5 验收通过** | §5.4 |
+| D6 | CI 矩阵 | **windows-latest + ubuntu-latest 两档；Go 1.26.x 与 1.27.x** | §5.3 |
+| D7 | W1–W9（issue #82）落点 | **改挂 Go 版，MoonBit 侧不再实施** | §2 X10、§6 R4 |
+| D8 | Go 工具链 | **1.26+ 为阶段 0 前置条件**（goai `go 1.25.0`，我方钉 `go 1.26`；1.27 的 `encoding/json/v2` 不作为依赖） | §3.1 阶段 0 |
 
 ## 1. 目标形态定义
 
@@ -53,9 +54,8 @@
 
 ```text
 go/
-  go.mod                 module github.com/zt8989/pi-moon/go · go 1.26 · replace zendev-sh/goai => fork
-  go.sum
-  vendor/                go mod vendor 的产物，入库（goai ≈3.6 万行 + 8 个传递依赖模块）
+  go.mod                 module github.com/zt8989/pi-moon/go · go 1.26 · require github.com/zendev-sh/goai <锁定 tag>
+  go.sum                 入库（goai + 8 个传递依赖模块）
   cmd/pi-moon/           main：旗标解析、横幅、子命令 session get/patch、headless / Web 启动、退出码
   internal/
     common/  message/  action/  state/       ← core/common|message|action|state（直译）
@@ -101,16 +101,19 @@ scripts/record-golden.mjs   录制代理（§3.2）
 
 | # | 候选 | 建议 | 理由 | 影响与善后 | 可恢复性 |
 | --- | --- | --- | --- | --- | --- |
-| X1 | **js 后端（`--target js` 的 Node headless CLI）** | **舍弃** | Go 没有等价物（`GOOS=js` 无 `os/exec`、无真实 fs）；MoonBit 侧 js 后端本身是「第二后端」，README 自述 Web UI 仅 native；`moonbitlang/async` 的 js 实现也在迁移变动中 | open #71（js 目标 Web UI）、#48（js ToolCallDraft panic）随之 wontfix；`*_js.mbt` 不迁。**迁移前需 owner 确认无真实用户使用 `--target js`** | 需要 Node 部署时用 Go 单二进制替代，无功能损失 |
-| X2 | **ext 宿主与包扩展系统**（bun 宿主发现、FNV 缓存键、`--ext`、`packages`、Windows junction、pi node_modules 解析） | **降级：延后到阶段 6，Go 版首发可标「未支持」** | 扩展默认不装载（README「升级：扩展默认关闭」），迁移主线（headless + Web）不依赖它；协议本体小（`core/rpc` 235 行）但宿主边角多（`.cmd` 垫片、junction、缓存键 sidecar）。舍弃 vs 延后的区别只在阶段 6 做不做，建议先保留阶段 6 | 70 个 pi 官方示例扩展装载率是现状验收面，降级期无此面；`ext_host.mjs` 原样保留 | 高：协议与宿主脚本不变，随时可补 |
-| X3 | **rtools 远程工具**（TCP 宿主、`--remote-tools`、`--managed` 拉起、`tool_host.mjs`） | **降级：与 X2 同批（阶段 6 尾部），owner 若在用则升为保留** | 与 ext 同构（同一条行协议），ext 做完后增量约 860 行；但它是「手脚机器」部署方案，可能正在使用 | 降级期 Go 版无 `--remote-tools`；`tool_host.mjs` 保留 | 高 |
+| X1 | **js 后端（`--target js` 的 Node headless CLI）** | **舍弃（已拍板：owner 确认无真实用户依赖 `--target js`）** | Go 没有等价物（`GOOS=js` 无 `os/exec`、无真实 fs）；MoonBit 侧 js 后端本身是「第二后端」，README 自述 Web UI 仅 native；`moonbitlang/async` 的 js 实现也在迁移变动中 | open #71（js 目标 Web UI）、#48（js ToolCallDraft panic）随之 wontfix；`*_js.mbt` 不迁。**迁移前需 owner 确认无真实用户使用 `--target js`** | 需要 Node 部署时用 Go 单二进制替代，无功能损失 |
+| X2 | **ext 宿主与包扩展系统**（bun 宿主发现、FNV 缓存键、`--ext`、`packages`、Windows junction、pi node_modules 解析） | **降级：延后到阶段 6（已拍板）** | 扩展默认不装载（README「升级：扩展默认关闭」），迁移主线（headless + Web）不依赖它；协议本体小（`core/rpc` 235 行）但宿主边角多（`.cmd` 垫片、junction、缓存键 sidecar）。舍弃 vs 延后的区别只在阶段 6 做不做，建议先保留阶段 6 | 70 个 pi 官方示例扩展装载率是现状验收面，降级期无此面；`ext_host.mjs` 原样保留 | 高：协议与宿主脚本不变，随时可补 |
+| X3 | **rtools 远程工具**（TCP 宿主、`--remote-tools`、`--managed` 拉起、`tool_host.mjs`） | **降级：与 X2 同批，阶段 6 尾部（已拍板）** | 与 ext 同构（同一条行协议），ext 做完后增量约 860 行；但它是「手脚机器」部署方案，可能正在使用 | 降级期 Go 版无 `--remote-tools`；`tool_host.mjs` 保留 | 高 |
 | X4 | **trace 树的 lazygit 风格渲染**（`render_tree`，UTF-16 截断） | **降级渲染、保留数据模型** | 树与 tip 规则是内核一部分（会话 `add`/`close`、`session get`、Web `/trace` API 都依赖），不能丢；stderr 渲染是纯展示，666 行，可先做简化缩进树 | 阶段 7 若有余力再做完整渲染；`--no-trace` 语义不变 | 高 |
-| X5 | **MoonBit 特有的 compact 语义细节** | **保留（不建议舍弃任何一条）**；仅舍弃从未实现的 `customInstructions` / 分支摘要 | 每条规则都是踩坑定下来的（不切 toolResult、turn-prefix、小窗口夹紧防死循环、失败不改状态、环停下才压缩）；舍弃任何一条症状是「压缩后模型不知道在干嘛」或「压了还超」死循环，难归因。Go 版顺手把 overflow 判定换成 goai 的 9 条正则表（来自 opencode，比现状的几条更全）——这是升级不是舍弃 | 无 | — |
+| X5 | **MoonBit 特有的 compact 语义细节** | **全部保留移植（已拍板）**；仅舍弃从未实现的 `customInstructions` / 分支摘要 | 每条规则都是踩坑定下来的（不切 toolResult、turn-prefix、小窗口夹紧防死循环、失败不改状态、环停下才压缩）；舍弃任何一条症状是「压缩后模型不知道在干嘛」或「压了还超」死循环，难归因。Go 版顺手把 overflow 判定换成 goai 的 9 条正则表（来自 opencode，比现状的几条更全）——这是升级不是舍弃 | 无 | — |
 | X6 | **read / write / edit / grep / find / ls 五个非暴露内置工具** | **保留实现，维持不暴露**（与现状一致） | 代码量小，`-t read` 逃生口与 pi 对齐；`find` 的自写 glob 用 `bmatcuk/doublestar` 替代（`*`/`?`/`**`/`[...]` 语义一致，不读 `.gitignore` 同现状） | 无 | — |
 | X7 | **`cmd/main` 离线演示**（假 provider / 假工具看两棵轨迹树，242 行） | **降级：阶段 7 视余力；默认不做** | Go 版用 `go test` 的假 effect 表 + mock 上游可覆盖同样的演示 / 验证目的 | README 的离线演示一节改写或删除 | 高 |
 | X8 | **`scripts/moon.sh`、`cc-glibc231`、`vendor/tui` 子模块、`scripts/embed-*.mjs`** | **舍弃（随切换后归档）** | Go 静态单二进制不需要 glibc 包装；embed 脚本由 `go:embed` 取代；`vendor/tui` 自 TUI 移除后已未检出，`.gitmodules` 与 README 的过期文字一并清理 | 属 §5.4 归档动作，需 owner 另行批准 | — |
 | X9 | **OAuth 凭证、系统代理配置项（`--proxy`）、阶梯价 / `cacheWrite1h`** | **维持现状：不支持，不进迁移范围** | 现状即不支持；它们是功能而非迁移面。注意 Go 的 `net/http` 默认读 `HTTP_PROXY/HTTPS_PROXY`（MoonBit 侧不读），这是行为差异，登记在附录 C | 后续以独立 issue 处理 | — |
-| X10 | **W1–W9 中尚未实施的项** | **不是舍弃：整体改挂 Go 版里程碑**（D7） | issue #82 无进展评论，基线后提交只有 P1–P4；在 MoonBit 侧做完再迁 = 双重实现。W2（thinking 回放）、W3（输入模态）在 goai 上成本更低（goai 原生支持 signature 回放与 `InputModalities`）；W8（12 个 scripted 契约场景）直接并入 golden 语料设计（§3.2） | #82 重标 milestone | — |
+| X10 | **W1–W9 中尚未实施的项** | **不是舍弃：整体改挂 Go 版里程碑（已拍板，MoonBit 侧不再实施）** | issue #82 无进展评论，基线后提交只有 P1–P4；在 MoonBit 侧做完再迁 = 双重实现。W2（thinking 回放）、W3（输入模态）在 goai 上成本更低（goai 原生支持 signature 回放与 `InputModalities`）；W8（12 个 scripted 契约场景）直接并入 golden 语料设计（§3.2） | #82 重标 milestone | — |
+
+| X11 | **goai 能力边界之外的 OpenAI Responses 新特性**：Responses WebSocket 模式（`client.Responses.Connect`）、Conversations、服务端工具（web_search / file_search / computer_use 等）的类型化支持、服务端 compaction | **舍弃（不进迁移范围）** | 基座为 goai，其 Responses 实现覆盖请求体 / 流事件 / usage / 错误的 pi-moon 主需求（#61 的范围），上述新特性 goai 未提供或未类型化；官方 SDK 自组装方案及其 HTTPS 强制约束一并作废、不适用 | 日后需要时另立评估 issue（届时仍以「升级上游 tag」为唯一途径，不 fork）；`store:false` 无状态口径不变 | 低 |
+| X12 | **goai 现有行为与 pi-moon 口径的 5 处差异**（原拟打补丁，现按「应用层绕过 / 舍弃」处理，见 §4.3）：① 库内 `os.Stderr` 写入；② `OPENAI_BASE_URL` / `OPENAI_API_KEY` 环境变量回落；③ OpenAI 线无 `WithBodyTransformer`；④ Responses 默认开启；⑤ `cacheReadTokens` 取「非零」而非「存在」 | **①②④ 应用层绕过；③⑤ 舍弃对应能力 / 接受差异** | 不修改依赖是硬约束；①④ 在 goai 公开 API 之内即可规避；③ 的影响面只有 OpenAI 线的几项请求体改写（空 `tools: []` 变通、工具结果 `name` 字段，Anthropic 线的改写不受影响）；⑤ 的差异只在「显式 0 且回落键非零」的边缘场景 | ③ 的两项变通降为「已知边界」并写进 README；⑤ 登记附录 C | 低 |
 
 ## 3. 阶段划分
 
@@ -118,7 +121,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 
 | 阶段 | 目标 | 验收面 | 工作量 | 依赖 |
 | --- | --- | --- | --- | --- |
-| **0 脚手架与基线** | `go/` 目录、`go.mod`（1.26）、goai fork + `replace` + `vendor/`、CI、golden 录制器与首批语料 | `go build ./...` 空壳过；CI 绿；≥ 1 份完整 provider 语料 + 录制流程文档 | M | — |
+| **0 脚手架与基线** | `go/` 目录、`go.mod`（1.26）、goai 上游 tag 锁定、CI、golden 录制器与首批语料 | `go build ./...` 空壳过；CI 绿；≥ 1 份完整 provider 语料 + 录制流程文档 | M | — |
 | **1 provider 层** | goai 封装 + 五接缝 + compat 注入 + idle 语义 + usage 六字段 + 错误分类 + ProviderHooks；`openai-responses` opt-in | golden 语料请求体逐字节 / 事件序列 / usage / 错误分类一致；magpie 实跑 `reconcile-usage.mjs` 误差 0；mock 全模式过 | M–L | 0 |
 | **2 内核直译** | common / message / action / state / loop / trace / compact / context / runtime（单 goroutine 驱动器） | 穷举器状态指纹集合与 MoonBit 一致、零违规；loop / runtime / async_safety / composition 语料全绿；`go test -race` 绿 | L | 0；接口依赖 1 的 `LanguageModel` 消费面 |
 | **3 tools + sys** | 八工具、截断、`execute_shell`（P1–P4）、Windows Job Object、代码页 / VT | tools / sys 语料；W8 12 个契约场景；Windows + WSL 双平台运行记录（T11–T14 同款） | L | 2 |
@@ -136,12 +139,12 @@ scripts/record-golden.mjs   录制代理（§3.2）
 - **目标**：让后续每个阶段都有「可直接跑的验收命令」。
 - **工作项**：
   1. `go/` 目录与 `go.mod`（`go 1.26`；本机 go1.25.7 需升级，go.dev 当前稳定版 1.27.5 / 1.26.12）；空壳 `cmd/pi-moon` 与 `internal/*` 包骨架。
-  2. goai fork：`zt8989/goai` 自 `zendev-sh/goai@7673054`（v0.11.0 之后的提交）fork，打 `v0.11.0-pi-moon.1`；`go.mod` 用 `require github.com/zendev-sh/goai v0.11.0` + `replace github.com/zendev-sh/goai => github.com/zt8989/goai v0.11.0-pi-moon.1`（import 路径不变，换回上游只改一行）；`go mod vendor` 并提交 `go/vendor/`。
+  2. goai 依赖：`go.mod` 直接 `require github.com/zendev-sh/goai v0.11.0`（上游 tag，2026-10-31；若阶段 0 时上游有更新 tag 则取最新 tag 并记入本计划），`go.sum` 入库；**不 fork、不 vendor、不打补丁**。升级策略见 §4.3。原拟的 5 处补丁改为应用层绕过 / 舍弃（清单见 §4.3）。
   3. CI：`.github/workflows/go.yml`（§5.3）。
   4. **golden 录制器** `scripts/record-golden.mjs`：透明代理——MoonBit 二进制把 `baseUrl` 指向它，它转发到真上游或 mock，落盘请求头 / 请求体 / 原始 SSE 字节（含分块边界与时间戳）；录制清单 `manifest.json` 记录二进制 commit、模型、旗标。
   5. **行为规范冻结**：把 `docs/*.md` + P1–P4 对账文档标记为「MoonBit 版 = 行为规范」；在 `docs/plans/` 下建 `go-behavior-baseline.md` 索引（指向各文档与提交号），后续 MoonBit 侧行为变更须同步此索引。
 - **验收**：`cd go && go build ./... && go vet ./... && go test ./...` 通过；CI 在 windows / ubuntu 两平台绿；`testdata/golden/provider/anthropic-basic/` 一份完整语料（两轮工具往返）可用 Go 测试回放。
-- **GLM 评审重点**：fork 补丁清单是否最小；录制器是否忠实（分块边界、keepalive、CRLF 都要保留）。
+- **GLM 评审重点**：依赖版本锁定与升级策略是否落实（无 `replace`、无补丁）；录制器是否忠实（分块边界、keepalive、CRLF 都要保留）。
 
 #### 阶段 1 · provider 层（M–L）
 
@@ -152,7 +155,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
   2. mock 全模式：`--split`（分片跨行）/ `--ping`（心跳不续命）/ `--crlf` / `--no-stop`（截断）/ `--status 401|429|529`。
   3. 真网关：`http://gw:3425/v1`（magpie，明文）实跑 `-p`，`node scripts/reconcile-usage.mjs` 逐字段误差 0。
   4. P4 的 unattended note：OpenAI 线末条 system 消息、Anthropic 线 system 末块，head + 历史逐字节不变（T23 / T23b 移植）。
-- **已知差异处理点**（附录 C）：`cacheReadTokens` 「存在 vs 非零」、工具结果 `name` 字段、空 `tools: []`、Anthropic 中途 system 折叠、`stream_options`——差异一律用 ProviderOptions 注入或 `WithBodyTransformer` 兜底，不改 goai。
+- **已知差异处理点**（附录 C）：`cacheReadTokens` 「存在 vs 非零」（接受 goai 口径）、工具结果 `name` 字段与空 `tools: []`（OpenAI 线舍弃这两项变通）、Anthropic 中途 system 折叠、`stream_options`——能用 ProviderOptions 注入或 Anthropic 线 `WithBodyTransformer`（goai 公开选项）解决的用之；OpenAI 线无法改写的请求体差异按 X12 舍弃。
 
 #### 阶段 2 · 内核直译（L）
 
@@ -223,44 +226,44 @@ provider 用例矩阵：两条协议 × `thinkingFormat`（openai / deepseek / z
 
 | 方案 | 内容 | 优点 | 缺点 | 结论 |
 | --- | --- | --- | --- | --- |
-| **甲** | **goai 的 `provider/openai`（Chat Completions + Responses）与 `provider/anthropic` 作基座**；pi-moon 的 compat 表通过 `ProviderOptions` 注入与 `WithBodyTransformer` 兜底；不自研传输 | goai 不依赖官方 SDK，`WithBaseURL("http://gw:3425/v1")` 明文直连，**无 HTTPS 强制问题**；两条线的请求体 / SSE 解码 / usage / 错误分类已在库内，usage 口径与 pi-moon 一致；`StreamResult` 是 channel，空闲语义可在薄层统一实现；Responses 顺带可用（关闭 #61）；依赖面小（传递依赖 8 个模块） | 单维护者库（255★），需 fork；部分行为（stderr 写入、环境变量回落、Responses 默认开启）需补丁或薄层规避 | **推荐** |
-| 乙 | openai-go v4 + anthropic-sdk-go v2 自组装 + 网关走自研轻量 HTTP+SSE（调研推荐） | 类型最全、新 API 第一时间可用；Anthropic thinking 三态一一对应 | openai-go v4 **强制 HTTPS**（远端 `http://` 在鉴权前即失败；`WithUnsafeAllowHTTP()` 仅回环地址），magpie 这类局域网明文网关只能走自研 → 三套传输 + 两套类型体系，归一层工作量翻倍；要求 Go 1.26.9+ / 1.27.2+ 补丁 | 备选 B（若未来需要 openai-go 独有能力：Responses WebSocket 模式 `client.Responses.Connect`、Conversations、服务端工具的类型化支持，且仅限官方端点直连） |
+| **甲** | **goai 的 `provider/openai`（Chat Completions + Responses）与 `provider/anthropic` 作基座，直接依赖上游 tag**；pi-moon 的 compat 表通过 `ProviderOptions` 注入，Anthropic 线另有 `WithURLBuilder` / `WithBodyTransformer`；不自研传输、不改依赖 | goai 不依赖官方 SDK，`WithBaseURL("http://gw:3425/v1")` 明文直连，**无 HTTPS 强制问题**；两条线的请求体 / SSE 解码 / usage / 错误分类已在库内，usage 口径与 pi-moon 一致；`StreamResult` 是 channel，空闲语义可在薄层统一实现；Responses 顺带可用（关闭 #61）；依赖面小（传递依赖 8 个模块） | 单维护者库（255★），且不打补丁意味着 goai 与 pi-moon 口径不一致处只能绕过或舍弃（X11、X12） | **已拍板采用** |
+| 乙 | openai-go v4 + anthropic-sdk-go v2 自组装 + 网关走自研轻量 HTTP+SSE（调研推荐） | 类型最全、新 API 第一时间可用；Anthropic thinking 三态一一对应 | openai-go v4 **强制 HTTPS**（远端 `http://` 在鉴权前即失败；`WithUnsafeAllowHTTP()` 仅 localhost / 环回 IP，且绕过代理与自定义 transport），magpie 这类局域网明文网关只能走自研 → 三套传输 + 两套类型体系，归一层工作量翻倍；要求 Go 1.26.9+ / 1.27.2+ 补丁 | **不采用**（2027-01-02 曾短暂考虑后作废，见附录 E）；仅在需要 openai-go 独有能力（Responses WebSocket、Conversations、服务端工具类型化）时另立评估，且那些能力已按 X11 舍弃 |
 | 丙 | 全自研 HTTP+SSE（MoonBit 直译） | 最贴现状、零第三方风险 | Responses 要手写第五条线格式（调研估 2–3 人周），与 owner「基于 goai」指令冲突 | 不选 |
 
 ### 4.2 goai 封装设计（五接缝的落点）
 
-pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实现分三层：**goai 组装 → 薄层注入 → fork 补丁兜底**。
+pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实现只分两层：**goai 组装 → 薄层注入**（不改依赖，缺口按 X11 / X12 舍弃）。
 
 | 接缝 | MoonBit 现状 | Go 版落点 |
 | --- | --- | --- |
 | ① URL | `Protocol::url`（baseUrl 归一尾斜杠、`/v1` 判定） | goai `WithBaseURL`；Anthropic 的 `/v1/messages` 判定用 `WithURLBuilder`；OpenAI 的 `/chat/completions` / `/responses` 由 goai 拼接 |
 | ② 请求头 | `x-api-key` + `anthropic-version`；OpenAI `Authorization: Bearer`；模型级 `headers` 合并 | goai `WithHeaders` + `provider.StaticToken`；不发 `Authorization` 的 Anthropic 口径由 goai 内部处理，golden 校验 |
-| ③ 请求体 | `request.mbt` / `anthropic_request.mbt` 直译 | goai `GenerateParams`（System / Messages / Tools / MaxOutputTokens / Temperature / ProviderOptions）；compat 表 → `ProviderOptions` 注入：`thinking: {type: enabled}`（deepseek / zai）、`enable_thinking`（qwen）、`reasoning: {effort}`（openrouter）、`reasoning: {enabled}`（together）、`reasoning_effort`、`thinkingLevelMap` 显式 null 时不注入；Anthropic：`thinking: {type: enabled, budgetTokens}` / `{type: adaptive}` + `effort`；`maxTokensField` → `WithUseMaxCompletionTokens`（goai 的 true/false 强制 `max_completion_tokens` / `max_tokens`，配置映射 1:1）；`requiresReasoningContent` → `PartReasoning` 回放；其余差异（`requiresToolResultName`、空 `tools: []`、预算式工具循环「本次不发 thinking」、`adjustMaxTokensForThinking`、P4 尾部 system note）用 `WithBodyTransformer`（Anthropic 已有；OpenAI 在 fork 补齐对称选项） |
+| ③ 请求体 | `request.mbt` / `anthropic_request.mbt` 直译 | goai `GenerateParams`（System / Messages / Tools / MaxOutputTokens / Temperature / ProviderOptions）；compat 表 → `ProviderOptions` 注入：`thinking: {type: enabled}`（deepseek / zai）、`enable_thinking`（qwen）、`reasoning: {effort}`（openrouter）、`reasoning: {enabled}`（together）、`reasoning_effort`、`thinkingLevelMap` 显式 null 时不注入；Anthropic：`thinking: {type: enabled, budgetTokens}` / `{type: adaptive}` + `effort`；`maxTokensField` → `WithUseMaxCompletionTokens`（goai 的 true/false 强制 `max_completion_tokens` / `max_tokens`，配置映射 1:1）；`requiresReasoningContent` → `PartReasoning` 回放；Anthropic 线的其余改写（预算式工具循环「本次不发 thinking」、`adjustMaxTokensForThinking`、中途 system 折叠）用 goai 公开的 `WithBodyTransformer`；**OpenAI 线没有 body transformer**，其无法用注入表达的改写（工具结果 `name` 字段、空 `tools: []`）按 X12 舍弃，P4 尾部 system note 以末条 system 消息进 `Messages`，由 golden 校验 |
 | ④ 流解码 | `parse_sse_line` / `anthropic_sse.mbt` → `SseEvent` → `StreamAccumulator` | goai `DoStream` 返回 `StreamResult.Stream`（`<-chan StreamChunk`）→ 薄层把 chunk 归一为协议无关事件 → `StreamAccumulator`（tool_calls 按 id / index 拼片）；**空闲语义在薄层**：`select` 读 chunk 与 idle 计时器，只有「模型事件」（文本 / 思考非空增量、tool_call、usage、finish）重置计时，心跳 / 空包不续命；TTFT 与流上空闲共用一个预算（`DoStream` 在子 goroutine 等响应头，同一计时器覆盖） |
 | ⑤ 错误信封 | `http_failure` 文案 + 分类表 | goai `APIError{Message, StatusCode, IsRetryable, ResponseBody}` 与 `ContextOverflowError`（9 条 overflow 正则）→ 薄层映射到 `LlmErrorKind`；文案保持 `http <code>: <type>: <message>`（从 `ResponseBody` 重解析以保留 `type`），`error.message` 原样进文案（overflow 触发压缩靠它） |
 
 其它薄层职责：pi 形状配置与优先级解析；usage 六字段（goai `Usage` 一一对应）+ cost 公式；两拍 usage 非零替换；`ProviderHooks`（`should_abort`、`on_delta`、`unattended`）；`EffectTable` 的 `RunAgent`；`--max-call-time` 按每次尝试计时。**重试**：直接调用 `model.DoStream`，不经过 `goai.StreamText` 的 `withRetry`（重试只在 reducer）。
 
-### 4.3 fork / vendoring 策略与补丁清单
+### 4.3 依赖策略与 goai 差异的处置（不 fork、不 vendor、不打补丁）
 
-- **形态**：fork `zt8989/goai` ← `zendev-sh/goai@7673054`，打 `v0.11.0-pi-moon.1`；`go.mod` `replace` 指向 fork；`go mod vendor` 提交 `go/vendor/`。Go 工具链在 `vendor/` 存在且 `go.mod` 声明 ≥ 1.14 时自动用 vendor 模式——构建可复现，且上游删除 / 代理故障不影响。
-- **补丁纪律**：只做 pi-moon 必需的最小补丁，每处加 `// pi-moon:` 注释说明原因，汇总到 `go/VENDOR-GOAI-PATCHES.md`；通用补丁同时向上游提 PR；每阶段开工前评估一次上游 tag，安全修复即时同步。
-- **本计划已核实的必需补丁（阶段 1 前完成）**：
-  1. **去掉库内 `os.Stderr` 写入**：`provider/openai/openai.go`（PromptCaching 警告）、`provider/azure`、`provider/vertex`、`provider/cohere`、`provider/google`、`internal/openaicompat/factory.go`、`generate.go`（空名工具）、`object.go`——改为返回 error 或 debug 钩子。CLI / Web 进程的 stderr 必须只有 pi-moon 自己的诊断。
-  2. **去掉环境变量回落**：`provider/openai` 在 `baseURL == 默认值` 时读 `OPENAI_BASE_URL`、无 token 时读 `OPENAI_API_KEY`；Anthropic 已有 `WithSkipEnvResolve`，给 OpenAI 补对称选项并恒开（pi-moon 的凭证与地址只来自 `models.json` / `auth.json` / `--api-key` / `<ID>_API_KEY`）。
-  3. **`provider/openai` 增加 `WithBodyTransformer`**（与 Anthropic 对称），作请求体保真的最终兜底。
-  4. **Responses 默认关闭**：goai 的 openai provider 默认所有模型走 Responses（`ProviderOptions["useResponsesAPI"]` 未设即 true）；薄层在 `openai-completions` 线恒显式设 `false`，`openai-responses` 线才设 `true`；不设 `goaiAutoPreviousResponseID` / `previous_response_id`（保持无状态全量 input）。
-  5. **usage 口径对齐**：goai 的 `cacheReadTokens` 取「非零」键，pi-moon 取「存在」键（显式 0 也算存在）；golden 若出现差异则在 fork 改为存在性判定。
-  6. （可选）Anthropic `parseSSE` 对 `ping` / `redacted_thinking` / `server_tool_use` 的处理与 pi-moon 的「忽略」口径对照，差异用 golden 锁定。
+- **依赖形态**：`go.mod` 直接 `require github.com/zendev-sh/goai <tag>`，`go.sum` 入库；无 `replace`、无 `vendor/`。模块 zip 由 `proxy.golang.org` 不可变缓存，上游删库不影响已锁定版本的构建；传递依赖共 8 个模块（附录 B）。
+- **锁定与升级策略**：阶段 0 锁定当时最新的上游 tag（查证日为 v0.11.0，2026-10-31；若已发新 tag 则取最新并回写本计划）；此后**每阶段开工前评估一次新 tag**，升级走独立 PR：只改 `go.mod` / `go.sum`，必须跑全量 golden 回归（§3.2）+ magpie 实跑对账（误差 0）+ `go test -race` 全绿后才合；安全修复不等待阶段边界，即时升级。升级后若出现新的口径差异，仍按本节「绕过或舍弃」处理，不引入补丁。
+- **goai 与 pi-moon 口径不一致的 5 处处置**（原 r1 拟打补丁，现按 owner 决定改为应用层绕过 / 舍弃）：
+  1. **库内 `os.Stderr` 写入**（`provider/openai` 等的 PromptCaching 警告、`generate.go` 空名工具提示）→ **应用层绕过**：pi-moon 的 OpenAI 线不传 `PromptCaching`（本就不用），触发点即不存在；`main` 启动时把 `os.Stderr` 替换为 pi-moon 自己的诊断 writer（库写的是进程级 `os.Stderr` 变量），保证 stderr 只有 pi-moon 的诊断。
+  2. **`OPENAI_BASE_URL` / `OPENAI_API_KEY` 环境变量回落**（`provider/openai` 在未显式给 token、或 baseURL 恰等于默认值时读环境变量）→ **舍弃环境变量回落这条语义**：pi-moon 恒显式传 token 与 baseURL，凭证与地址只来自 `models.json` / `auth.json` / `--api-key` / `<ID>_API_KEY`；仅当配置的 baseUrl 恰为 `https://api.openai.com/v1` 且环境里设了 `OPENAI_BASE_URL` 时 goai 会改写地址——登记为已知边界（附录 C），README 说明。
+  3. **OpenAI 线无 `WithBodyTransformer`** → **舍弃 OpenAI 线的请求体改写能力**：受影响的只有两项变通——工具结果 `name` 字段（`compat.requiresToolResultName`，配置项保留但不再生效并记诊断）与「历史含工具调用时发空 `tools: []`」（LiteLLM 代理 Anthropic 的变通）——降为已知边界；其余改写要么用 `ProviderOptions` 注入表达，要么在 Anthropic 线用 goai 公开的 `WithBodyTransformer`。
+  4. **Responses 默认开启** → **按调用配置**：`ProviderOptions["useResponsesAPI"]` 是 goai 公开 API，薄层在 `openai-completions` 线恒设 `false`、`openai-responses` 线设 `true`；不设 `goaiAutoPreviousResponseID` / `previous_response_id`（保持无状态全量 input）。
+  5. **`cacheReadTokens` 取「非零」而非「存在」** → **接受 goai 口径**：薄层只拿到 goai 已归一的 `CacheReadTokens`，在 usage 归一层照用（非零照用、0 按 0）；「`prompt_tokens_details.cached_tokens` 显式为 0 且回落键非零」这一边缘场景无法恢复，按舍弃登记（附录 C）。
+  6. （核对项，非补丁）Anthropic `parseSSE` 对 `ping` / `redacted_thinking` / `server_tool_use` 的处理与 pi-moon 的「忽略」口径对照，差异用 golden 锁定。
 - **上游风险事实**：255★ / 59 fork / 29 open issues；贡献者 `vietanh85` 195 次提交（约占前十贡献者提交的八成）、`DevLumuz` 24、`gihnius` 10——bus factor ≈ 1；最后推送 2026-11-28、最后发版 v0.11.0（2026-10-31），到查证日已静默 5 周；v0.x 无兼容承诺。
 
-### 4.4 HTTPS 约束的逃逸口（仅备选乙相关，登记备查）
+### 4.4 HTTPS 约束（不适用于方案甲，登记备查）
 
-若将来必须引入 openai-go v4（且要打明文网关）：(a) 网关上 TLS（自签 + `option.WithHTTPClient` 自定义 `Transport` 的 `TLSClientConfig`）；(b) 本机 HTTPS 反向代理（回环 `https://127.0.0.1`）；(c) 钉 openai-go v3.74.0（无安全回移，不推荐长期）。方案甲不需要以上任何一项。
+openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发送鉴权请求（其迁移指南「Authenticated HTTP」一节；`WithUnsafeAllowHTTP()` 仅放行 localhost / 环回 IP，并绕过代理与自定义 transport）。基座为 goai，该约束不存在：pi-moon 的 magpie 网关（`http://gw:3425/v1`）与 http 的 OpenAI 兼容长尾供应商都由 goai 明文直连。若将来另立评估引入 openai-go，逃逸口只有三种：网关上 TLS、本机 HTTPS 反向代理、钉 v3.74.0（无安全回移，不推荐）。
 
 ### 4.5 anthropic-sdk-go 的应用点
 
-方案甲下**不引入** anthropic-sdk-go。保留两个用途：(1) 备选乙的 Anthropic 组件（Go 1.25+，`option` 包无 HTTPS 强制，可直接打明文网关）；(2) 类型对照参考——`ThinkingConfigParamOfEnabled(budget)` / `adaptive` / `disabled`、`OutputConfig.Effort`、`NewToolResultBlock`、`NewUserMessage` 等形状用来核对 goai 的线格式（golden 录制时对照 SDK 的请求体示例）。
+**不引入**（已拍板）。保留两个用途：(1) 类型对照参考——`ThinkingConfigParamOfEnabled(budget)` / `adaptive` / `disabled`、`OutputConfig.Effort`、`NewToolResultBlock`、`NewUserMessage` 等形状用来核对 goai 的线格式（golden 录制时对照 SDK 的请求体示例）；(2) 若日后方案甲被推翻，它是备选乙的 Anthropic 组件（Go 1.25+，`option` 包无 HTTPS 强制）。
 
 ## 5. 仓库与分支策略、CI、并存期
 
@@ -285,7 +288,7 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 | --- | --- |
 | 触发 | push 到 master、pull_request（路径过滤 `go/**`、`testdata/golden/**`、`.github/workflows/go.yml`） |
 | 矩阵 | `os: [windows-latest, ubuntu-latest]`（macos-latest 可选，D6）× `go: ['1.26.x', '1.27.x']` |
-| 步骤 | `cd go`；`go build ./...`；`go vet ./...`；`golangci-lint run`（含 staticcheck / errcheck；gofmt 由 `-l` 检查）；`go test -race -count=1 ./...`（windows / ubuntu runner 均有 gcc；若某 runner 无 gcc 则 `-race` 仅在 ubuntu 跑）；交叉编译检查 `GOOS=linux/windows/darwin`；`go mod verify`（vendor 模式下校验 `vendor/modules.txt` 与 `go.mod` 一致） |
+| 步骤 | `cd go`；`go build ./...`；`go vet ./...`；`golangci-lint run`（含 staticcheck / errcheck；gofmt 由 `-l` 检查）；`go test -race -count=1 ./...`（windows / ubuntu runner 均有 gcc；若某 runner 无 gcc 则 `-race` 仅在 ubuntu 跑）；交叉编译检查 `GOOS=linux/windows/darwin`；`go mod verify`（校验模块缓存与 `go.sum` 一致，且 `go.mod` 无 `replace`） |
 | 前置 | web 产物：`pnpm --dir web/chat-demo install --frozen-lockfile && pnpm --dir web/chat-demo build`，复制到 `go/internal/web/dist`（CI 用 `--prefer-offline`，与本机约定一致） |
 | 与 MoonBit 门禁的对应 | 「js + native 两 target 都要过」→ Go 的「windows + linux 两平台都要过」+ `-race`；「`moon check --target js` 编译门禁」→ 交叉编译检查 |
 
@@ -304,9 +307,9 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 
 | # | 风险 | 影响 | 缓解 | 触发信号 |
 | --- | --- | --- | --- | --- |
-| R1 | **goai 上游风险**：255★、bus factor ≈ 1、v0.x 无兼容承诺、最后推送后已静默 5 周、Responses 默认开启等行为会随上游变 | 网关兼容性或线格式回归 | fork + `replace` + `vendor/`；最小补丁清单；每阶段开工前评估上游；备选乙随时可切（归一层的接口不变） | 上游发版改了请求体 / SSE 口径；issue 长期无响应 |
+| R1 | **goai 上游风险**：255★、bus factor ≈ 1、v0.x 无兼容承诺、最后推送后已静默 5 周、Responses 默认开启等行为会随上游变；且不打补丁，口径差异只能绕过或舍弃 | 网关兼容性或线格式回归；部分变通降级为已知边界 | tag 锁定 + `go.sum` 入库；升级走独立 PR 并跑全量 golden 回归 + magpie 对账 + `-race`；差异按 §4.3「绕过或舍弃」处理；备选乙随时可切（归一层的接口不变） | 上游发版改了请求体 / SSE 口径；升级回归失败；issue 长期无响应 |
 | R2 | **Windows 行为回归**：代码页 / VT 不切则中文乱码；进程树杀不干净；`.cmd` 垫片参数转义（Go issue #69939 仍开放）；路径盘符语义、CRLF、NTFS mtime 延迟、symlink 权限 | T11–T14 类用例在 Windows 失败；后台进程成孤儿 | 终端三件事保留；Job Object；「找真 exe」策略；把 win-ai-harness 那批 Windows 测试债的修法（路径同形换算、UTF-8 显式读、`SetLastModifiedTime`）搬进 Go 测试；CI windows runner | 阶段 3 Windows 运行记录出现「整树被杀」以外的差异 |
-| R3 | **usage / 成本口径**：goai「非零」vs pi-moon「存在」；`cache_write` 只认 `prompt_tokens_details`；两拍 usage 非零替换；个别网关两拍自相矛盾；`total_tokens` 缓存双算 | 对账误差非 0、成本展示失真 | golden 锁定；`reconcile-usage.mjs` 误差 0 验收；差异登记附录 C；fork 补丁 5 | 阶段 1 对账失败 |
+| R3 | **usage / 成本口径**：goai「非零」vs pi-moon「存在」（仅显式 0 的边缘场景）；`cache_write` 只认 `prompt_tokens_details`；两拍 usage 非零替换；个别网关两拍自相矛盾；`total_tokens` 缓存双算 | 对账误差非 0、成本展示失真 | golden 锁定；`reconcile-usage.mjs` 误差 0 验收；差异登记附录 C（按 X12 接受 goai 口径） | 阶段 1 对账失败 |
 | R4 | **与 W1–W9 并行协调**（R11 双栈维护成本的实例） | 同一行为两处实现、口径分叉 | D7：冻结前不在 MoonBit 侧实施 W 项；#82 重标；W8 并入 golden | MoonBit 侧出现 W 项 PR |
 | R5 | **单 goroutine 驱动器语义**（数据竞争、取消被吞） | 状态竞争、中断失效 | 同步归约 + state 快照 + `go test -race`；穷举器与 composition 语料原样移植 | `-race` 报告；穷举器指纹集合不一致 |
 | R6 | **会话文件兼容**：字段顺序、省略规则、数字格式 | 旧二进制读不了新文件 | 阶段 4 字节级双向验收；必要时手写编码器 | 双向读回 diff 非空 |
@@ -316,6 +319,7 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 | R10 | **工期与返工**：pi 编码 + GLM 评审循环的返工率；估算 ±40% | 阶段拖期 | 每阶段详规先行；发现按 F1..Fn 编号闭环；阶段验收不过即停 | 单阶段评审轮次 > 3 |
 | R11 | **双栈并行期的维护成本** | 每个 bug 修两遍 | 冻结点定义（D5）与双修规则（§5.4） | 并存期超过 3 个月 |
 | R12 | **文档与心智**：README 的 TUI / `vendor/tui` 过期文字；「同一概念两种实现」期的术语漂移 | 新人困惑 | GLOSSARY 与 ADR 共用；阶段 7 文档同步 | — |
+| R13 | **goai 能力边界**：Responses 新特性（WebSocket 模式、Conversations、服务端工具类型化、服务端 compaction）goai 未提供；OpenAI 线无 body transformer；需求出现时不能靠补丁 | 功能面落后于官方 SDK；部分变通永久降级 | 按 X11 / X12 舍弃并不进迁移范围；需求出现时另立评估，唯一途径是升级上游 tag | 出现 X11 / X12 范围内的需求 |
 
 ## 7. GLM-5.4 review 检查清单模板（阶段级）
 
@@ -336,7 +340,7 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 | **D Windows** | D1 Windows 运行记录已附（照 P1–P4 notes 格式） | | |
 | | D2 路径 / CRLF / 编码断言按同形换算（不硬编码分隔符） | | |
 | | D3 进程树杀、代码页 / VT、`.cmd` 垫片策略与规范一致（阶段 3 / 6） | | |
-| **E 协议与网关** | E1 请求体 golden 逐字节一致；差异走注入 / Transformer / fork 补丁，不改 goai 主干 | | |
+| **E 协议与网关** | E1 请求体 golden 逐字节一致；差异只走 ProviderOptions 注入或 goai 公开选项，未覆盖的按 X12 舍弃；`go.mod` 无 `replace`、未修改依赖 | | |
 | | E2 空闲「无模型事件」语义成立（心跳 / 空包不续命），TTFT 与流上共用预算 | | |
 | | E3 `openai-completions` 线显式关闭 Responses；无 `previous_response_id` / `store` | | |
 | | E4 明文网关直连可用（无 HTTPS 强制） | | |
@@ -352,7 +356,7 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 | | I2 SSE 帧序列、keepalive、`pi_tool` 块、`message_start` 真实模型有断言 | | |
 | **J 代码标准** | J1 注释只解释意图 / 约束 / 原因，不复述代码、不记变更历史 | | |
 | | J2 包布局与 §1.2 一致；`internal/` 外无导出 API | | |
-| | J3 fork 补丁最小且带 `// pi-moon:` 标注，`VENDOR-GOAI-PATCHES.md` 同步 | | |
+| | J3 `go.mod` 无 `replace`、无 `vendor/`，goai 版本与锁定记录一致；升级记录（旧 tag → 新 tag、回归结果）写在 PR 描述 | | |
 | | J4 `gofmt` / `go vet` / `golangci-lint` 零告警 | | |
 | **K 测试** | K1 语料移植清单：MoonBit 测试块 → Go 测试的映射表（数量对得上，缺的有理由） | | |
 | | K2 新增行为有测试；bug fix 先有红测试 | | |
@@ -377,7 +381,7 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 | ProviderOptions 透传 | Chat Completions 与 Anthropic 都把未知键原样写进请求体 | compat 表可按注入实现 |
 | usage | `Usage{InputTokens, OutputTokens, TotalTokens, ReasoningTokens, CacheReadTokens, CacheWriteTokens}`；Chat Completions 的 `InputTokens` 已减去 cache_read + cache_write；`cached_tokens` → `prompt_cache_hit_tokens` → 顶层 `cached_tokens` 三级回落 | 与 pi-moon 六字段口径一致；差异仅在「非零 vs 存在」 |
 | 错误 | `APIError{Message, StatusCode, IsRetryable, ResponseBody, ResponseHeaders}`；`ContextOverflowError` 带 9 条 overflow 正则 | overflow 判定可直接复用 |
-| 需补丁的行为 | 多处 `fmt.Fprintf(os.Stderr, …)`；OpenAI 的 `OPENAI_BASE_URL` / `OPENAI_API_KEY` 环境变量回落；OpenAI 无 `WithBodyTransformer` | §4.3 补丁 1–3 |
+| 需应用层绕过 / 舍弃的行为 | 多处 `fmt.Fprintf(os.Stderr, …)`（应用层替换 `os.Stderr`）；OpenAI 的 `OPENAI_BASE_URL` / `OPENAI_API_KEY` 环境变量回落（舍弃该语义，显式传配置）；OpenAI 无 `WithBodyTransformer`（舍弃 OpenAI 线请求体改写）；Responses 默认开启（按调用配置）；`cacheReadTokens` 取「非零」（接受） | §4.3 处置 1–5、X12 |
 | 治理 | 255★ / 59 fork / 29 open issues；`vietanh85` 195 次提交、`DevLumuz` 24、`gihnius` 10 | R1 |
 
 ## 附录 C · 行为差异登记（Go 版 vs MoonBit 版，有意为之）
@@ -386,8 +390,11 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 | --- | --- | --- | --- |
 | 1 | Go `net/http` 默认读 `HTTP_PROXY` / `HTTPS_PROXY`；MoonBit 侧不读 | 改善 | 保留；CI 与对账脚本运行时注意环境变量；README 标注 |
 | 2 | 截断按 rune 而非 UTF-16 单元 | 改善（不劈代理对 / 星体字符） | 保留；`truncate_middle` 标记里的字节数口径不变（按字节计） |
-| 3 | `cacheReadTokens` 取「存在」键（与 MoonBit 一致）需 fork 补丁；上游行为是「非零」 | 对齐 | 补丁 5 |
-| 4 | Responses 默认开启（上游行为） | 薄层显式关闭 | 补丁 / 薄层 4 |
+| 3 | `cacheReadTokens` 取「非零」键（goai 口径）；pi-moon 取「存在」键（显式 0 也算存在） | 边缘差异 | 接受 goai 口径（不修改依赖）；只在「显式 0 且回落键非零」时数值不同，对账用例不含该场景时误差仍为 0 |
+| 4 | Responses 默认开启（goai 行为） | 薄层按调用显式配置 | §4.3 处置 4 |
+| 8 | OpenAI 线不再发工具结果 `name` 字段、不再发空 `tools: []` 变通（`compat.requiresToolResultName` 保留但失效） | 降级 | X12；README 已知边界 |
+| 9 | 配置 baseUrl 恰为 `https://api.openai.com/v1` 且设置了 `OPENAI_BASE_URL` 时，goai 会用环境变量改写地址 | 已知边界 | X12；README 说明，建议不设该环境变量 |
+| 10 | 库内 stderr 写入被应用层替换的 `os.Stderr` 接住 | 对齐 | §4.3 处置 1 |
 | 5 | goai 的 SSE 解析支持多行 data 与 CRLF（MoonBit 只认单行 data） | 更宽容 | 保留；golden 用 `--crlf` / `--split` 验证 |
 | 6 | 空闲判定由薄层实现，口径 = MoonBit「无模型事件」 | 对齐 | 阶段 1 验收 |
 | 7 | `find` 的 glob 由 `doublestar` 实现 | 等价 | 阶段 3 用例覆盖 `*` `?` `**` `[...]` |
@@ -399,3 +406,10 @@ pi-moon 的「一个 `Protocol` 枚举 + 五个接缝」保留，但接缝的实
 - 现有 CI：无（`.github/` 不存在；`gh api …/actions/workflows` 为空）；本地门禁 `scripts/moon.sh test`。
 - 本机 Go：go1.25.7（scoop），需升级到 1.26+。
 - W1–W9：issue #82（open，无评论）；#61（OpenAI Responses，open，P2）；#71（js 目标 Web UI，open）；#48（js ToolCallDraft panic）。
+
+## 附录 E · 修订记录
+
+| 日期 | 版本 | 变更 |
+| --- | --- | --- |
+| 2027-01-02 | r1（9df3bf4） | 初版提案：目标形态、舍弃候选 X1–X10、阶段 0–7、goai 方案甲与备选乙、fork / vendoring 与 5 处补丁、CI、并存期、风险 R1–R12、评审清单模板 |
+| 2027-01-02 | r2（本次） | owner 拍板 D1–D8：仓内 `go/` 目录；基座 goai **直接依赖上游 tag、不 fork / 不 vendor / 不打补丁**，不覆盖的特性舍弃（新增 X11 Responses 新特性、X12 五处口径差异的处置，R13 goai 能力边界；§4.3 由 fork / vendoring / 补丁清单改写为依赖锁定与升级策略，五处补丁逐条改为应用层绕过或舍弃；附录 C 补入 8–10）；决策过程中曾两次改向（先官方 SDK 自组装、后 fork+vendor），均经 owner 澄清作废，§4.4 保留 HTTPS 约束备查；其余拍板：js 后端舍弃（确认无用户）、ext / rtools 降级阶段 6、compact 语义全部保留、`go/` 随阶段进 master、冻结点 = 阶段 5 验收、CI windows + ubuntu 两档 Go、W1–W9 改挂 Go 版、Go 1.26+ 为阶段 0 前置；§0.3 由决策请求改为拍板结果 |
