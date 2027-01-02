@@ -1,16 +1,16 @@
 # pi-moon 全量迁移到 Go：分阶段迁移总计划
 
-> 状态：**已拍板**（D1–D10 与舍弃清单 X1–X13 于 2027-01-02 由 owner 确认，当前为 r5，见 §0.3 与附录 E 修订记录）· 日期 2027-01-02
+> 状态：**已拍板**（D1–D10 与舍弃清单 X1–X13 于 2027-01-02 由 owner 确认，当前为 r6，见 §0.3 与附录 E 修订记录）· 日期 2027-01-02
 > 基线：`origin/master` = `2963739`（2027-01-01，P1–P4 已合入）；集成分支 `zt8989/go-migration` 已建并推远端（查证日指向 `bee1492`，自主分支切出，已含阶段 0 脚手架 / CI / golden 首批语料），阶段分支 `zt8989/go-phase0` 已建；本计划文档在 `zt8989/plan-go-migration`（在 master 之上三个文档提交）
-> 输入：[docs/research/go-migration.md](../research/go-migration.md)（调研，b3ad875）· owner 指令（全量迁移到 Go；基于 zendev-sh/goai；可适当舍弃特性；流程 = GLM-5.4 规划 → pi 编码 → GLM-5.4 评审循环）· **工具行为基准：上游 pi 的 tools 源码（`github.com/earendil-works/pi` main @ `fb582c9`，v1.12.0；本地 `C:/Users/zhouteng/orca/projects/pi`）**
-> 性质：本轮只出计划；pi-moon 主线（MoonBit 树）不在本计划改动范围。本文所有外部事实除注明外均于 2027-01-02 用 `gh api` 与本地克隆（goai `7673054`；pi tools 源码 `fb582c9`）核实。
+> 输入：[docs/research/go-migration.md](../research/go-migration.md)（调研，b3ad875）· owner 指令（全量迁移到 Go；基于 zendev-sh/goai；可适当舍弃特性；流程 = GLM-5.4 规划 → pi 编码 → GLM-5.4 评审循环）· **工具行为基准：pi 上游 tools 源码 + oppi 插件更新（`earendil-works/pi` @ `fb582c9`，v1.12.0；`huggingface/oppi` @ `7524422`，`extension/oppi.ts`；两者冲突以 oppi 为准）**
+> 性质：本轮只出计划；pi-moon 主线（MoonBit 树）不在本计划改动范围。本文所有外部事实除注明外均于 2027-01-02 用 `gh api` 与本地克隆（goai `7673054`；pi `fb582c9`；oppi `7524422`）核实。
 > 工作量口径（沿用调研）：单人、熟悉本仓库；S ≤ 3 人日；M ≈ 1–2 人周；L ≈ 3–4 人周；xL ≥ 2 人月；误差 ±40%。
 
 ## 0. 结论与决策请求
 
 ### 0.1 一句话
 
-把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（**直接依赖上游 tag，不 fork、不 vendor、不打补丁**；它不覆盖的特性按舍弃处理），其余按包自底向上直译，**以 MoonBit 实现（冻结基线）与 golden 语料为行为规范；仅工具行为（阶段 3）改以上游 pi 的 tools 源码为基准**；分 8 个阶段（0–7）**全程在独立分支体系上推进**（阶段分支 `zt8989/go-phase<n>` → 集成分支 `zt8989/go-migration`），全部阶段完成并总验收后由一次终局 PR 合入 master；**MoonBit 主线已立即完全冻结**（在途的 oppi P1–P4 修复收尾后仍合入，其最终实现 = Go 移植的行为规范参照，之后不再有任何 MoonBit 改动）；终局 PR = 加入 `go/` 全部代码 + 删除 MoonBit 代码（§5.5）；单人口径 4.5–6 人月（含评审返工）。
+把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（**直接依赖上游 tag，不 fork、不 vendor、不打补丁**；它不覆盖的特性按舍弃处理），其余按包自底向上直译，**以 MoonBit 实现（冻结基线）与 golden 语料为行为规范；仅工具行为与工具相关 prompt（阶段 3）改以 pi 上游 tools + oppi 插件更新为基准（冲突以 oppi 为准）**；分 8 个阶段（0–7）**全程在独立分支体系上推进**（阶段分支 `zt8989/go-phase<n>` → 集成分支 `zt8989/go-migration`），全部阶段完成并总验收后由一次终局 PR 合入 master；**MoonBit 主线已立即完全冻结**（在途的 oppi P1–P4 修复收尾后仍合入，其最终实现 = Go 移植的行为规范参照，之后不再有任何 MoonBit 改动）；终局 PR = 加入 `go/` 全部代码 + 删除 MoonBit 代码（§5.5）；单人口径 4.5–6 人月（含评审返工）。
 
 ### 0.2 与调研结论的对齐与分歧
 
@@ -20,7 +20,7 @@
 | ② provider 基座 = openai-go v4 + anthropic-sdk-go v2 自组装；goai 仅作参考实现与测试对照 | **分歧，按 owner 指令以 goai 为基座**（§4 方案甲） | 调研方案记为备选乙。goai 不依赖任何官方 SDK，两条线都是自带 HTTP+SSE，**openai-go v4 的 HTTPS 强制在方案甲下不存在**；usage 六字段口径与 pi-moon 一致（已核实，附录 B） |
 | ③ `moonbitlang/async` 将被 `core/async` 取代，继续投 MoonBit 有 2–4 人周的强制迁移成本 | 对齐 | 作为支持迁移的论据，并据此定义「MoonBit 主线立即完全冻结、终局 PR 删除 MoonBit 代码」（§5.4 / §5.5） |
 | ④ TUI 已移除；现代码无 CJK 宽度 / diff / ReadConsoleInputW | 对齐 | 不列入迁移差距。Go 侧把 UTF-16 截断换成按 rune 截断是改善，登记为行为差异（附录 C）而非回归 |
-| ⑤ 调研与 r1–r4 以 MoonBit 实现为全部行为的规范（P1–P4 作为移植规范） | **部分分歧（owner 指示）：仅工具实现改以上游 pi 的 `core/tools/*.ts` 为基准**（超时 / 输出处理 / 截断 / 错误语义以 pi 为准）；provider / loop / session / Web 等其余章节维持 pi-moon 现状 + golden | §0.4；工具类 golden 的差异以 pi 为准并在验收报告标注 |
+| ⑤ 调研与 r1–r4 以 MoonBit 实现为全部行为的规范（P1–P4 作为移植规范） | **部分分歧（owner 指示）：仅工具实现改以 pi 上游 `core/tools/*.ts` + oppi 插件 `extension/oppi.ts` 为基准**（超时 / 输出处理 / 截断 / 错误语义；oppi 改写处按 oppi）；provider / loop / session / Web 等其余章节维持 pi-moon 现状 + golden | §0.4；工具类 golden 的差异以基准为准并在验收报告标注 |
 
 ### 0.3 决策项（已拍板）
 
@@ -32,38 +32,57 @@
 | D4 | `go/` 树何时进 master | **废除「随阶段进 master」。全程在独立分支体系：阶段分支 `zt8989/go-phase<n>` 评审后合入集成分支 `zt8989/go-migration`（已建并推远端）；全部阶段完成并总验收后，go-migration → master 一次性终局 PR；终局 PR = 加入 `go/` 全部代码 + 删除 MoonBit 代码 + 保留物 / 文档 / CI 改造（§5.5）** | §5.1 |
 | D5 | MoonBit 功能冻结点 | **立即完全冻结（连 bugfix 也不再有）**；在途的 oppi P1–P4 修复收尾后仍合入，定位为「Go 移植的行为规范参照」（truncate 边界、unattended 时序等以合入后的 MoonBit 实现为准），之后不再有任何 MoonBit 改动；冻结后发现的行为缺陷只在 Go 版修并登记规范偏差 | §5.4 |
 | D9 | 终局 PR 的删除范围 | **删除**：`moon.mod` / `moon.work` / 各 `moon.pkg` / `core/` / `cmd/`（含 `*.mbt`、`*.mbti`、`tty.c`）及 MoonBit 构建附属物；**保留**：`web/chat-demo`、`testdata/golden`、`scripts` 的 `.mjs` 工具、`docs`（相应更新）、`.github/workflows`（改造为纯 Go）；`core/` 下的两个 bun 宿主脚本先迁出再删 | §5.5 |
-| D10 | 工具行为基准 | **上游 pi 的 tools 源码（`packages/coding-agent/src/core/tools/*.ts`，@ `fb582c9`，v1.12.0）**：bash / powershell / read / write / edit / grep / find / ls 的超时、输出处理、截断、错误语义以 pi 为准；provider / loop / session / Web 维持 pi-moon 现状 + golden 语料 | §0.4 |
+| D10 | 工具行为基准 | **pi 上游的 tools 源码（`packages/coding-agent/src/core/tools/*.ts`，@ `fb582c9`，v1.12.0）+ oppi 插件在 pi 上的更新（`huggingface/oppi` @ `7524422`，`extension/oppi.ts` 464 行，替换四个默认工具与 system prompt）；两者冲突以 oppi 为准**（P1 默认超时等正是来自 oppi）；provider / loop / session / Web 维持 pi-moon 现状 + golden 语料 | §0.4 |
 
-### 0.4 工具行为基准：上游 pi（owner 指示，r5 起；仅限工具）
+### 0.4 工具行为基准：pi 上游 + oppi 插件更新（owner 指示，r5 / r6；仅限工具与工具相关 prompt）
 
-- **基准版本**：`github.com/earendil-works/pi` main @ `fb582c9`（2027-01-01，v1.12.0），本地路径 `C:/Users/zhouteng/orca/projects/pi`；工具源码在 `packages/coding-agent/src/core/tools/`，执行层在 `core/{bash-executor,exec}.ts`，图片处理在 `utils/image-process.ts`；契约用例来源 `packages/coding-agent/test/bash-*.test.ts` 等。
-- **角色划分**：pi 上游 = **工具行为**的基准（超时 / 输出处理 / 截断 / 错误语义）；MoonBit 冻结实现 + golden 语料 = 其余全部章节（provider / loop / session / Web / compact / context）的行为规范，也是工具类 golden 的录制来源。本节的范围只到工具；其它章节的「行为规范来源」列不变。
-- **基准升级**：每阶段开工前评估 pi 新提交，工具基准升级走独立 PR 并重跑工具对照测试。
+- **基准是两件套**：
+  - pi 上游：`github.com/earendil-works/pi` main @ `fb582c9`（2027-01-01，v1.12.0），本地 `C:/Users/zhouteng/orca/projects/pi`；工具源码 `packages/coding-agent/src/core/tools/`，执行层 `core/{bash-executor,exec}.ts`，图片处理 `utils/image-process.ts`；用例 `packages/coding-agent/test/bash-*.test.ts` 等。
+  - oppi 插件：`github.com/huggingface/oppi` main @ `7524422`（2026-12-28，Apache-2.0，528★）。`extension/oppi.ts`（464 行）在 pi 之上**替换四个默认工具（bash / read / edit / write）与 system prompt**；对照测试 `tests/scenarios.py`（12 个场景：bg_server_no_redirect、timeout_keeps_bg、timeout_stops_bg_node、hang_no_timeout、long_output、progress_bar、image_read、multi_edit、aliases、missing_arg、self_kill、write；在 Docker 内用同一脚本化工具调用分别驱动 pi 与 oppi，比对模型看到的结果）、`tests/mock_llm.py`（脚本化的 OpenAI Chat Completions mock：按序返回 assistant 回合并录制每个请求体，SSE 与非流式都支持）、`tests/session_env.test.mjs`。
+- **裁定规则**：oppi 改写处按 oppi；oppi 未动的 pi 工具行为按 pi；两者与 MoonBit 冲突时 MoonBit 只是现状证据。P1–P4 正是从 oppi 的这些改动推导而来，因此 r5 的「翻转项」T1–T3 方向反转（P1 / P2 / P3 回到基准）。
+- **调研依据**：`docs/research/oppi-optimization.md`（`zt8989/research-oppi` 分支 @ `3ac25b6`，阶段 0 一并合入集成分支）；其 §1.4 的七条「不要」与七条「高分共性」是工具行为设计的负面 / 正面清单（下表）。
+- **范围**：工具相关的 prompt 段落（工具清单、bash 的超时 / 截断 / 后台写法说明、自主收尾句）基准 = oppi 的 `systemPrompt`；其余 prompt 段落（AGENTS.md 上下文、skills、session 指引）仍是 MoonBit 规范（C6），unattended 尾注的注入机制仍属 provider（C1）；provider / loop / session / Web / compact 维持 MoonBit 冻结实现 + golden。
+- **基准升级**：每阶段开工前评估两件上游的新提交，升级走独立 PR 并重跑工具对照测试。
 
-**工具基准映射表**：
+**三方对照表**（关注点 → pi 上游 → oppi 改写 = 基准 → MoonBit 现状（证据）→ Go 版）：
 
-| 工具 / 关注点 | pi 上游基准（相对仓库根） | Go 包 | MoonBit 现状证据 |
-| --- | --- | --- | --- |
-| bash / powershell（参数、超时、执行、结果形状） | `core/tools/bash.ts`（`timeout` 可选、**无默认超时**、上限 2^31−1 ms；结果 `output` / `truncated` / `full_output_path` / `exit_code` / `wall_time_seconds`）、`core/tools/powershell.ts`、`core/bash-executor.ts`、`core/exec.ts`、`test/bash-close-hang-windows.test.ts`、`test/bash-execution-width.test.ts` | `internal/tools`、`internal/sys` | `docs/tools.md`、`core/tools/exec.mbt`、P1 / P2 notes |
-| 输出处理与截断 | `core/tools/output-accumulator.ts`（内存滚动缓冲 + 超限落临时文件）、`core/tools/truncate.ts`（头 / 尾截断、不劈行；默认 2000 行 / 50KB）、`test/bash-executor-truncation.test.ts` | `internal/tools` | P3（`truncate_middle`）、`core/tools/tools_wbtest.mbt` |
-| read / write / edit | `core/tools/read.ts`（大图经 `utils/image-process.ts` 缩放）、`write.ts`、`edit.ts`（`normalizeToLF` + 归一化后匹配再回写）、`edit-diff.ts` | `internal/tools` | `docs/tools.md`「与 pi 的差异」 |
-| grep / find / ls | `core/tools/grep.ts`、`find.ts`（走 `fd`、尊重 `.gitignore`）、`ls.ts` | `internal/tools` | `docs/tools.md` |
-| 工具选择与开关 | `core/settings-manager.ts`（`DEFAULT_TOOL_NAMES`、`+name` / `-name`）、`core/agent-session.ts` 的动态工具逻辑 | `internal/tools` | `docs/tools.md`「开关」 |
-
-**基准切换带来的翻转项**（MoonBit 刻意偏离 pi 的工具增强：Go 版默认按 pi，不默认带入；owner 勾选保留项 = X13）：
-
-| # | MoonBit 现状（偏离 pi） | pi 上游行为（基准） | Go 版默认 | 建议 |
+| 关注点 | pi 上游 | oppi 改写（基准） | MoonBit 现状 | Go 版 |
 | --- | --- | --- | --- | --- |
-| T1 | P1：bash 默认超时 300s、耗时 ≥ 30s 附 `[took Ns]` | bash `timeout` 可选，**无默认超时** | 按 pi：无默认超时 | `shell.defaultTimeoutSeconds` 可保留为可选扩展、默认不设；`[took Ns]` 舍弃 |
-| T2 | P2：stdout / stderr 直写常驻输出文件、调用返回时机 = shell 退出、后台续写同一文件 | 内存滚动缓冲（上限 2×）+ 超限落临时文件（`output-accumulator.ts`） | 按 pi 的输出处理 | 按 pi；「后台任务存活且不 SIGPIPE」由 Go 的进程启动方式保证，与缓冲机制无关 |
-| T3 | P3：头尾截断 + 可检索标记、Web 卡片补回标记 | **尾部截断**（最后 2000 行 / 50KB，先到为准）+ 截断时存临时文件 | 按 pi：尾部截断 + 临时文件 | 按 pi；Web 卡片的标记补回随 P3 一起舍弃 |
-| T4 | 工具默认暴露面只有 shell | `DEFAULT_TOOL_NAMES = ["read", "bash", "edit", "write"]` | **需 owner 决策**（产品形态）：默认表改回 pi 的四件套，或沿用 pi-moon 的仅 shell | 建议沿用 pi-moon 仅 shell（owner 既定形态），其余工具按 pi 实现并 `-t` 可开 |
-| T5 | `edit` 只做严格匹配 | LF 归一化后匹配，结果回写到原行尾（`edit.ts`） | 按 pi | 按 pi |
-| T6 | `read` 图片不缩放；`find` 用 `rg --files` + glob、不读 `.gitignore` | 大图经 `image-process.ts` 缩放；`find` 走 `fd` 且尊重 `.gitignore` | 按 pi | 按 pi（缩放用 Go 图片库；`fd` 不可用时回退自写遍历） |
+| 默认超时 | bash `timeout` 可选，无默认超时 | `OPPI_BASH_TIMEOUT` 默认 300s、上限 24h；超时值写进工具描述与 prompt；**`[took Ns]`：未超时且 ≥ 30s 附注** | P1：300s、`[took Ns]` | 按 oppi（P1 即基准，r5 的 T1 翻转作废） |
+| 超时停谁 | — | 进程 `detached`（独立进程组）；超时先对进程组 SIGINT（后台作业多忽略），2s 后对剩余非后台成员 SIGKILL，最后杀 shell（Linux 用 `/proc` 的 `SigIgn` 判后台）；Windows `taskkill /F /T` 整树并在文案里说明 | P1 文案按平台说实话；W1 待做 | 按 oppi（W1 即基准） |
+| 输出处理 | 内存滚动缓冲 + 超限落临时文件 | stdout/stderr 直写文件（`OPPI_OUTPUT_DIR` 下 `run-<pid>-<n>.log`）；只读退出那一刻之前的字节；后台任务继续追加、不 SIGPIPE、不阻塞 | P2：同形（每进程一目录 + 100ms 尾读 + 8MB 上限） | 按 oppi；MoonBit 的进度尾读（`ToolProgress`）是否保留见 X13 |
+| 截断 | 尾部 2000 行 / 50KB | `truncateMiddle`：`OPPI_MAX_OUTPUT_CHARS` 默认 12000 字符，1/3 头 + 2/3 尾按行切，中间标记给省略字符数、行号范围、完整输出路径与 `grep -n` / `sed -n` 提示；截断时另存 `.full.log` 快照并删原文件 | P3：头 1/3 尾 2/3，2000 行 / 50KB，字节数口径 + F1–F6 评审修复 | 按 oppi（12000 字符上限与标记措辞）；P3 的边界修复作为实现经验 |
+| 进度条 | — | 每行只留最后一个 `\r` 之后的文本 | W4 待做 | 按 oppi |
+| 工具集与 schema | `DEFAULT_TOOL_NAMES = read / bash / edit / write` | 恰好四个工具 bash / read / edit / write，schema 精简；不暴露 grep / find / ls | 仅 shell（bash + Windows powershell），其余内置不暴露 | **需 owner 决策**：按 oppi 四件套，或沿用仅 shell；powershell 作为 Windows 附加项保留 |
+| 参数校验 | pi 校验器（会静默忽略别名） | `alias()`：`cmd`/`script`→`command`、`timeout_seconds`/`timeoutSeconds`/`timeout_sec`→`timeout`、`file_path`/`filePath`/`filename`/`file`/`absolute_path`→`path`、`old_string`/`new_string`/`old_str`/`new_str`/`old`/`new`→`oldText`/`newText`、`contents`/`text`/`data`→`content`、`start_line`/`line`→`offset`、`lines`/`max_lines`→`limit`；`requireArgs()` 缺参报出全部参数表与未知参数 | W5 待做 | 按 oppi |
+| edit | 归一化后匹配（`normalizeToLF`） | 保留 pi 的匹配与错误；`edits[]` 一次多处；回显 `details.diff`（≤ 3000 字符） | 严格匹配、单处、不回显（W6 待做） | 按 oppi（= pi 匹配 + `edits[]` + diff 回显） |
+| read | 大图经 `image-process.ts` 缩放 | 包装 pi 的 read（保留其限制与「当前模型不支持图片」提示）；图片文本改为 `Image <path> [mime]`（带文件名） | 不缩放、两段内容不带路径 | 按 oppi |
+| 失败语义 | 工具失败是错误结果 | 同 pi；大声失败（缺参 / 未知参数点名期望） | 同 pi | 按 oppi / pi |
+| 流式更新 | 每个输出块发更新 | 不发流式更新（曾撑爆沙箱 64 MiB） | `ToolProgress` 每 100ms 回环，`--show-tool-progress` | **owner 决策**：`ToolProgress` 是 Web 卡片的数据源，建议作为扩展保留（X13） |
+| 工具相关 prompt | toolGuidelines / promptGuidelines 组成 | `systemPrompt`：一句自主收尾（「没人会回答问题：做到完、验证、简短总结」）、恰好四个工具、bash 的超时 / 截断 / 后台写法、一句「以任务与文件给出的事实为准」；上下文文件照拼；约 230 token | P4：指引两行 + `<available_skills>` + `session` 技能 + per-turn unattended 尾注 | 工具段落按 oppi；其余段落按 MoonBit（C6） |
 
-**不在本节范围**（维持 pi-moon 现状为规范，不翻转）：P4 的 prompt 瘦身与 unattended 尾注（C1 / C6）、重试策略、usage / 成本口径（含 X9 的 `cacheWrite1h` 不支持）、overflow 文案表、空闲「无模型事件」超时。
+**工具行为设计的负面 / 正面清单**（`docs/research/oppi-optimization.md` §1.4；每条对应 Go 实现点与验收用例，场景名为 oppi `tests/scenarios.py`）：
 
-**golden 语料的定位**（不变 + 一条规则）：仍是真实录制流量回放，录制自冻结基线的 MoonBit 二进制，且仍是 provider / loop / session / Web 各章节的行为规范；仅当**工具类** golden（`testdata/golden/tools/`）体现的 MoonBit 行为与 pi 工具基准冲突（上表 T1–T6）时，**以 pi 为准**：该用例在 `manifest.json` 标注 `deviation-from-pi: <T#>`，回放测试按 pi 期望断言，并在阶段验收报告中列出差异；不重录（录制源已冻结，差异是刻意的）。**pi 工具对照测试**（从 pi 的 `test/bash-*.test.ts` 与源码提炼）是工具行为的主验收面，工具类 golden 是现状证据的副验收面。
+| 清单 | 条目 | Go 实现点 | 验收 |
+| --- | --- | --- | --- |
+| 不要 1 | 不要杀 harness 起的后台进程，除非被要求 | 超时只停前台（oppi 的 SIGINT→SIGKILL 流程）；Windows 整树杀并在文案说明 | `timeout_keeps_bg`、`bg_server_no_redirect` |
+| 不要 2 | 图片连同文件名一起返回 | read 图片文本 `Image <path> [mime]` | `image_read` |
+| 不要 3 | 不注入覆盖任务本身的指令 | 工具 prompt 只陈述工作方式，不覆盖任务事实（P4 的 unattended note 同一口径） | prompt 对照 |
+| 不要 4 | 工具不要静默失败，要大声失败 | `requireArgs()` 报全表；未知参数点名 | `missing_arg`、`aliases` |
+| 不要 5 | 不要默认丢掉模型历史里的推理 | 属 provider（C1），维持 MoonBit 规范（thinking 回放 W2） | 阶段 1 |
+| 不要 6 | 不提模型用不到的工具 | 声明面 = 执行面（`resolve_tool_selection` + 启用检查） | 阶段 3 |
+| 不要 7 | 不给纯文本模型发图片 | 输入模态判定后图片降级为说明文字（W3） | 阶段 3 |
+| 共性 1 | 必须暴露 bash / shell | 默认表含 bash（Windows 加 powershell） | 阶段 3 |
+| 共性 2 | 工具返回谨慎，失败详细且点名期望参数 | 同不要 4 | `missing_arg` |
+| 共性 3 | system prompt 与工具 schema 尽量小 | oppi 的 prompt 与 schema 口径；prompt budget 断言沿用 | `prompt_wbtest` 口径 |
+| 共性 4 | 每条命令设默认超时并说明 | 300s 默认 + 描述 / prompt 写明 + 超时文案 | `hang_no_timeout`、`timeout_stops_bg_node` |
+| 共性 5 | 编辑后返回 diff 或片段 | edit 回显 `details.diff`（≤ 3000 字符） | `multi_edit` |
+| 共性 6 | 允许一次调用多处编辑 | `edits[]` | `multi_edit` |
+| 共性 7 | 长输出就地截断，保留头尾（约 1/3 : 2/3），完整输出存文件 | `truncateMiddle` + `.full.log` | `long_output`、`progress_bar` |
+
+**X13 的重定位**：r5 把 P1–P3 当作「偏离 pi 的增强、默认不带入」；r6 起它们是基准（来自 oppi），不再是舍弃候选。X13 只保留两边都没有来源的 MoonBit 扩展与需 owner 决策项：默认暴露面（仅 shell vs oppi 四件套）、`ToolProgress` 流式进度（oppi 关闭流式更新，但它是 Web 卡片数据源）、W7 工具心跳、W9 成本看板；W1 / W4 / W5 / W6 / W8 随 oppi 进入基准，不再是可选项。
+
+**golden 语料的定位**（不变 + 规则）：golden 仍是真实录制流量回放，录制自冻结基线的 MoonBit 二进制，且仍是 provider / loop / session / Web 各章节的行为规范；仅当**工具类** golden（`testdata/golden/tools/`）体现的 MoonBit 行为与「pi + oppi」基准冲突时以基准为准：该用例在 `manifest.json` 标注 `deviation-from-baseline: <关注点>`，回放测试按基准期望断言，并在阶段验收报告中列出差异；不重录（录制源已冻结）。**工具对照测试**是工具行为的主验收面：pi 的 `test/bash-*.test.ts`、oppi 的 `tests/scenarios.py` 12 场景（即 W8，§3.1 阶段 3）、从 `oppi.ts` 提炼的单元用例（`truncateMiddle`、`alias` / `requireArgs`、`\r` 折叠）；工具类 golden 是现状证据的副验收面。
 | D6 | CI 矩阵 | **windows-latest + ubuntu-latest 两档；Go 1.26.x 与 1.27.x** | §5.3 |
 | D7 | W1–W9（issue #82）落点 | **改挂 Go 版，MoonBit 侧不再实施** | §2 X10、§6 R4 |
 | D8 | Go 工具链 | **1.26+ 为阶段 0 前置条件**（goai `go 1.25.0`，我方钉 `go 1.26`；1.27 的 `encoding/json/v2` 不作为依赖） | §3.1 阶段 0 |
@@ -117,10 +136,10 @@ scripts/record-golden.mjs   录制代理（§3.2）
 | --- | --- | --- | --- |
 | C1 | **Provider 双协议** | `openai-completions`（Chat Completions）与 `anthropic-messages`（Messages）两条必做；`openai-responses` 作为第三协议 opt-in（goai 已带实现，关闭 #61）。pi 形状配置（`models.json` 三种旧形状 / `auth.json` / `settings.json`、12 个内置 provider、解析优先级、`<ID>_API_KEY` 环境变量）、`compat` 表（六种 `thinkingFormat`、`maxTokensField`、`requiresReasoningContent`、`requiresToolResultName`、`forceAdaptiveThinking`、`thinkingLevelMap` 显式 null）、模型级 `headers`、空闲「无模型事件」语义、`--max-call-time`、错误分类表、`http <code>: <type>: <message>` 文案 | [docs/provider.md](../provider.md) |
 | C2 | **Agent loop** | 三张表（迁移 / 接线 / effect）纯函数化：`Cmd` 是数据、重试由 reducer 掌管（`llm_attempts < max_llm_attempts`，同一 step 容器）、turn / step 两层容器、steer / followUp 两队列、轮数上限、`/continue` 尾消息修复、tip 规则、防死循环 budget；**usage 六字段**（input / cache_read / cache_creation / output / reasoning / total）+ 成本公式；单 goroutine 驱动器（§3.1 阶段 2） | [docs/loop.md](../loop.md) |
-| C3 | **工具（行为以 pi 上游为准，D10）** | 八个内置工具（bash / powershell / read / write / edit / grep / find / ls）按 `packages/coding-agent/src/core/tools/*.ts` 的语义实现：bash 的 `timeout` 可选且**无默认超时**、结果形状 `output` / `truncated` / `full_output_path` / `exit_code` / `wall_time_seconds`；输出处理按 `output-accumulator.ts`（滚动缓冲 + 超限落临时文件），截断按 `truncate.ts`（bash 尾部截断，最后 2000 行 / 50KB）；`edit` 归一化后匹配；`read` 大图缩放；`find` 尊重 `.gitignore`；默认暴露面见 §0.4 T4（owner 决策）。P1 / P2 / P3 是 MoonBit 主线上的现状证据而非基准，保留项见 X13；P4（prompt / unattended）不属于工具，规范仍是 MoonBit 冻结实现（见 C6） | pi `core/tools/*.ts`、`test/bash-*.test.ts`（基准）；现状证据 `docs/tools.md`、`docs/plans/oppi-p1-p4-notes.md` |
+| C3 | **工具（行为以 pi 上游 + oppi 插件为基准，D10；冲突以 oppi 为准）** | 八个内置工具（bash / powershell / read / write / edit / grep / find / ls）：oppi 改写处按 oppi——bash 默认超时 300s（可配、上限 24h）+ 未超时且 ≥ 30s 附 `[took Ns]`、超时只停前台（SIGINT→2s→SIGKILL 非后台成员；Windows 整树杀并在文案说明）、stdout/stderr 直写文件且只读退出前的字节、`truncateMiddle`（12000 字符、1/3 头 + 2/3 尾、标记含省略字符数 / 行号范围 / 完整输出路径 / `grep -n` / `sed -n` 提示、截断时存 `.full.log` 快照）、`\r` 折叠、`alias()` 参数别名 + `requireArgs()` 缺参报全表、`edits[]` 多处编辑 + diff 回显、read 图片带路径；oppi 未动处按 pi（edit 归一化后匹配、read 大图缩放、grep / find / ls）；默认暴露面（仅 shell vs oppi 四件套）与 `ToolProgress` 流式进度见 X13（owner 决策） | oppi `extension/oppi.ts` + `tests/scenarios.py`（基准）；pi `core/tools/*.ts`（基准）；现状证据 `docs/tools.md`、`docs/plans/oppi-p1-p4-notes.md` |
 | C4 | **会话存储** | 单文件 JSONL（`<agent dir>/sessions/--<cwd 编码>--/<ISO>_<UUIDv7>.jsonl`）：header / model.init / message / compact / prompt.init / tools.changed / add / close / project 记录；append-only；回放重算 tip 与会话累计；`session get`（transcript + ref + `--jsonpath` 子集）；`session patch`（投影 + 先验证后落盘 + 字段级 JSON Pointer）；Web 的 `web-bindings.jsonl` 索引与墓碑。**双向字节级兼容**：Go 续写的文件旧二进制可读，反之亦然 | [docs/session.md](../session.md) |
 | C5 | **Web 后端** | `net/http`：路由表（静态 `/chat*`、`GET /models`、`POST /anthropic/v1/messages`、`POST/DELETE /anthropic/v1/files{,/{id}}`、`POST /api/abort`、`GET /api/skills`、`DELETE /api/sessions/{id}`（忙时 409）、`/api/sessions`、`/api/new`、`/api/compact`、`/api/sessions/{id}/trace`、`/api/info`、`/v1/tools/asr` 与 `/v1/tools/tts` 回 501 等，以 `webpage_server.mbt` 为准）；出站 SSE 帧状态机（`message_start` 带真实模型、`pi_tool` / `pi_tool_delta` 自定义块、静默期 15s `: keepalive`）；多会话注册表（`x-pi-moon-session` 绑定、同会话排队 3 分钟、unattended 标记与重估、`/api/abort` 定向中断）；400ms janitor 落盘；后台回合在读者断开后继续跑完并落盘；`go:embed` 伺服 vendor chat-demo（严格 CSP、immutable 缓存）；`GET /models` 形状与请求头 `x-pi-moon-*` 契约 | `cmd/pi-moon/webpage_*.mbt`、`web/chat-demo/PI_MOON_PATCHES.md`「未改动的部分（服务端约定）」 |
-| C6 | **上下文与技能** | AGENTS.md 一族发现、SKILL.md 注册表（多根 + 包）、`<skills>` prompt 段、`/skill:<name>` 展开、prompt 模板、启动横幅；**P4**：prompt 瘦身（指引两行、`<available_skills>` 整块、内置 `session` 技能首启物化、prompt budget ≤ 2150 字符）+ per-turn 自主收尾 note（`hooks.unattended` 谓词，请求**尾部**注入，head + 历史逐字节不变）——P4 不属于工具，规范仍是 MoonBit 冻结实现 | [docs/context.md](../context.md)、提交 04f8285 / b42550a / 143ac22 |
+| C6 | **上下文与技能** | AGENTS.md 一族发现、SKILL.md 注册表（多根 + 包）、`<skills>` prompt 段、`/skill:<name>` 展开、prompt 模板、启动横幅；**P4**：prompt 瘦身（指引两行、`<available_skills>` 整块、内置 `session` 技能首启物化、prompt budget ≤ 2150 字符）+ per-turn 自主收尾 note（`hooks.unattended` 谓词，请求**尾部**注入，head + 历史逐字节不变）——P4 的工具相关段落（工具清单、bash 的超时 / 截断 / 后台写法说明、自主收尾句）基准 = oppi 的 `systemPrompt`（§0.4），其余段落（AGENTS.md 上下文、skills、session 指引）规范仍是 MoonBit 冻结实现；unattended 尾注的注入机制属 provider（C1） | [docs/context.md](../context.md)、提交 04f8285 / b42550a / 143ac22、oppi `systemPrompt` |
 | C7 | **上下文压缩** | pi 切点算法（不切 toolResult、turn-prefix 摘要、最近合法切点）、三条触发（manual / threshold / overflow）、三个守卫、小窗口夹紧（reserve ≤ 20%、keepRecent ≤ 50%）、失败绝不改状态、摘要是普通消息、`compact` 记录整份替换 | [docs/compact.md](../compact.md) |
 | C8 | **轨迹树** | `add` + `close` 增量、tip 规则（只有闭合的对话族节点推进 tip，error 不推进）、装载族推迟到第一句话；CLI stderr 的轨道树渲染（`--no-trace` 关） | [docs/loop.md](../loop.md)「轨迹树的 tip 规则」、`core/trace` |
 | C9 | **async safety 性质** | P1–P5 性质语料、有限深度穷举器（21 条 action 深度 3 + 中断子集深度 5，状态指纹去重）、组合检验（宿主不自觉剧本）——三者只依赖 reducer，原样移植 | [docs/async-safety.md](../async-safety.md) |
@@ -146,11 +165,11 @@ scripts/record-golden.mjs   录制代理（§3.2）
 | X7 | **`cmd/main` 离线演示**（假 provider / 假工具看两棵轨迹树，242 行） | **降级：阶段 7 视余力；默认不做** | Go 版用 `go test` 的假 effect 表 + mock 上游可覆盖同样的演示 / 验证目的 | README 的离线演示一节改写或删除 | 高 |
 | X8 | **`scripts/moon.sh`、`cc-glibc231`、`vendor/tui` 子模块、`scripts/embed-*.mjs`** | **舍弃（随终局 PR 删除，§5.5）** | Go 静态单二进制不需要 glibc 包装；embed 脚本由 `go:embed` 取代；`vendor/tui` 自 TUI 移除后已未检出，`.gitmodules` 与 README 的过期文字一并清理 | 删除清单 §5.5；`embed-*.mjs` 在 owner 的「.mjs 工具保留」清单内但已无调用方，建议一并删除（owner 勾选） | — |
 | X9 | **OAuth 凭证、系统代理配置项（`--proxy`）、阶梯价 / `cacheWrite1h`** | **维持现状：不支持，不进迁移范围** | 现状即不支持；它们是功能而非迁移面。注意 Go 的 `net/http` 默认读 `HTTP_PROXY/HTTPS_PROXY`（MoonBit 侧不读），这是行为差异，登记在附录 C | 后续以独立 issue 处理 | — |
-| X10 | **W1–W9 中尚未实施的项** | **不是舍弃：整体改挂 Go 版里程碑（已拍板，MoonBit 侧不再实施）** | issue #82 无进展评论，基线后提交只有 P1–P4；在 MoonBit 侧做完再迁 = 双重实现。W2（thinking 回放）、W3（输入模态）在 goai 上成本更低（goai 原生支持 signature 回放与 `InputModalities`）；W8（12 个 scripted 契约场景）直接并入 golden 语料设计（§3.2） | #82 重标 milestone | — |
+| X10 | **W1–W9 中尚未实施的项** | **不是舍弃：整体改挂 Go 版里程碑（已拍板，MoonBit 侧不再实施）** | issue #82 无进展评论，基线后提交只有 P1–P4；在 MoonBit 侧做完再迁 = 双重实现。W2（thinking 回放）、W3（输入模态）在 goai 上成本更低（goai 原生支持 signature 回放与 `InputModalities`）；W8（12 个 scripted 契约场景 = oppi `tests/scenarios.py`）直接并入 golden 语料设计（§3.2）；r6 起 W1 / W4 / W5 / W6 / W8 随 oppi 进入工具基准，不再是可选项（§0.4） | #82 重标 milestone | — |
 
 | X11 | **goai 能力边界之外的 OpenAI Responses 新特性**：Responses WebSocket 模式（`client.Responses.Connect`）、Conversations、服务端工具（web_search / file_search / computer_use 等）的类型化支持、服务端 compaction | **舍弃（不进迁移范围）** | 基座为 goai，其 Responses 实现覆盖请求体 / 流事件 / usage / 错误的 pi-moon 主需求（#61 的范围），上述新特性 goai 未提供或未类型化；官方 SDK 自组装方案及其 HTTPS 强制约束一并作废、不适用 | 日后需要时另立评估 issue（届时仍以「升级上游 tag」为唯一途径，不 fork）；`store:false` 无状态口径不变 | 低 |
 | X12 | **goai 现有行为与 pi-moon 口径的 5 处差异**（原拟打补丁，现按「应用层绕过 / 舍弃」处理，见 §4.3）：① 库内 `os.Stderr` 写入；② `OPENAI_BASE_URL` / `OPENAI_API_KEY` 环境变量回落；③ OpenAI 线无 `WithBodyTransformer`；④ Responses 默认开启；⑤ `cacheReadTokens` 取「非零」而非「存在」 | **①②④ 应用层绕过；③⑤ 舍弃对应能力 / 接受差异** | 不修改依赖是硬约束；①④ 在 goai 公开 API 之内即可规避；③ 的影响面只有 OpenAI 线的几项请求体改写（空 `tools: []` 变通、工具结果 `name` 字段，Anthropic 线的改写不受影响）；⑤ 的差异只在「显式 0 且回落键非零」的边缘场景 | ③ 的两项变通降为「已知边界」并写进 README；⑤ 登记附录 C | 低 |
-| X13 | **pi-moon 刻意偏离 pi 的工具增强（§0.4 翻转项 T1–T6）**：P1 默认超时与 `[took Ns]`、P2 输出文件直写、P3 头尾截断与标记、仅 shell 暴露面、`edit` 严格匹配、`read` 不缩放 / `find` 不读 `.gitignore` | **默认按 pi 实现、不默认带入；owner 逐项勾选保留的扩展**（建议：T4 沿用仅 shell；T1 的可选配置项保留但默认不设） | 工具行为基准已改为上游 pi（D10）；MoonBit 的这些增强是刻意偏离，不再是工具规范。非工具项（P4、重试、usage、overflow、空闲超时）不在本表，维持 pi-moon 规范 | 未勾选的项随 MoonBit 代码在终局 PR 删除；勾选保留的在阶段 3 作为「pi 基准之上的扩展」实现并写进 README | 中 |
+| X13 | **两边都没有来源的 MoonBit 工具扩展与需 owner 决策项**（r6 重定位：P1–P3 来自 oppi，已是基准，不再是舍弃候选）：默认暴露面（仅 shell vs oppi 四件套）、`ToolProgress` 流式进度（oppi 关闭流式更新，但它是 Web 卡片数据源）、W7 工具心跳、W9 成本看板 | **owner 逐项勾选**（建议：暴露面按 oppi 四件套 + Windows 附加 powershell；`ToolProgress` 作为扩展保留；W7 / W9 可选） | 基准 = pi 上游 tools + oppi（D10）；MoonBit 的其它工具增强（默认超时、输出直写、头尾截断、`[took Ns]`）与 oppi 一致，按基准实现 | 未勾选的项随 MoonBit 代码在终局 PR 删除；勾选保留的在阶段 3 作为「基准之上的扩展」实现并写进 README | 中 |
 
 ## 3. 阶段划分
 
@@ -161,7 +180,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 | **0 脚手架与基线** | `go/` 目录、`go.mod`（1.26）、goai 上游 tag 锁定、CI、golden 录制器与首批语料 | `go build ./...` 空壳过；CI 绿；≥ 1 份完整 provider 语料 + 录制流程文档 | M | — |
 | **1 provider 层** | goai 封装 + 五接缝 + compat 注入 + idle 语义 + usage 六字段 + 错误分类 + ProviderHooks；`openai-responses` opt-in | golden 语料请求体逐字节 / 事件序列 / usage / 错误分类一致；magpie 实跑 `reconcile-usage.mjs` 误差 0；mock 全模式过 | M–L | 0 |
 | **2 内核直译** | common / message / action / state / loop / trace / compact / context / runtime（单 goroutine 驱动器） | 穷举器状态指纹集合与 MoonBit 一致、零违规；loop / runtime / async_safety / composition 语料全绿；`go test -race` 绿 | L | 0；接口依赖 1 的 `LanguageModel` 消费面 |
-| **3 tools + sys** | 八工具（行为以 pi 上游 tools 为基准）、截断、`execute_shell`、Windows Job Object、代码页 / VT | pi 的 `test/bash-*.test.ts` 等工具对照用例 + W8 12 个契约场景；MoonBit 的 tools / sys 语料作为现状证据（与 pi 冲突处按 pi 断言并登记）；Windows + WSL 双平台运行记录 | L | 2 |
+| **3 tools + sys** | 八工具（基准 = pi 上游 tools + oppi 改写，冲突以 oppi 为准）、截断、`execute_shell`、Windows Job Object、代码页 / VT | pi 的 `test/bash-*.test.ts` + oppi `tests/scenarios.py` 12 场景（W8）+ `oppi.ts` 单元用例；MoonBit 的 tools / sys 语料作为现状证据（与基准冲突处按基准断言并登记）；Windows + WSL 双平台运行记录 | L | 2 |
 | **4 session** | JSONL writer / 回放 / 投影 / JSON Pointer / JSONPath / get / patch / UUIDv7 | 字节级双向兼容；session / transcript / pointer / jsonpath 语料 | L | 2 |
 | **5 Web 后端** | `net/http` 路由、SSE 帧状态机、注册表 / 绑定 / janitor、multipart、embed | 前端零改动；`PI_MOON_PATCHES.md` 服务端约定契约测试；`webpage_wbtest` 帧序列 | M–L | 2、4 |
 | **6 ext / rtools / packages** | 行协议、bun 宿主 spawn、缓存键、远程工具 TCP 客户端 | 70/70 示例扩展装载；假宿主 + 真 bun 用例；rtools 故障剧本 | M（可降级，X2/X3） | 3 |
@@ -179,7 +198,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
   2. goai 依赖：`go.mod` 直接 `require github.com/zendev-sh/goai v0.11.0`（上游 tag，2026-10-31；若阶段 0 时上游有更新 tag 则取最新 tag 并记入本计划），`go.sum` 入库；**不 fork、不 vendor、不打补丁**。升级策略见 §4.3。原拟的 5 处补丁改为应用层绕过 / 舍弃（清单见 §4.3）。
   3. CI：`.github/workflows/go.yml`（§5.3）。
   4. **golden 录制器** `scripts/record-golden.mjs`：透明代理——MoonBit 二进制把 `baseUrl` 指向它，它转发到真上游或 mock，落盘请求头 / 请求体 / 原始 SSE 字节（含分块边界与时间戳）；录制清单 `manifest.json` 记录二进制 commit、模型、旗标。
-  5. **行为规范冻结**：把 `docs/*.md` + P1–P4 对账文档标记为「MoonBit 版 = 行为规范」；在 `docs/plans/` 下建 `go-behavior-baseline.md` 索引（指向各文档与提交号）。MoonBit 主线已完全冻结（D5）：冻结基线 = P1–P4 收尾全部合入后的 master 提交（查证日为 `2963739`，已含评审修复 F1–F6；若仍有收尾提交，以其为最终基线并回写索引），之后 MoonBit 侧不再有任何行为变更需要同步。索引里**工具条目另记 pi 基准列**（§0.4 映射表的源路径 + 基准提交 `fb582c9`），其余条目只有 MoonBit 一列。
+  5. **行为规范冻结**：把 `docs/*.md` + P1–P4 对账文档标记为「MoonBit 版 = 行为规范」；在 `docs/plans/` 下建 `go-behavior-baseline.md` 索引（指向各文档与提交号）。MoonBit 主线已完全冻结（D5）：冻结基线 = P1–P4 收尾全部合入后的 master 提交（查证日为 `2963739`，已含评审修复 F1–F6；若仍有收尾提交，以其为最终基线并回写索引），之后 MoonBit 侧不再有任何行为变更需要同步。索引里**工具条目另记基准列**（§0.4 三方对照表的 pi 路径 `fb582c9` 与 oppi 路径 `7524422`），其余条目只有 MoonBit 一列。
 - **验收**：`cd go && go build ./... && go vet ./... && go test ./...` 通过；CI 在 windows / ubuntu 两平台绿；`testdata/golden/provider/anthropic-basic/` 一份完整语料（两轮工具往返）可用 Go 测试回放。
 - **GLM 评审重点**：依赖版本锁定与升级策略是否落实（无 `replace`、无补丁）；录制器是否忠实（分块边界、keepalive、CRLF 都要保留）。
 
@@ -207,9 +226,9 @@ scripts/record-golden.mjs   录制代理（§3.2）
 
 #### 阶段 3 · tools + sys（L）
 
-- **目标**：C3 的全部行为（以 pi 上游 tools 为基准，D10）在 Windows 与 Linux 上成立；X13 勾选保留的 pi-moon 工具扩展另列。
-- **工作项**：八个工具定义 / 执行 / `resolve_tool_selection`；`truncate.ts` 的头 / 尾截断直译（bash 尾部截断 + 临时文件；若 X13 勾选保留 P3 再加头尾截断与标记）；`execute_shell`：`cmd.Stdout = f; cmd.Stderr = cmd.Stdout`（fd 直传）+ `ReadAt` 尾读 + `cmd.Cancel`（SIGTERM）+ `cmd.WaitDelay`（5s → SIGKILL）+ Unix `Setpgid` 进程组；Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，约 40 行自写）；`spawn_session` 常驻宿主（stdin 关闭即退）；终端三件事（`x/term.IsTerminal`、`SetConsoleMode` VT、`SetConsoleOutputCP(65001)` + 退出还原）；bun / pwsh 定位保留「找 `.cmd` 旁边真 exe」策略。
-- **验收**：pi 的 `test/bash-executor-truncation.test.ts`、`bash-close-hang-windows.test.ts` 等工具对照用例在 Windows 与 WSL 双平台通过并留运行记录（照 P1–P4 notes 的格式）；W8 的 12 个 scripted 场景（bg_server_no_redirect、timeout_keeps_bg、hang_no_timeout、long_output、progress_bar 等）作为 Go 契约测试；MoonBit 的 `tools_wbtest`（36 个测试块）/ `sys_wbtest`（16）语料作为现状证据回放（P1 / P2 / P3 相关用例与 pi 冲突处按 pi 断言，差异登记 §0.4）；P3 标记在 Web 卡片的补回仅当 X13 勾选保留 P3 时才做（与阶段 5 联调）。
+- **目标**：C3 的全部行为（基准 = pi 上游 tools + oppi 插件，冲突以 oppi 为准，D10）在 Windows 与 Linux 上成立；X13 勾选保留的 MoonBit 扩展另列。对照物三件：pi `core/tools/*.ts` 源码与其测试、oppi `extension/oppi.ts` 源码、oppi `tests/scenarios.py` 的 12 个 Docker 场景（W8，§2 X10）与 `tests/mock_llm.py`。
+- **工作项**：八个工具定义 / 执行 / `resolve_tool_selection`；`truncateMiddle` 直译（oppi：`OPPI_MAX_OUTPUT_CHARS` 等价的 12000 字符上限、1/3 头 + 2/3 尾按行切、标记措辞、截断时存 `.full.log` 快照）与 `\r` 折叠；`alias()` / `requireArgs()`；`edits[]` + diff 回显；read 图片带路径；`execute_shell`：`cmd.Stdout = f; cmd.Stderr = cmd.Stdout`（fd 直传，只读退出前的字节）+ Unix `Setpgid` 独立进程组 + 超时停前台（SIGINT → 2s → 对非后台成员 SIGKILL → 杀 shell）+ Windows `taskkill /F /T` 整树；Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，约 40 行自写）备用于宿主进程树；`spawn_session` 常驻宿主（stdin 关闭即退）；终端三件事（`x/term.IsTerminal`、`SetConsoleMode` VT、`SetConsoleOutputCP(65001)` + 退出还原）；bun / pwsh 定位保留「找 `.cmd` 旁边真 exe」策略。
+- **验收**：① pi 的 `test/bash-executor-truncation.test.ts`、`bash-close-hang-windows.test.ts` 等用例与从 `oppi.ts` 提炼的单元用例（`truncateMiddle`、`alias` / `requireArgs`、`\r` 折叠）在 Windows 与 WSL 双平台通过并留运行记录（照 P1–P4 notes 的格式）；② **oppi `tests/scenarios.py` 12 场景**（bg_server_no_redirect、timeout_keeps_bg、timeout_stops_bg_node、hang_no_timeout、long_output、progress_bar、image_read、multi_edit、aliases、missing_arg、self_kill、write）作为 Go 契约测试（W8）：Linux 侧用同一 Docker + `mock_llm.py` 驱动 Go 二进制（`-p` 指向 `http://127.0.0.1:<port>/v1`，goai 明文直连），比对模型看到的结果与 oppi 记录一致；Windows 侧跑等价的 Go 测试；③ §0.4 负面 / 正面清单逐条有对应用例；④ MoonBit 的 `tools_wbtest`（36 个测试块）/ `sys_wbtest`（16）语料作为现状证据回放（与基准冲突处按基准断言，差异登记 §0.4）；⑤ 截断标记在 Web 卡片的补回按基准的标记措辞同步（与阶段 5 联调）。
 - **注意**：W1（超时对前台进程组发信号、放过后台）在 Go 侧按 `Setpgid` + 组信号实现，不等 MoonBit 侧（D7）。
 
 #### 阶段 4 · session（L）
@@ -247,7 +266,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 
 provider 用例矩阵：两条协议 × `thinkingFormat`（openai / deepseek / zai / qwen / openrouter / together / string-thinking）× 档位（off / low / high，含 `thinkingLevelMap` 显式 null）；Anthropic 预算式 / 自适应 × 工具循环降级；分片工具调用；两拍 usage；mock 的 `--ping` / `--crlf` / `--split` / `--no-stop` / `--status`；流中 `data: {"error"}`；`--max-tokens` 的预算式调整；unattended note 注入。
 
-回放器：Go 测试用 `httptest.Server` 重放 `response.sse`（可按录制的分块与间隔），断言请求体（规范化后）、事件序列、usage、错误分类。**定位（r5）**：golden 仍是 provider / loop / session / Web 各章节的行为规范；仅工具类 golden（`testdata/golden/tools/`）与 pi 工具基准冲突时以 pi 为准——该用例在 `manifest.json` 标注 `deviation-from-pi`、按 pi 期望断言、在阶段验收报告列出，不重录（§0.4）。录制纪律：`manifest.json` 记二进制 commit；录制基线 = 冻结后的 master 最终提交（D5），终局 PR 前补录一轮「冻结基线」全量语料，使其与 `pre-go-migration` tag（§5.5）指向的树一致；MoonBit 冻结后不再因行为变更重录（除非录制器本身修正）。
+回放器：Go 测试用 `httptest.Server` 重放 `response.sse`（可按录制的分块与间隔），断言请求体（规范化后）、事件序列、usage、错误分类。**定位（r5 / r6）**：golden 仍是 provider / loop / session / Web 各章节的行为规范；仅工具类 golden（`testdata/golden/tools/`）与「pi + oppi」工具基准冲突时以基准为准——该用例在 `manifest.json` 标注 `deviation-from-baseline`、按基准期望断言、在阶段验收报告列出，不重录（§0.4）。录制纪律：`manifest.json` 记二进制 commit；录制基线 = 冻结后的 master 最终提交（D5），终局 PR 前补录一轮「冻结基线」全量语料，使其与 `pre-go-migration` tag（§5.5）指向的树一致；MoonBit 冻结后不再因行为变更重录（除非录制器本身修正）。
 
 ### 3.3 每阶段的工作循环（GLM-5.4 规划 → pi 编码 → GLM-5.4 评审）
 
@@ -255,7 +274,7 @@ provider 用例矩阵：两条协议 × `thinkingFormat`（openai / deepseek / z
 2. **编码**：pi 在阶段分支 `zt8989/go-phase<n>`（需拆子分支时 `zt8989/go-phase<n>-<slug>`）上实现，**评审前先 commit**（本仓既有规则：不让评审跑在未提交的工作区上）。
 3. **评审**：GLM-5.4 按 §7 清单评审，发现按 F1..Fn 编号（必修 / 建议 / nit，沿 P1–P4 评审的格式）。
 4. **修复与复评**：pi 修复 → GLM 复评 → 清零后合入集成分支 `zt8989/go-migration`（D4）；**master 不动**，只在全部阶段完成并总验收后由一次 PR 更新（§5.4）。验收不过的阶段停在原地，不进入下一阶段。
-5. 每阶段结束在 `go-behavior-baseline.md` 登记该阶段覆盖的行为规范条目与偏差（附录 C）；工具条目另记 pi 基准与裁定差异（§0.4）。
+5. 每阶段结束在 `go-behavior-baseline.md` 登记该阶段覆盖的行为规范条目与偏差（附录 C）；工具条目另记「pi + oppi」基准与裁定差异（§0.4）。
 
 ## 4. 双协议与网关约束的处理设计
 
@@ -497,6 +516,7 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 - 本机 Go：go1.25.7（scoop），需升级到 1.26+。
 - 删除范围事实（2027-01-02 盘点）：根目录无 `.mbt`；`moon.pkg` 19 个、`pkg.generated.mbti` 19 个、`moon.mod` / `moon.work` 各 1；`core/` 与 `cmd/` 下的非 MoonBit 文件只有 `core/sys/tty.c` 与两个 bun 宿主脚本 `core/ext/host/ext_host.mjs`、`core/rtools/host/tool_host.mjs`（删除前须迁出）；`.gitmodules` 仍声明未检出的 `vendor/tui`；open PR #79 为 MoonBit 侧 Web UI 功能。
 - pi 上游工具基准（2027-01-02 核实）：`github.com/earendil-works/pi` main @ `fb582c9`（2027-01-01，v1.12.0；本地 `C:/Users/zhouteng/orca/projects/pi`）；`core/tools/` 下 `bash.ts` 512 行、`powershell.ts` 92 行、`read.ts` 373 行、`write.ts` 96 行、`edit.ts` 232 行、`grep.ts` 375 行、`find.ts` 382 行、`ls.ts` 188 行、`truncate.ts` 311 行、`output-accumulator.ts` 265 行，`core/bash-executor.ts` 160 行、`core/exec.ts` 162 行；`DEFAULT_TOOL_NAMES = ["read", "bash", "edit", "write"]`；bash `timeout` 可选、无默认超时、输出尾部截断（2000 行 / 50KB）+ 临时文件；`edit` 走 `normalizeToLF` 归一化匹配；`read` 经 `utils/image-process.ts` 缩放；`find` 走 `fd` 且尊重 `.gitignore`；测试 `packages/coding-agent/test` 272 个。
+- oppi 插件基准（2027-01-02 核实）：`github.com/huggingface/oppi` main @ `7524422`（2026-12-28，Apache-2.0，528★）；`extension/oppi.ts` 464 行，替换 pi 的四个默认工具（bash / read / edit / write）与 system prompt；`DEFAULT_TIMEOUT_S` 300、`MAX_OUTPUT_CHARS` 12000、输出文件 `OPPI_OUTPUT_DIR`/`run-<pid>-<n>.log`、截断时另存 `.full.log` 并删原文件、未超时且 ≥ 30s 附 `[took Ns]`；`tests/scenarios.py` 165 行 12 场景、`tests/mock_llm.py` 72 行、`tests/session_env.test.mjs` 97 行；调研文档 `docs/research/oppi-optimization.md`（406 行）在 `zt8989/research-oppi` @ `3ac25b6`。
 - W1–W9：issue #82（open，无评论）；#61（OpenAI Responses，open，P2）；#71（js 目标 Web UI，open）；#48（js ToolCallDraft panic）。
 
 ## 附录 E · 修订记录
@@ -507,4 +527,5 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 | 2027-01-02 | r2（009a21a） | owner 拍板 D1–D8：仓内 `go/` 目录；基座 goai **直接依赖上游 tag、不 fork / 不 vendor / 不打补丁**，不覆盖的特性舍弃（新增 X11 Responses 新特性、X12 五处口径差异的处置，R13 goai 能力边界；§4.3 由 fork / vendoring / 补丁清单改写为依赖锁定与升级策略，五处补丁逐条改为应用层绕过或舍弃；附录 C 补入 8–10）；决策过程中曾两次改向（先官方 SDK 自组装、后 fork+vendor），均经 owner 澄清作废，§4.4 保留 HTTPS 约束备查；其余拍板：js 后端舍弃（确认无用户）、ext / rtools 降级阶段 6、compact 语义全部保留、CI windows + ubuntu 两档 Go、W1–W9 改挂 Go 版、Go 1.26+ 为阶段 0 前置；§0.3 由决策请求改为拍板结果 |
 | 2027-01-02 | r3（d75d8f6） | owner 指示落地策略：**废除「Go 版随阶段进 master」**（D4），改为独立分支体系——阶段分支 `zt8989/go-phase<n>` 评审后合入集成分支 `zt8989/go-migration`（已建并推远端），全部阶段完成并总验收后一次性 PR 进 master；**冻结点（D5）相应改为 go-migration 并入 master 时**，此前主线继续可用但新功能尽量放缓、以 bugfix 为主（写进 §5.4 并存期策略）；阶段 5 不再是冻结点；§1.1 / §3.0 / §3.1 阶段 5 与 7 / §3.3 / §5.1 / §5.3（补集成分支与阶段分支的 CI 触发）/ §5.4（新增总验收清单）/ §6（R11 改写，新增 R14 集成分支漂移）/ §7 A2 同步；goai 基座形态（直接依赖上游、不打补丁、缺口舍弃）维持 r2 不变 |
 | 2027-01-02 | r4（72ccceb） | owner 最终策略：**MoonBit 主线立即完全冻结**（D5，连 bugfix 也不再有；在途 oppi P1–P4 修复收尾后仍合入，定位为 Go 移植的行为规范参照），「以 bugfix 为主」作废；**终局 PR 重定义**（D4 / D9）= 加入 `go/` 全部代码 + 删除 MoonBit 代码（`moon.mod` / `moon.work` / 各 `moon.pkg` / `core/` / `cmd/`）+ 保留 `web/chat-demo`、`testdata/golden`、`scripts` 的 `.mjs` 工具、`docs` 更新、`.github/workflows` 改造为纯 Go；**新增 §5.5「MoonBit 删除清单」**（逐项删除 / 先迁移再删除 / 保留 / docs 更新 / CI 改造，删除后验证面含 Go 全量测试与 chat-demo 手动冒烟，不可恢复点 = 合并前的 `pre-go-migration` tag）；§5.4 改写为「立即冻结 + 终局 PR 删除」并补冻结的即时处置（PR #79 关闭、规范偏差规则），总验收清单增⑪⑫；阶段 5 验收并入「删除预演」；§0.1 / §0.2 ③ / §1.1 / §1.4 / X8 / 阶段 0 项 5 / 阶段 7 / §3.2 录制纪律 / §5.1 / §5.2 / §5.3 同步；§6 R11 改写、新增 R15 删除误伤、R14 理顺到 R13 之后；§7 增 L4；附录 D 补删除范围盘点 |
-| 2027-01-02 | r5（本次） | owner 指示基准切换（经一次范围收窄）：**仅工具实现改以上游 pi 的 tools 源码为基准**（D10，`earendil-works/pi` @ `fb582c9`，v1.12.0；超时 / 输出处理 / 截断 / 错误语义以 pi 为准）；provider / loop / session / Web / compact / context 维持 pi-moon 冻结实现 + golden 语料为规范。新增 §0.4「工具行为基准」（映射表、翻转项 T1–T6：P1 默认超时、P2 输出文件直写、P3 头尾截断、仅 shell 暴露面、`edit` 严格匹配、`read` / `find` 差异，及不在范围的非工具项清单；工具类 golden 冲突以 pi 为准并标注 `deviation-from-pi`）；X13（工具增强默认按 pi、owner 勾选保留）；C3 改为 pi 基准并把 P4 移到 C6（规范仍是 MoonBit）；§3.0 工具行、阶段 0 项 5、阶段 3（目标 / 工作项 / 验收）、§3.2 录制纪律、§3.3 项 5 同步；附录 D 补 pi 工具事实。曾一度把基准切换到全部章节（provider / loop / usage / 重试等），经 owner 澄清收窄，未提交 |
+| 2027-01-02 | r5（9eaf2f1） | owner 指示基准切换（经一次范围收窄）：**仅工具实现改以上游 pi 的 tools 源码为基准**（D10，`earendil-works/pi` @ `fb582c9`，v1.12.0；超时 / 输出处理 / 截断 / 错误语义以 pi 为准）；provider / loop / session / Web / compact / context 维持 pi-moon 冻结实现 + golden 语料为规范。新增 §0.4「工具行为基准」（映射表、翻转项 T1–T6：P1 默认超时、P2 输出文件直写、P3 头尾截断、仅 shell 暴露面、`edit` 严格匹配、`read` / `find` 差异，及不在范围的非工具项清单；工具类 golden 冲突以 pi 为准并标注 `deviation-from-pi`）；X13（工具增强默认按 pi、owner 勾选保留）；C3 改为 pi 基准并把 P4 移到 C6（规范仍是 MoonBit）；§3.0 工具行、阶段 0 项 5、阶段 3（目标 / 工作项 / 验收）、§3.2 录制纪律、§3.3 项 5 同步；附录 D 补 pi 工具事实。曾一度把基准切换到全部章节（provider / loop / usage / 重试等），经 owner 澄清收窄，未提交 |
+| 2027-01-02 | r6（本次） | owner 补充：工具行为的参照源**从「仅 pi 上游」扩展为「pi 上游 + oppi 插件更新」**（D10；`huggingface/oppi` @ `7524422`，`extension/oppi.ts` 替换四个默认工具与 system prompt；冲突以 oppi 为准）。§0.4 重写：基准两件套、裁定规则（P1–P4 正是来自 oppi，r5 的 T1–T3 翻转作废）、三方对照表（默认超时、超时停谁、输出处理、截断、进度条、工具集、参数校验、edit、read、失败语义、流式更新、工具相关 prompt）、引用 `oppi-optimization.md` §1.4 七条不要 / 七条高分共性作为负面 / 正面清单（逐条对应实现点与场景用例）、X13 重定位（只剩无来源扩展与 owner 决策项）、golden 规则改标 `deviation-from-baseline`；阶段 3 验收增加 oppi 源码与 `tests/scenarios.py` 12 场景（W8，与 §2 X10 互引）、`mock_llm.py` 驱动 Go 二进制的对照方式；C3 / C6（工具相关 prompt 段落基准 = oppi `systemPrompt`）/ X10 / §3.0 工具行 / 附录 D 同步 |
