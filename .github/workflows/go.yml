@@ -1,0 +1,53 @@
+# Go 树 CI（docs/plans/go-full-migration.md §5.3）。仓库此前没有任何
+# workflow，本文件是新建而非改写；MoonBit 侧门禁维持本地 scripts/moon.sh，
+# 不新增 MoonBit CI。web/chat-demo 产物步骤（§5.3 前置）自阶段 5 出现
+# go/internal/web/dist 后再加，阶段 0 没有消费方。
+name: go
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "go/**"
+      - "testdata/golden/**"
+      - ".github/workflows/go.yml"
+  pull_request:
+    paths:
+      - "go/**"
+      - "testdata/golden/**"
+      - ".github/workflows/go.yml"
+
+jobs:
+  go:
+    name: ${{ matrix.os }} / go ${{ matrix.go }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        go: ["1.26.x", "1.27.x"]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: go
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: go/go.sum
+      - run: go build ./...
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16
+          working-directory: go
+          args: --timeout=5m
+      - run: go test -race -count=1 ./...
+      - name: cross-compile check
+        run: |
+          GOOS=linux go build ./...
+          GOOS=windows go build ./...
+          GOOS=darwin go build ./...
+      - run: go mod verify
