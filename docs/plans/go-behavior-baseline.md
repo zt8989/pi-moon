@@ -1,0 +1,45 @@
+# go-behavior-baseline：MoonBit 版 = 行为规范（冻结索引）
+
+> 阶段 0 工作项 5（docs/plans/go-full-migration.md §3.1）。基线提交
+> **2963739**（2027-01-01，P1–P4 已合入，与迁移计划 r2 的基线一致）。
+>
+> 自本索引建立起，下表所列文档描述的**可观测行为**（请求体、请求头、SSE 解析、
+> 文案、文件格式、stdout/stderr 口径、退出码）以 MoonBit 版为准；Go 版
+> （`go/`）对照它们与 `testdata/golden/` 语料实现与验收。
+
+## 变更纪律
+
+1. MoonBit 侧任何改变可观测行为的变更，**同一 PR 内**必须：
+   - 更新本索引（文档行新提交号 + 一行说明）；
+   - 重录受影响的 golden 用例（`testdata/golden/`），录制流程见
+     [testdata/golden/README.md](../../testdata/golden/README.md)。
+2. 纯重构 / 注释 / 测试内部改动（可观测行为不变）只更新提交号即可，语料不必重录。
+3. Go 侧与规范的**有意差异**逐条登记在迁移计划附录 C，不在这里重复。
+
+## 行为规范清单（冻结提交 = 各文档最后一次实质行为变更）
+
+| 文档 | 规范覆盖 | 冻结提交 |
+| --- | --- | --- |
+| [docs/provider.md](../provider.md) | 双协议线格式（openai-completions / anthropic-messages）、pi 形状配置与解析优先级、compat 表、请求体、错误信封与分类、流与空闲语义、usage 台账与成本 | a11d940 |
+| [docs/loop.md](../loop.md) | agent loop 三张表（迁移/接线/effect）、turn/step 容器、steer/followUp、tip 规则、轨迹树、防死循环 budget | 754dd2b |
+| [docs/tools.md](../tools.md) | 工具暴露面与平台默认（Windows `["bash","powershell"]`）、P1 超时、P2 输出文件、P3 truncate_middle、P4 prompt 瘦身 | 2963739 |
+| [docs/session.md](../session.md) | JSONL 记录格式、回放与 tip 重算、`session get` / `session patch`、JSON Pointer / JSONPath | a11d940 |
+| [docs/compact.md](../compact.md) | 压缩切点算法、三触发、三守卫、小窗口夹紧、失败不改状态 | 90897b6 |
+| [docs/context.md](../context.md) | AGENTS.md 一族发现、SKILL.md 注册表、`<skills>` 段、prompt 模板、启动横幅 | 90897b6 |
+| [docs/async-safety.md](../async-safety.md) | P1–P5 性质、有限深度穷举器与状态指纹、组合检验 | 013837f |
+| [docs/extensions.md](../extensions.md) | 扩展宿主协议与装载语义（阶段 6） | c311802 |
+| [docs/remote-tools.md](../remote-tools.md) | 远程工具 TCP 协议与 --managed（阶段 6） | 209a6c4 |
+| [docs/platform.md](../platform.md) | 平台差异（终端 / 代码页 / 进程树 / 路径语义） | 30dea8f |
+| [docs/plans/oppi-p1-p4-notes.md](oppi-p1-p4-notes.md) | P1–P4 的对账数字、验收口径与 Windows 运行记录格式 | 2963739 |
+
+`docs/agents/*`（issue-tracker、triage-labels、domain）是流程文档，不是行为
+规范，不入对照面。
+
+## 阶段覆盖登记
+
+每阶段结束时在此追加一行：阶段号、覆盖的规范条目、golden 用例、已登记偏差
+（指向附录 C 行号）。
+
+| 阶段 | 覆盖条目 | golden 用例 | 偏差 |
+| --- | --- | --- | --- |
+| （尚未开始） | | | |
