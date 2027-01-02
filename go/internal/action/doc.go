@@ -1,3 +1,4 @@
-// Package action will port core/action (AgentAction and friends); it lands
-// with the phase-2 kernel translation (plan §3.1).
+// Package action ports core/action: everything is an Action — the agent is
+// just the AgentRun action, level with ToolCall and LlmDone; who executes it
+// is the injected effect table's business, not the reducer's.
 package action

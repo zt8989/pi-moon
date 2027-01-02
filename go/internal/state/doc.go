@@ -1,3 +1,5 @@
-// Package state will port core/state (AgentState and reducers' state shape);
-// it lands with the phase-2 kernel translation (plan §3.1).
+// Package state ports core/state: kernel state, changed only by actions;
+// every field recomputable from "action sequence + initial state" — the
+// reducer reads no clock, no environment. Transitions copy-on-write, so
+// older states stay valid snapshots.
 package state
