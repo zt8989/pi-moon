@@ -121,11 +121,19 @@ func ClassifyStatus(code int, body string) LlmErrorKind {
 	}
 }
 
+// truncate400 caps a raw error body at 400 runes when it exceeds that
+// (MoonBit truncates at 400 UTF-16 units; rune-truncation is the registered
+// appendix C improvement and keeps the result valid UTF-8 for multi-byte
+// bodies). Bodies within the cap pass through unchanged.
 func truncate400(text string) string {
-	if len(text) <= 400 {
-		return text
+	runes := 0
+	for idx := range text {
+		runes++
+		if runes > 400 {
+			return text[:idx] + "…"
+		}
 	}
-	return text[:400] + "…"
+	return text
 }
 
 // HTTPFailure renders a non-2xx response (seam ⑤). The OpenAI branch is the

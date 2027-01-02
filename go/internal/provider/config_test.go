@@ -322,3 +322,34 @@ func TestCompatDetection(t *testing.T) {
 		t.Fatalf("override: %+v", compat3)
 	}
 }
+
+func TestCachePriceFallbackAndExplicitZero(t *testing.T) {
+	// Missing cacheRead/cacheWrite keys fall back to cost input; an explicit
+	// 0 stays 0 (free), not the fallback (MoonBit 价目回落用例).
+	models := `{"providers":{"p":{"baseUrl":"https://x.example/v1","models":[
+		{"id":"fallback","cost":{"input":2,"output":5}},
+		{"id":"free-read","cost":{"input":2,"output":5,"cacheRead":0}}
+	]}}}`
+	cfg := LoadPiConfigWithEnv(writeTestConfig(t, models, "", ""), map[string]string{})
+	p, _ := cfg.findProvider("p")
+	fb := p.Models[0]
+	if fb.CostCacheRead != 2 || fb.CostCacheWrite != 2 {
+		t.Fatalf("fallback = %v/%v, want input price 2/2", fb.CostCacheRead, fb.CostCacheWrite)
+	}
+	free := p.Models[1]
+	if free.CostCacheRead != 0 {
+		t.Fatalf("explicit 0 = %v, want 0 (free)", free.CostCacheRead)
+	}
+	if free.CostCacheWrite != 2 {
+		t.Fatalf("explicit 0 read with missing write = %v/%v", free.CostCacheRead, free.CostCacheWrite)
+	}
+}
+
+func TestResolveUnknownProviderUnspecifiedWording(t *testing.T) {
+	// MoonBit wording for an empty provider name: （未指定）.
+	cfg := LoadPiConfigWithEnv(t.TempDir(), map[string]string{})
+	_, err := cfg.Resolve("", "m", "", "")
+	if err == nil || !strings.Contains(err.Error(), "unknown provider `（未指定）`") {
+		t.Fatalf("empty provider wording: %v", err)
+	}
+}

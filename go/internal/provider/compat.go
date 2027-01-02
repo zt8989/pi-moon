@@ -1,8 +1,6 @@
 package provider
 
-import (
-	"strings"
-)
+import ()
 
 // compat.go: the ModelCompat table → wire parameter planning (§4.2 seam ③).
 // Injection goes through goai's public options only: ProviderOptions keys
@@ -238,17 +236,28 @@ func OpenAIInject(resolved *ResolvedProvider, opts ChatOptions) map[string]any {
 	return inject
 }
 
-// GatewayDiagnostics records the X12 degradations a resolved model carries,
-// so the CLI can surface them once. Returned at client construction.
+// GatewayDiagnostics records the OpenAI-line compat knobs that no longer
+// take effect under goai (X12 / goai capability boundaries), so the CLI can
+// surface them once. The Anthropic line has no degradations; the wire
+// scheme is deliberately not diagnosed (plain-http OpenAI-compatible
+// gateways like the built-in ollama are a supported goai capability).
 func GatewayDiagnostics(resolved *ResolvedProvider) []string {
+	if resolved.Protocol == ProtocolAnthropicMessages {
+		return nil
+	}
+	compat := resolved.Model.Compat
 	var out []string
-	if resolved.Protocol == ProtocolOpenaiCompletions || resolved.Protocol == ProtocolOpenaiResponses {
-		if resolved.Model.Compat.RequiresToolResultName {
-			out = append(out, "[provider] compat.requiresToolResultName 已配置，但 OpenAI 线不再回传工具结果 name 字段（X12：goai OpenAI 线无请求体改写）")
-		}
-		if strings.HasPrefix(strings.ToLower(resolved.BaseURL), "http://") {
-			out = append(out, "[provider] OpenAI 线指向明文 http 网关：兼容网关的请求体改写（空 tools / 工具结果 name）按 X12 舍弃，仅保留官方 https 端点的完整口径")
-		}
+	if compat.RequiresToolResultName {
+		out = append(out, "[provider] compat.requiresToolResultName 已配置，OpenAI 线不再回传工具结果 name 字段（X12：goai OpenAI 线无请求体改写）")
+	}
+	if compat.RequiresReasoningContent {
+		out = append(out, "[provider] compat.requiresReasoningContentOnAssistantMessages 已配置，OpenAI 线不回传 reasoning_content（goai provider/openai 无 IncludeReasoningContent 选项；DeepSeek 类推理模型的工具循环可能被上游拒绝）")
+	}
+	if !compat.SupportsUsageInStreaming {
+		out = append(out, "[provider] compat.supportsUsageInStreaming=false 不生效：goai Chat Completions 恒发 stream_options.include_usage（对未知 stream_options 回 400 的老网关不兼容）")
+	}
+	if compat.SupportsDeveloperRole {
+		out = append(out, "[provider] compat.supportsDeveloperRole=true 不生效：goai 无 developer 角色，一律按 system 发送")
 	}
 	return out
 }

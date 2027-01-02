@@ -140,7 +140,7 @@ func (c *Client) ModelID() string { return c.Resolved.Model.ID }
 func (c *Client) buildModel(call *callContext, tap *usageTap) provider.LanguageModel {
 	resolved := c.Resolved
 	baseURL := trimTrailingSlashes(resolved.BaseURL)
-	headers := resolved.Model.Headers
+	headers := withAcceptHeader(resolved.Model.Headers)
 	modelID := resolved.Model.ID
 
 	switch resolved.Protocol {
@@ -183,6 +183,23 @@ func (c *Client) buildModel(call *callContext, tap *usageTap) provider.LanguageM
 	}
 }
 
+// withAcceptHeader adds the MoonBit wire's Accept header unless the model
+// config overrides it. A copy is built so the config map is never mutated.
+func withAcceptHeader(headers map[string]string) map[string]string {
+	if headers == nil {
+		return map[string]string{"Accept": "text/event-stream"}
+	}
+	if _, ok := headers["Accept"]; ok {
+		return headers
+	}
+	merged := make(map[string]string, len(headers)+1)
+	for k, v := range headers {
+		merged[k] = v
+	}
+	merged["Accept"] = "text/event-stream"
+	return merged
+}
+
 // buildProviderOptions assembles the per-request ProviderOptions: compat
 // injection per line, plus the helper keys the Anthropic transformer consumes.
 func (c *Client) buildProviderOptions(call *callContext, opts ChatOptions) map[string]any {
@@ -193,8 +210,8 @@ func (c *Client) buildProviderOptions(call *callContext, opts ChatOptions) map[s
 	case ProtocolAnthropicMessages:
 		plan := call.plan
 		if plan.Adaptive {
-			thinking := map[string]any{"type": "adaptive"}
-			out["thinking"] = thinking
+			th := map[string]any{"type": "adaptive"}
+			out["thinking"] = th
 			if plan.Effort != "" {
 				out["effort"] = plan.Effort
 			}
@@ -209,8 +226,11 @@ func (c *Client) buildProviderOptions(call *callContext, opts ChatOptions) map[s
 		}
 
 	case ProtocolOpenaiCompletions:
-		// The Chat Completions line is always explicit: Responses stays off.
+		// The Chat Completions line is always explicit: Responses stays off,
+		// and structured output stays off so tool definitions match MoonBit's
+		// wire shape exactly (no "strict" key on function tools).
 		out["useResponsesAPI"] = false
+		out["structuredOutputs"] = false
 		for k, v := range OpenAIInject(resolved, opts) {
 			out[k] = v
 		}
@@ -232,7 +252,6 @@ func (c *Client) toGoaiMessages(req *ChatRequest, call *callContext) []provider.
 	resolved := c.Resolved
 	replayReasoning := resolved.Model.Compat.RequiresReasoningContent
 	var msgs []provider.Message
-
 	joinText := func(blocks []Block) string {
 		out := ""
 		for _, b := range blocks {
@@ -314,7 +333,7 @@ func (c *Client) toGoaiMessages(req *ChatRequest, call *callContext) []provider.
 			// Mid-history system: folded into the Anthropic system array;
 			// kept in place on the OpenAI lines (MoonBit sends it as a
 			// system-role message there; developer role degrades to system —
-			// goai has no developer role, registered difference).
+			// goai has no developer role, appendix C).
 			if resolved.Protocol == ProtocolAnthropicMessages {
 				call.midSystem = append(call.midSystem, joinText(m.Blocks))
 			} else {
@@ -324,6 +343,17 @@ func (c *Client) toGoaiMessages(req *ChatRequest, call *callContext) []provider.
 				})
 			}
 		}
+	}
+	// Unattended tail note (T23): a trailing system message after the whole
+	// history — head and history stay byte-identical so prefix caching still
+	// hits; only the new tail is billed. MoonBit appends it last on the
+	// OpenAI line (messages_json); the Anthropic line folds it into the
+	// system array via the transformer instead.
+	if call.note != "" && resolved.Protocol != ProtocolAnthropicMessages {
+		msgs = append(msgs, provider.Message{
+			Role:    provider.RoleSystem,
+			Content: []provider.Part{{Type: provider.PartText, Text: call.note}},
+		})
 	}
 	return msgs
 }

@@ -72,10 +72,3 @@ func AnthropicURL(baseURL string) string {
 	}
 	return base + "/v1/messages"
 }
-
-// ChatCompletionsURL replicates the MoonBit openai seam ①: trailing slashes
-// tolerated, "/chat/completions" appended without doubling the slash.
-func ChatCompletionsURL(baseURL string) string {
-	base := trimTrailingSlashes(baseURL)
-	return base + "/chat/completions"
-}

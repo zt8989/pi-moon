@@ -240,10 +240,14 @@ func anthropicStreamErrorKind(etype string) LlmErrorKind {
 // classifyCallError maps a goai call error to (failure text suffix, kind).
 // The provider/model/attempt context is prepended by the caller. Overflow
 // messages pass through verbatim — the loop layer keys its compaction trigger
-// on "prompt is too long".
-func (c *Client) classifyCallError(err error) (string, LlmErrorKind) {
+// on "prompt is too long". The tap's recorded status restores the
+// "http <code>: <type>:" wording prefix that MoonBit builds from the body.
+func (c *Client) classifyCallError(tap *usageTap, err error) (string, LlmErrorKind) {
 	var overflow *goai.ContextOverflowError
 	if errors.As(err, &overflow) {
+		if code := tap.statusOf(); code >= 400 && overflow.ResponseBody != "" {
+			return HTTPFailure(c.lineProtocol(), code, overflow.ResponseBody)
+		}
 		return overflow.Message, KindModel
 	}
 	var apiErr *goai.APIError
@@ -251,15 +255,35 @@ func (c *Client) classifyCallError(err error) (string, LlmErrorKind) {
 		if apiErr.StatusCode > 0 {
 			return HTTPFailure(c.lineProtocol(), apiErr.StatusCode, apiErr.ResponseBody)
 		}
-		// In-stream error event (status was 200). An anthropic envelope gets
-		// decode_error_event's table; anything else is upstream wording —
-		// only timeout is recognized, the rest stays retryable network.
-		if etype, message, ok := anthropicEnvelope(apiErr.ResponseBody); ok {
-			return "stream error: " + etype + ": " + message, anthropicStreamErrorKind(etype)
+		// In-stream error event (status was 200). Anthropic envelopes get
+		// decode_error_event's kind table; OpenAI-shaped error objects — which
+		// almost always carry a type too — must not fall into that table:
+		// upstream wording is only timeout-aware, everything else stays
+		// retryable network (MoonBit classify_upstream_error).
+		if c.lineProtocol() == ProtocolAnthropicMessages {
+			if etype, message, ok := anthropicEnvelope(apiErr.ResponseBody); ok {
+				return "stream error: " + etype + ": " + message, anthropicStreamErrorKind(etype)
+			}
 		}
 		return "上游流中报错：" + apiErr.Message, ClassifyUpstreamError(apiErr.Message)
 	}
 	return "transport error: " + err.Error(), ClassifyTransport(err.Error())
+}
+
+// anthropicStopFailure maps the two stop reasons MoonBit turns into Model
+// errors mid-stream: refusal (the explanation rides stop_details, which goai
+// does not expose) and the Claude context-window-exceeded reason whose
+// verbatim wording keeps the loop's compaction trigger alive. Empty return:
+// normal finish.
+func anthropicStopFailure(tap *usageTap) *LlmFailure {
+	switch tap.stopReasonOf() {
+	case "refusal":
+		return &LlmFailure{Error: "model refused", Kind: KindModel}
+	case "model_context_window_exceeded":
+		return &LlmFailure{Error: "prompt is too long (model_context_window_exceeded)", Kind: KindModel}
+	default:
+		return nil
+	}
 }
 
 func (c *Client) lineProtocol() Protocol { return c.Resolved.Protocol }
@@ -416,7 +440,7 @@ func RunChat(ctx context.Context, client *Client, req *ChatRequest, opts ChatOpt
 			return fail(client.timeoutFailure(g, opts, true, startedAt))
 		case task := <-taskCh:
 			if task.err != nil {
-				suffix, kind := client.classifyCallError(task.err)
+				suffix, kind := client.classifyCallError(startTap, task.err)
 				return fail(client.failed(startedAt, opts, suffix, kind, ""))
 			}
 			stream = task.result.Stream
@@ -425,7 +449,7 @@ func RunChat(ctx context.Context, client *Client, req *ChatRequest, opts ChatOpt
 
 	acc := &accumulator{tap: startTap}
 	failFromChunk := func(err error) Outcome {
-		suffix, kind := client.classifyCallError(err)
+		suffix, kind := client.classifyCallError(startTap, err)
 		return fail(client.failed(startedAt, opts, suffix, kind, ""))
 	}
 
@@ -457,6 +481,16 @@ func RunChat(ctx context.Context, client *Client, req *ChatRequest, opts ChatOpt
 			}
 			if chunk.Type == provider.ChunkError {
 				return failFromChunk(chunk.Error)
+			}
+			// Anthropic stop reasons that MoonBit classifies as Model errors
+			// (message_delta flows through the tap before goai parses it, so
+			// the raw reason is already recorded when the finish chunk lands).
+			if chunk.Type == provider.ChunkStepFinish || chunk.Type == provider.ChunkFinish {
+				if client.lineProtocol() == ProtocolAnthropicMessages {
+					if f := anthropicStopFailure(startTap); f != nil {
+						return fail(client.failed(startedAt, opts, f.Error, f.Kind, ""))
+					}
+				}
 			}
 			if acc.applyChunk(chunk) {
 				// Only model events extend the idle deadline (#62).

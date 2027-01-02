@@ -746,3 +746,213 @@ func TestInStreamAnthropicErrorEvent(t *testing.T) {
 		t.Fatalf("wording: %q", out.Failure.Error)
 	}
 }
+
+// --- review round: F1 / F2 / F3 / F5 / S8 ---
+
+// T23 port: the unattended tail note rides as a trailing system message on
+// the OpenAI lines; with the hook false the request bytes are unchanged.
+func TestOpenAIUnattendedNoteT23(t *testing.T) {
+	srv, cap := serveCapture(t, func(w http.ResponseWriter) {
+		writeSSE(t, w, []sseEvent{
+			{"chunk", `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`},
+			{"chunk", `[DONE]`},
+		}, sseOptions{})
+	})
+	client := testClient(t, "openai-completions", srv.URL)
+	req := &ChatRequest{
+		System:   "head",
+		Messages: []ChatMessage{UserMessage(TextBlock("q")), AssistantMsg(TextBlock("a"))},
+	}
+
+	// Note on: last message is the note system message.
+	on := NoopHooks()
+	on.Unattended = func() bool { return true }
+	out := runChat(t, client, req, ChatOptionsDefaults(), on)
+	if out.Failure != nil {
+		t.Fatalf("chat failed: %+v", out.Failure)
+	}
+	msgs, _ := cap.body["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("messages = %d, want 4 (head + 2 history + note)", len(msgs))
+	}
+	last, _ := msgs[3].(map[string]any)
+	if last["role"] != "system" || last["content"] != UnattendedNote {
+		t.Fatalf("tail note: %v", last)
+	}
+
+	// Note off: history byte-identical to the no-note shape.
+	cap.mu.Lock()
+	cap.body = nil
+	cap.count = 0
+	cap.mu.Unlock()
+	off := NoopHooks()
+	out = runChat(t, client, req, ChatOptionsDefaults(), off)
+	if out.Failure != nil {
+		t.Fatalf("chat failed: %+v", out.Failure)
+	}
+	msgs, _ = cap.body["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("messages = %d, want 3 without the note", len(msgs))
+	}
+	for _, m := range msgs {
+		mm, _ := m.(map[string]any)
+		if s, _ := mm["content"].(string); s == UnattendedNote {
+			t.Fatalf("note leaked with hook off: %v", mm)
+		}
+	}
+}
+
+// F2: OpenAI-shaped in-stream error objects carry a type too — they must go
+// through the upstream-wording classifier, never the Anthropic type table.
+func TestInStreamOpenAIErrorClassification(t *testing.T) {
+	cases := []struct {
+		body string
+		kind LlmErrorKind
+		sub  string
+	}{
+		{`{"error":{"message":"Upstream request aborted","type":"upstream_error"}}`, KindNetwork, "上游流中报错：Upstream request aborted"},
+		{`{"error":{"message":"request timed out","type":"timeout_error"}}`, KindTimeout, "上游流中报错：request timed out"},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: " + tc.body + "\n\n"))
+		}))
+		client := testClient(t, "openai-completions", srv.URL)
+		out := runChat(t, client, &ChatRequest{Messages: []ChatMessage{UserMessage(TextBlock("hi"))}},
+			ChatOptionsDefaults(), NoopHooks())
+		srv.Close()
+		if out.Failure == nil || out.Failure.Kind != tc.kind {
+			t.Fatalf("%s: kind = %+v, want %s", tc.body, out.Failure, tc.kind)
+		}
+		if !strings.Contains(out.Failure.Error, tc.sub) {
+			t.Fatalf("%s: wording %q", tc.body, out.Failure.Error)
+		}
+		if !IsRetryable(out.Failure.Kind) && tc.kind == KindNetwork {
+			t.Fatalf("%s must stay retryable", tc.body)
+		}
+	}
+}
+
+// F3: the Anthropic stop_reason matrix. Normal reasons map to stop values;
+// refusal and model_context_window_exceeded fail as Model (non-retryable),
+// keeping the compaction trigger phrase alive.
+func TestAnthropicStopReasonMatrix(t *testing.T) {
+	cases := []struct {
+		reason  string
+		stop    string // expected StopReason; empty = expect a Model failure
+		failSub string
+	}{
+		{"end_turn", StopStop, ""},
+		{"stop_sequence", StopStop, ""},
+		{"pause_turn", StopStop, ""},
+		{"tool_use", StopToolUse, ""},
+		{"max_tokens", StopLength, ""},
+		{"refusal", "", "model refused"},
+		{"model_context_window_exceeded", "", "prompt is too long (model_context_window_exceeded)"},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+			_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n")
+			if tc.reason == "tool_use" {
+				// A tool_use stop only maps to toolUse when calls were made.
+				_, _ = fmt.Fprintf(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}\n\n")
+				_, _ = fmt.Fprintf(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+			}
+			_, _ = fmt.Fprintf(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\"},\"usage\":{\"output_tokens\":1}}\n\n", tc.reason)
+			_, _ = fmt.Fprintf(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}))
+		client := testClient(t, "anthropic-messages", srv.URL)
+		out := runChat(t, client, &ChatRequest{Messages: []ChatMessage{UserMessage(TextBlock("hi"))}},
+			ChatOptionsDefaults(), NoopHooks())
+		srv.Close()
+		if tc.stop != "" {
+			if out.Failure != nil || out.Message == nil || out.Message.StopReason != tc.stop {
+				t.Fatalf("%s: outcome %+v stop %+v, want %s", tc.reason, out.Failure, out.Message, tc.stop)
+			}
+			continue
+		}
+		if out.Failure == nil || out.Failure.Kind != KindModel || IsRetryable(out.Failure.Kind) {
+			t.Fatalf("%s: outcome %+v, want non-retryable Model failure", tc.reason, out.Failure)
+		}
+		if !strings.Contains(out.Failure.Error, tc.failSub) {
+			t.Fatalf("%s: wording %q, want %q", tc.reason, out.Failure.Error, tc.failSub)
+		}
+	}
+}
+
+// F5: tool function definitions match MoonBit's wire shape exactly — no
+// "strict" key (goai's structuredOutputs default adds one).
+func TestOpenAIToolDefinitionShape(t *testing.T) {
+	srv, cap := serveCapture(t, func(w http.ResponseWriter) {
+		writeSSE(t, w, []sseEvent{
+			{"chunk", `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`},
+			{"chunk", `[DONE]`},
+		}, sseOptions{})
+	})
+	client := testClient(t, "openai-completions", srv.URL)
+	out := runChat(t, client, &ChatRequest{Messages: []ChatMessage{UserMessage(TextBlock("hi"))}, Tools: testTools()},
+		ChatOptionsDefaults(), NoopHooks())
+	if out.Failure != nil {
+		t.Fatalf("chat failed: %+v", out.Failure)
+	}
+	tools, _ := cap.body["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools = %v", cap.body["tools"])
+	}
+	tool, _ := tools[0].(map[string]any)
+	fn, _ := tool["function"].(map[string]any)
+	keys := map[string]bool{}
+	for k := range fn {
+		keys[k] = true
+	}
+	if len(keys) != 3 || !keys["name"] || !keys["description"] || !keys["parameters"] {
+		t.Fatalf("function keys must be exactly {name, description, parameters}: %v", fn)
+	}
+}
+
+// S8: both lines send the MoonBit Accept header unless model headers override.
+func TestAcceptHeaderPresent(t *testing.T) {
+	seen := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Get("Accept")
+		writeSSE(t, w, []sseEvent{
+			{"message_start", `{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}`},
+			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`},
+			{"message_stop", `{"type":"message_stop"}`},
+		}, sseOptions{})
+	}))
+	t.Cleanup(srv.Close)
+	client := testClient(t, "anthropic-messages", srv.URL)
+	out := runChat(t, client, &ChatRequest{Messages: []ChatMessage{UserMessage(TextBlock("hi"))}},
+		ChatOptionsDefaults(), NoopHooks())
+	if out.Failure != nil {
+		t.Fatalf("chat failed: %+v", out.Failure)
+	}
+	if seen != "text/event-stream" {
+		t.Fatalf("Accept = %q", seen)
+	}
+}
+
+// S2: the tap's recorded status restores the "http <code>: <type>:" prefix on
+// overflow failures that reach the wrapper as stateless ContextOverflowError.
+func TestOverflowKeepsHTTPPrefix(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	client := testClient(t, "anthropic-messages", srv.URL)
+	out := runChat(t, client, &ChatRequest{Messages: []ChatMessage{UserMessage(TextBlock("hi"))}},
+		ChatOptionsDefaults(), NoopHooks())
+	if out.Failure == nil || out.Failure.Kind != KindModel {
+		t.Fatalf("outcome: %+v", out.Failure)
+	}
+	if !strings.Contains(out.Failure.Error, "http 400: invalid_request_error: prompt is too long") {
+		t.Fatalf("overflow wording: %q", out.Failure.Error)
+	}
+}

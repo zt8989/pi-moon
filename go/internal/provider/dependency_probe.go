@@ -38,5 +38,5 @@ func NewDependencyProbe(system string, maxTokens int) DependencyProbe {
 	}
 }
 
-// IsContextOverflow moved to errors.go (same package, same goai pattern
-// table) when the phase-1 classifier landed.
+// IsContextOverflow lives in errors.go — same package, same goai pattern
+// table.

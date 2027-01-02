@@ -25,15 +25,21 @@ type anthropicUsageBeat struct {
 	CacheWrite int64 `json:"cache_creation_input_tokens"`
 }
 
-// usageTap records the latest non-zero Anthropic usage fields seen in
-// message_delta frames. Writes happen on body reads inside goai's parse
-// goroutine; the stream consumer reads the snapshot after the chunk channel
-// closed, which happens after the last body read — the channel handoff gives
-// the happens-before, the mutex guards the field updates themselves.
+// usageTap records what goai's stream parser drops but the MoonBit contract
+// needs: the message_delta usage second beat, the message_delta raw
+// stop_reason (refusal / model_context_window_exceeded are folded by goai
+// into content-filter / length finishes), and the HTTP status code (goai's
+// overflow error carries no status, so the "http N:" wording needs it).
+// Writes happen on body reads inside goai's parse goroutine; the stream
+// consumer reads snapshots after the chunk channel closed or handed over a
+// chunk — the channel handoff gives the happens-before, the mutex guards the
+// field updates themselves.
 type usageTap struct {
-	mu    sync.Mutex
-	final anthropicUsageBeat
-	seen  bool
+	mu         sync.Mutex
+	final      anthropicUsageBeat
+	seen       bool
+	stopReason string
+	status     int
 }
 
 func (t *usageTap) record(beat anthropicUsageBeat) {
@@ -49,6 +55,32 @@ func (t *usageTap) record(beat anthropicUsageBeat) {
 		t.final.CacheWrite = beat.CacheWrite
 	}
 	t.seen = true
+}
+
+func (t *usageTap) recordStopReason(reason string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.stopReason = reason
+}
+
+func (t *usageTap) recordStatus(code int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.status = code
+}
+
+// stopReasonOf returns the last message_delta stop_reason seen ("" = none).
+func (t *usageTap) stopReasonOf() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stopReason
+}
+
+// statusOf returns the recorded HTTP status code (0 = unknown).
+func (t *usageTap) statusOf() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status
 }
 
 // mergeInto applies the recorded second beat over goai's parsed usage with
@@ -93,14 +125,22 @@ func (t *tapResponse) feedLine(line []byte) {
 		return
 	}
 	var frame struct {
-		Type  string              `json:"type"`
+		Type  string `json:"type"`
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
 		Usage *anthropicUsageBeat `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &frame) != nil || frame.Usage == nil {
+	if json.Unmarshal([]byte(payload), &frame) != nil {
 		return
 	}
 	if frame.Type == "message_delta" {
-		t.tap.record(*frame.Usage)
+		if frame.Usage != nil {
+			t.tap.record(*frame.Usage)
+		}
+		if frame.Delta.StopReason != "" {
+			t.tap.recordStopReason(frame.Delta.StopReason)
+		}
 	}
 }
 
@@ -135,9 +175,9 @@ func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-// newUsageTapRoundTripper wraps the transport: every response body is tapped
-// (non-SSE bodies simply produce no matching data lines); bytes pass through
-// untouched.
+// newUsageTapRoundTripper wraps the transport: every response's status is
+// recorded and every body is tapped (non-SSE bodies simply produce no
+// matching data lines); bytes pass through untouched.
 func newUsageTapRoundTripper(inner http.RoundTripper, tap *usageTap) http.RoundTripper {
 	if inner == nil {
 		inner = http.DefaultTransport
@@ -147,6 +187,7 @@ func newUsageTapRoundTripper(inner http.RoundTripper, tap *usageTap) http.RoundT
 		if err != nil || resp == nil || resp.Body == nil {
 			return resp, err
 		}
+		tap.recordStatus(resp.StatusCode)
 		resp.Body = &tapResponse{
 			ReadCloser: resp.Body,
 			tap:        tap,

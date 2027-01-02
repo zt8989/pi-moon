@@ -295,20 +295,34 @@ func TestGatewayDiagnostics(t *testing.T) {
 		Protocol: ProtocolOpenaiCompletions,
 		BaseURL:  "https://api.openai.com/v1",
 		Model: PiModelInfo{Compat: ModelCompat{
-			MaxTokensField:         "max_completion_tokens",
-			RequiresToolResultName: true,
+			MaxTokensField:           "max_completion_tokens",
+			RequiresToolResultName:   true,
+			SupportsUsageInStreaming: true,
 		}},
 	}
 	c := NewClient(r)
 	if len(c.Diagnostics) != 1 || !strings.Contains(c.Diagnostics[0], "requiresToolResultName") {
 		t.Fatalf("diagnostics: %v", c.Diagnostics)
 	}
-	// Plain-http gateway adds the second diagnostic.
-	r.BaseURL = "http://gw.example:3425/v1"
-	c = NewClient(r)
-	if len(c.Diagnostics) != 2 || !strings.Contains(c.Diagnostics[1], "X12") {
-		t.Fatalf("http gateway diagnostics: %v", c.Diagnostics)
+
+	// Ignored compat knobs each carry one diagnostic; the wire scheme is
+	// deliberately not diagnosed (plain-http gateways are a goai capability).
+	r.Model.Compat = ModelCompat{
+		RequiresReasoningContent: true,
+		SupportsUsageInStreaming: false,
+		SupportsDeveloperRole:    true,
 	}
+	c = NewClient(r)
+	if len(c.Diagnostics) != 3 {
+		t.Fatalf("three ignored knobs must diagnose: %v", c.Diagnostics)
+	}
+	joined := strings.Join(c.Diagnostics, "\n")
+	for _, want := range []string{"reasoning_content", "stream_options", "developer"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("diagnostics missing %q: %v", want, c.Diagnostics)
+		}
+	}
+
 	// Anthropic line never carries these.
 	r.Protocol = ProtocolAnthropicMessages
 	c = NewClient(r)
@@ -316,5 +330,3 @@ func TestGatewayDiagnostics(t *testing.T) {
 		t.Fatalf("anthropic diagnostics: %v", c.Diagnostics)
 	}
 }
-
-func contains44(s, sub string) bool { return strings.Contains(s, sub) }

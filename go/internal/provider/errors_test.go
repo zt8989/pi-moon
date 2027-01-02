@@ -1,6 +1,10 @@
 package provider
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
 
 func TestClassifyStatusTable(t *testing.T) {
 	cases := []struct {
@@ -137,5 +141,27 @@ func TestClassifyUpstreamError(t *testing.T) {
 func TestFormatSeconds(t *testing.T) {
 	if FormatSeconds(600) != "0.6" || FormatSeconds(120000) != "120" || FormatSeconds(1500) != "1.5" {
 		t.Fatalf("format: %q %q %q", FormatSeconds(600), FormatSeconds(120000), FormatSeconds(1500))
+	}
+}
+
+func TestTruncate400KeepsValidUTF8(t *testing.T) {
+	// 500 CJK runes = 1500 bytes: the cut lands on a rune boundary and the
+	// result stays valid UTF-8 (appendix C #2's rune-truncation improvement).
+	body := strings.Repeat("错", 500)
+	out := truncate400(body)
+	if !utf8.ValidString(out) {
+		t.Fatalf("truncated body is not valid UTF-8: %d bytes", len(out))
+	}
+	if !strings.HasSuffix(out, "…") || utf8.RuneCountInString(out) != 401 {
+		t.Fatalf("truncated = %d runes, want 401 (400 + ellipsis)", utf8.RuneCountInString(out))
+	}
+	// Within the cap (including pure multi-byte bodies) passes through —
+	// MoonBit length(300 CJK) = 300 UTF-16 units ≤ 400 → unchanged.
+	within := strings.Repeat("错", 300)
+	if truncate400(within) != within {
+		t.Fatal("bodies within the cap must pass through unchanged")
+	}
+	if truncate400("short") != "short" {
+		t.Fatal("short bodies pass through")
 	}
 }

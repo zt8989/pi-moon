@@ -1,6 +1,7 @@
-// Package provider will port core/provider: pi-shaped config, protocol
-// seams, the goai wrapper, compat injection, stream accumulation, usage
-// accounting and error classification (plan §1.2, phase 1). Phase 0 only
-// pins the goai dependency behind DependencyProbe so a bad tag upgrade fails
-// here instead of inside wrapper code.
+// Package provider ports core/provider (phase 1, complete): pi-shaped
+// config, the protocol enum and URL seam, the goai wrapper, compat
+// injection, the guarded stream loop, usage accounting and error
+// classification. DependencyProbe stays as a compile-time lock on the
+// pinned goai surface so a bad tag upgrade fails here instead of inside
+// wrapper code.
 package provider

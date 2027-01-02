@@ -382,12 +382,14 @@ func (n jsonNode) object() (map[string]any, bool) {
 }
 
 func parseModel(provider, providerBaseURL, providerAPI, fallbackID string, obj map[string]any) PiModelInfo {
+	// MoonBit semantics: an explicit string (including "") wins; only an
+	// absent key falls back.
 	id, ok := fieldString(obj, "id")
-	if !ok || id == "" {
+	if !ok {
 		id = fallbackID
 	}
 	name, ok := fieldString(obj, "name")
-	if !ok || name == "" {
+	if !ok {
 		name = id
 	}
 	api, ok := fieldString(obj, "api")
@@ -572,12 +574,12 @@ func readJSONFile(path string, diagnostics *[]string) []byte {
 	return raw
 }
 
-// LoadPiConfig reads the three pi config files from agentDir. Missing files
-// are fine: settings fall back to defaults, and models can come from the
-// built-in provider table alone. env injects the environment for tests; pass
-// nil for the process environment. When agentDir is empty it is resolved
 // LoadPiConfig reads the config from the real environment (production
-// entry); LoadPiConfigWithEnv injects an environment map for tests.
+// entry); LoadPiConfigWithEnv injects an environment map for tests. Missing
+// files are fine: settings fall back to defaults, and models can come from
+// the built-in provider table alone. When agentDir is empty it is resolved
+// from the environment (ResolveAgentDir), and a missing directory is created
+// on first start (everything inside then reads as defaults).
 func LoadPiConfig(agentDir string) *PiConfig {
 	envMap := make(map[string]string)
 	for _, key := range os.Environ() {
@@ -802,7 +804,11 @@ func (c *PiConfig) Resolve(providerName, modelName, apiKey, thinking string) (*R
 		}
 	}
 	if !haveInfo {
-		return nil, errUnknownProvider(providerName)
+		name := providerName
+		if name == "" {
+			name = "（未指定）"
+		}
+		return nil, errUnknownProvider(name)
 	}
 
 	if modelName == "" {
