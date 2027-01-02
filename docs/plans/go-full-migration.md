@@ -1,6 +1,6 @@
 # pi-moon 全量迁移到 Go：分阶段迁移总计划
 
-> 状态：**已拍板**（D1–D8 与舍弃清单 X1–X12 于 2027-01-02 由 owner 确认，当前为 r3，见 §0.3 与附录 E 修订记录）· 日期 2027-01-02
+> 状态：**已拍板**（D1–D9 与舍弃清单 X1–X12 于 2027-01-02 由 owner 确认，当前为 r4，见 §0.3 与附录 E 修订记录）· 日期 2027-01-02
 > 基线：`origin/master` = `2963739`（2027-01-01，P1–P4 已合入）；集成分支 `zt8989/go-migration` 已建并推远端（查证日指向 `bee1492`，自主分支切出，已含阶段 0 脚手架 / CI / golden 首批语料），阶段分支 `zt8989/go-phase0` 已建；本计划文档在 `zt8989/plan-go-migration`（在 master 之上三个文档提交）
 > 输入：[docs/research/go-migration.md](../research/go-migration.md)（调研，b3ad875）· owner 指令（全量迁移到 Go；基于 zendev-sh/goai；可适当舍弃特性；流程 = GLM-5.4 规划 → pi 编码 → GLM-5.4 评审循环）
 > 性质：本轮只出计划；pi-moon 主线（MoonBit 树）不在本计划改动范围。本文所有外部事实除注明外均于 2027-01-02 用 `gh api` 与本地克隆（goai `7673054`）核实。
@@ -10,7 +10,7 @@
 
 ### 0.1 一句话
 
-把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（**直接依赖上游 tag，不 fork、不 vendor、不打补丁**；它不覆盖的特性按舍弃处理），其余按包自底向上直译，**以 MoonBit 版录制的 golden 语料做行为对照**；分 8 个阶段（0–7）**全程在独立分支体系上推进**（阶段分支 `zt8989/go-phase<n>` → 集成分支 `zt8989/go-migration`），全部阶段完成并总验收后由一次 PR 合入 master，合入时冻结 MoonBit 主线；单人口径 4.5–6 人月（含评审返工）。
+把 pi-moon 的全部运行能力（28.8K 行 MoonBit 源码、18.1K 行测试）迁到 Go：provider 层基于 zendev-sh/goai（**直接依赖上游 tag，不 fork、不 vendor、不打补丁**；它不覆盖的特性按舍弃处理），其余按包自底向上直译，**以 MoonBit 版录制的 golden 语料做行为对照**；分 8 个阶段（0–7）**全程在独立分支体系上推进**（阶段分支 `zt8989/go-phase<n>` → 集成分支 `zt8989/go-migration`），全部阶段完成并总验收后由一次终局 PR 合入 master；**MoonBit 主线已立即完全冻结**（在途的 oppi P1–P4 修复收尾后仍合入，其最终实现 = Go 移植的行为规范参照，之后不再有任何 MoonBit 改动）；终局 PR = 加入 `go/` 全部代码 + 删除 MoonBit 代码（§5.5）；单人口径 4.5–6 人月（含评审返工）。
 
 ### 0.2 与调研结论的对齐与分歧
 
@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | ① 全量忠实移植 ≈ 5–6.5 人月，不建议一次性；建议先重建 provider 层（1.5–2 人月） | **分歧，但按 owner 已拍板的全量迁移编排** | 保留调研的「绞杀」精神：每阶段有独立验收面，切换前 MoonBit 二进制始终是发布物，任一阶段验收不过就停在该阶段、不往下推（此时调研的「provider + 内核有 Go 版、MoonBit 继续做主路径」就是该停止点的合理终态）。goai 作基座后 provider 层从 L 降到 M–L，总量估 4.5–6 人月 |
 | ② provider 基座 = openai-go v4 + anthropic-sdk-go v2 自组装；goai 仅作参考实现与测试对照 | **分歧，按 owner 指令以 goai 为基座**（§4 方案甲） | 调研方案记为备选乙。goai 不依赖任何官方 SDK，两条线都是自带 HTTP+SSE，**openai-go v4 的 HTTPS 强制在方案甲下不存在**；usage 六字段口径与 pi-moon 一致（已核实，附录 B） |
-| ③ `moonbitlang/async` 将被 `core/async` 取代，继续投 MoonBit 有 2–4 人周的强制迁移成本 | 对齐 | 作为支持迁移的论据，并据此定义「go-migration 并入 master 时冻结 MoonBit 树，此前新功能尽量放缓、以 bugfix 为主」（§5.4） |
+| ③ `moonbitlang/async` 将被 `core/async` 取代，继续投 MoonBit 有 2–4 人周的强制迁移成本 | 对齐 | 作为支持迁移的论据，并据此定义「MoonBit 主线立即完全冻结、终局 PR 删除 MoonBit 代码」（§5.4 / §5.5） |
 | ④ TUI 已移除；现代码无 CJK 宽度 / diff / ReadConsoleInputW | 对齐 | 不列入迁移差距。Go 侧把 UTF-16 截断换成按 rune 截断是改善，登记为行为差异（附录 C）而非回归 |
 
 ### 0.3 决策项（已拍板）
@@ -28,8 +28,9 @@
 | D1 | Go 代码放哪 | **仓内 `go/` 目录（单仓双树）** | §1.1 |
 | D2 | provider 基座 | **goai 直接依赖上游 tag（锁定版本，`go.sum` 入库）；不 fork、不 vendor、不打任何补丁**；goai 不覆盖的特性一律舍弃（§2 X11、X12），应用层能绕过的才绕过；官方 SDK 自组装不采用，HTTPS 强制问题不存在（goai 明文直连） | §4 |
 | D3 | 舍弃清单 | 按建议列：舍弃 js 后端（owner 确认无 `--target js` 用户）；ext / rtools 降级到阶段 6；compact 语义全部保留移植；其余 X4、X6–X10 按建议 | §2 |
-| D4 | `go/` 树何时进 master | **废除「随阶段进 master」。全程在独立分支体系：阶段分支 `zt8989/go-phase<n>` 评审后合入集成分支 `zt8989/go-migration`（已建并推远端）；全部阶段完成并总验收后，go-migration → master 一次性 PR** | §5.1 |
-| D5 | MoonBit 功能冻结点 | **go-migration 全部完成并入 master 时冻结**；此前主线继续可用，但新功能尽量放缓、以 bugfix 为主（写进并存期策略） | §5.4 |
+| D4 | `go/` 树何时进 master | **废除「随阶段进 master」。全程在独立分支体系：阶段分支 `zt8989/go-phase<n>` 评审后合入集成分支 `zt8989/go-migration`（已建并推远端）；全部阶段完成并总验收后，go-migration → master 一次性终局 PR；终局 PR = 加入 `go/` 全部代码 + 删除 MoonBit 代码 + 保留物 / 文档 / CI 改造（§5.5）** | §5.1 |
+| D5 | MoonBit 功能冻结点 | **立即完全冻结（连 bugfix 也不再有）**；在途的 oppi P1–P4 修复收尾后仍合入，定位为「Go 移植的行为规范参照」（truncate 边界、unattended 时序等以合入后的 MoonBit 实现为准），之后不再有任何 MoonBit 改动；冻结后发现的行为缺陷只在 Go 版修并登记规范偏差 | §5.4 |
+| D9 | 终局 PR 的删除范围 | **删除**：`moon.mod` / `moon.work` / 各 `moon.pkg` / `core/` / `cmd/`（含 `*.mbt`、`*.mbti`、`tty.c`）及 MoonBit 构建附属物；**保留**：`web/chat-demo`、`testdata/golden`、`scripts` 的 `.mjs` 工具、`docs`（相应更新）、`.github/workflows`（改造为纯 Go）；`core/` 下的两个 bun 宿主脚本先迁出再删 | §5.5 |
 | D6 | CI 矩阵 | **windows-latest + ubuntu-latest 两档；Go 1.26.x 与 1.27.x** | §5.3 |
 | D7 | W1–W9（issue #82）落点 | **改挂 Go 版，MoonBit 侧不再实施** | §2 X10、§6 R4 |
 | D8 | Go 工具链 | **1.26+ 为阶段 0 前置条件**（goai `go 1.25.0`，我方钉 `go 1.26`；1.27 的 `encoding/json/v2` 不作为依赖） | §3.1 阶段 0 |
@@ -41,14 +42,14 @@
 | 维度 | 仓内 `go/`（推荐） | 独立仓库 `pi-moon-go` |
 | --- | --- | --- |
 | golden 语料 | MoonBit 版录制、Go 版消费，同一提交内成对演进（`testdata/golden/`） | 需跨仓同步或复制 |
-| 行为双修期 | master 的修复合入后即刻 merge 进集成分支，Go 对照在同一提交序列里跟进；最终 PR 前两边始终可对照 | 两个仓、两个评审循环 |
+| 行为对照 | MoonBit 树已完全冻结，同一仓库里 `core/` 与 `go/internal/` 可逐文件对照直到终局 PR 删除；golden 语料由冻结基线的 MoonBit 二进制录制 | 两个仓、两套语料同步 |
 | `web/chat-demo` 产物 | 一份 `dist/`，两树各自 embed | 复制或子模块 |
 | 文档与术语 | GLOSSARY / ADR / docs 共用，迁移期「同一概念两种实现」可对照 | 文档分裂 |
 | 工具链 | 仓根有 `moon.mod`，`go/` 有自己的 `go.mod`；`moon` 只编译含 `moon.pkg` 的目录，`go/` 对它不可见；`go test ./...` 在 `go/` 下独立运行 | Go 仓根干净 |
 | 模块路径 | `github.com/zt8989/pi-moon/go`（Go 支持仓库子目录作为模块根） | `github.com/zt8989/pi-moon-go` |
 | 发布 | 切换前两套二进制并存（MoonBit `pi-moon`、Go 产物暂名 `pi-moon-go`），切换后同名 | 从一开始同名 |
 
-选仓内目录的决定性理由：本迁移的验收方式是「MoonBit 版 = 行为规范、Go 版对照」，两树在同一提交里成对演进比仓库整洁重要；切换完成后若想拆仓，`git subtree split` 一条命令即可。
+选仓内目录的决定性理由：本迁移的验收方式是「MoonBit 版 = 行为规范、Go 版对照」，两树在同一提交里成对出现、逐文件对照比仓库整洁重要；终局 PR 删除 MoonBit 树后仓库自然成为纯 Go 单树。
 
 ### 1.2 目录与模块布局（阶段 0 落地）
 
@@ -94,7 +95,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 ### 1.4 非目标
 
 - 不改 `web/chat-demo` 前端（含补丁）；不复活 TUI；不加新功能（Responses 服务端工具、WebSocket、Conversations、OAuth、系统代理配置项都不进迁移范围，只登记）。
-- 不在本计划内改动 MoonBit 主线；冻结 / 归档动作（§5.4）是切换后提请 owner 批准的后续事项。
+- 本计划不改 MoonBit 源码；MoonBit 代码的删除在终局 PR 内完成（§5.5），合并前需 owner 批准。
 - 以下**不是**迁移差距（调研 §1.3 已核实）：TUI、ReadConsoleInputW、CJK 宽度、diff 渲染。
 
 ## 2. 舍弃候选清单（供 owner 拍板）
@@ -108,7 +109,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 | X5 | **MoonBit 特有的 compact 语义细节** | **全部保留移植（已拍板）**；仅舍弃从未实现的 `customInstructions` / 分支摘要 | 每条规则都是踩坑定下来的（不切 toolResult、turn-prefix、小窗口夹紧防死循环、失败不改状态、环停下才压缩）；舍弃任何一条症状是「压缩后模型不知道在干嘛」或「压了还超」死循环，难归因。Go 版顺手把 overflow 判定换成 goai 的 9 条正则表（来自 opencode，比现状的几条更全）——这是升级不是舍弃 | 无 | — |
 | X6 | **read / write / edit / grep / find / ls 五个非暴露内置工具** | **保留实现，维持不暴露**（与现状一致） | 代码量小，`-t read` 逃生口与 pi 对齐；`find` 的自写 glob 用 `bmatcuk/doublestar` 替代（`*`/`?`/`**`/`[...]` 语义一致，不读 `.gitignore` 同现状） | 无 | — |
 | X7 | **`cmd/main` 离线演示**（假 provider / 假工具看两棵轨迹树，242 行） | **降级：阶段 7 视余力；默认不做** | Go 版用 `go test` 的假 effect 表 + mock 上游可覆盖同样的演示 / 验证目的 | README 的离线演示一节改写或删除 | 高 |
-| X8 | **`scripts/moon.sh`、`cc-glibc231`、`vendor/tui` 子模块、`scripts/embed-*.mjs`** | **舍弃（随切换后归档）** | Go 静态单二进制不需要 glibc 包装；embed 脚本由 `go:embed` 取代；`vendor/tui` 自 TUI 移除后已未检出，`.gitmodules` 与 README 的过期文字一并清理 | 属 §5.4 归档动作，需 owner 另行批准 | — |
+| X8 | **`scripts/moon.sh`、`cc-glibc231`、`vendor/tui` 子模块、`scripts/embed-*.mjs`** | **舍弃（随终局 PR 删除，§5.5）** | Go 静态单二进制不需要 glibc 包装；embed 脚本由 `go:embed` 取代；`vendor/tui` 自 TUI 移除后已未检出，`.gitmodules` 与 README 的过期文字一并清理 | 删除清单 §5.5；`embed-*.mjs` 在 owner 的「.mjs 工具保留」清单内但已无调用方，建议一并删除（owner 勾选） | — |
 | X9 | **OAuth 凭证、系统代理配置项（`--proxy`）、阶梯价 / `cacheWrite1h`** | **维持现状：不支持，不进迁移范围** | 现状即不支持；它们是功能而非迁移面。注意 Go 的 `net/http` 默认读 `HTTP_PROXY/HTTPS_PROXY`（MoonBit 侧不读），这是行为差异，登记在附录 C | 后续以独立 issue 处理 | — |
 | X10 | **W1–W9 中尚未实施的项** | **不是舍弃：整体改挂 Go 版里程碑（已拍板，MoonBit 侧不再实施）** | issue #82 无进展评论，基线后提交只有 P1–P4；在 MoonBit 侧做完再迁 = 双重实现。W2（thinking 回放）、W3（输入模态）在 goai 上成本更低（goai 原生支持 signature 回放与 `InputModalities`）；W8（12 个 scripted 契约场景）直接并入 golden 语料设计（§3.2） | #82 重标 milestone | — |
 
@@ -130,7 +131,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 | **6 ext / rtools / packages** | 行协议、bun 宿主 spawn、缓存键、远程工具 TCP 客户端 | 70/70 示例扩展装载；假宿主 + 真 bun 用例；rtools 故障剧本 | M（可降级，X2/X3） | 3 |
 | **7 CLI 与切换** | 旗标、子命令、横幅、退出码、trace 渲染、README / docs 同步、发布物 | `main` / `session_cli` / `prompt` 语料；prompt budget 断言；旗标对照表；三平台二进制 | M | 1–6 |
 
-合计约 17.5–24 人周 ≈ 4–5.5 人月，加评审返工取 4.5–6 人月。阶段 2 与 1 可并行（1 先冻结消费接口）；3 与 4 可并行；冻结与切换同在「全部阶段完成 → 总验收 → go-migration 一次性合入 master」时（D4 / D5），合入前主线继续可用但新功能放缓。
+合计约 17.5–24 人周 ≈ 4–5.5 人月，加评审返工取 4.5–6 人月。阶段 2 与 1 可并行（1 先冻结消费接口）；3 与 4 可并行；MoonBit 主线已完全冻结（D5），终局 PR（`go/` 全部代码 + 删除 MoonBit 代码）在全部阶段完成并总验收后一次性合入 master（D4 / D9）。
 
 ### 3.1 各阶段详述
 
@@ -142,7 +143,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
   2. goai 依赖：`go.mod` 直接 `require github.com/zendev-sh/goai v0.11.0`（上游 tag，2026-10-31；若阶段 0 时上游有更新 tag 则取最新 tag 并记入本计划），`go.sum` 入库；**不 fork、不 vendor、不打补丁**。升级策略见 §4.3。原拟的 5 处补丁改为应用层绕过 / 舍弃（清单见 §4.3）。
   3. CI：`.github/workflows/go.yml`（§5.3）。
   4. **golden 录制器** `scripts/record-golden.mjs`：透明代理——MoonBit 二进制把 `baseUrl` 指向它，它转发到真上游或 mock，落盘请求头 / 请求体 / 原始 SSE 字节（含分块边界与时间戳）；录制清单 `manifest.json` 记录二进制 commit、模型、旗标。
-  5. **行为规范冻结**：把 `docs/*.md` + P1–P4 对账文档标记为「MoonBit 版 = 行为规范」；在 `docs/plans/` 下建 `go-behavior-baseline.md` 索引（指向各文档与提交号），后续 MoonBit 侧行为变更须同步此索引。
+  5. **行为规范冻结**：把 `docs/*.md` + P1–P4 对账文档标记为「MoonBit 版 = 行为规范」；在 `docs/plans/` 下建 `go-behavior-baseline.md` 索引（指向各文档与提交号）。MoonBit 主线已完全冻结（D5）：冻结基线 = P1–P4 收尾全部合入后的 master 提交（查证日为 `2963739`，已含评审修复 F1–F6；若仍有收尾提交，以其为最终基线并回写索引），之后 MoonBit 侧不再有任何行为变更需要同步。
 - **验收**：`cd go && go build ./... && go vet ./... && go test ./...` 通过；CI 在 windows / ubuntu 两平台绿；`testdata/golden/provider/anthropic-basic/` 一份完整语料（两轮工具往返）可用 Go 测试回放。
 - **GLM 评审重点**：依赖版本锁定与升级策略是否落实（无 `replace`、无补丁）；录制器是否忠实（分块边界、keepalive、CRLF 都要保留）。
 
@@ -183,9 +184,9 @@ scripts/record-golden.mjs   录制代理（§3.2）
 
 #### 阶段 5 · Web 后端（M–L）
 
-- **目标**：前端零改动。**Go 版功能面在本阶段齐全**；此后 MoonBit 主线新功能尽量放缓、以 bugfix 为主（§5.4 并存期策略），集成分支继续推进阶段 6–7。
+- **目标**：前端零改动。**Go 版功能面在本阶段齐全**；MoonBit 主线已完全冻结（D5），集成分支继续推进阶段 6–7。
 - **工作项**：`http.ServeMux`（Go 1.22+ 方法 + 通配路由）；出站 SSE 用 `http.Flusher` + `http.NewResponseController` 手写帧（含 `pi_tool` 自定义块、15s keepalive）；注册表 `sync.Mutex` + map；janitor `time.Ticker`；`mime/multipart`；`go:embed`（`web/chat-demo/dist` 由构建步骤复制到 `go/internal/web/dist`，`embed` 不能引用包目录之外的文件；提交占位 `index.html` 保证干净克隆可编译）。
-- **验收**：`PI_MOON_PATCHES.md`「未改动的部分（服务端约定）」每条一个契约测试；`webpage_wbtest` / `webpage_unattended_wbtest` / `webpage_card_wbtest` 帧序列；用 vendor 页面真开浏览器冒烟（同源路由、CSP、模型标注、工具卡片、unattended 标记）；长工具执行 ≥ 2 分钟不收流（#80 的心跳行为）。
+- **验收**：`PI_MOON_PATCHES.md`「未改动的部分（服务端约定）」每条一个契约测试；`webpage_wbtest` / `webpage_unattended_wbtest` / `webpage_card_wbtest` 帧序列；用 vendor 页面真开浏览器冒烟（同源路由、CSP、模型标注、工具卡片、unattended 标记）；长工具执行 ≥ 2 分钟不收流（#80 的心跳行为）。**删除预演**（终局 PR 的前置核对）：在临时分支按 §5.5 清单执行删除，把 `core/ext/host/ext_host.mjs`、`core/rtools/host/tool_host.mjs` 迁到 `go/internal/ext/host/`、`go/internal/rtools/host/`（阶段 6 的 `go:embed` 从这里取），然后 `go build ./... && go test -race ./...` 仍全绿、`git ls-files` 无 MoonBit 残留——证明 Go 树不依赖任何 MoonBit 目录；预演分支不入集成分支。
 
 #### 阶段 6 · ext / rtools / packages（M，可降级）
 
@@ -196,7 +197,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 
 - **目标**：Go 二进制可替代 MoonBit 二进制成为发布物。
 - **工作项**：旗标解析（直译现有解析器，`-t a,b`、`--flag=val` 混排，标准库 `flag` 不够用）；`--list-models`、横幅、`session get/patch` 子命令、`-p` headless、`-i` Web、`-s/-c/--session`、退出码；trace 渲染（X4）；README / docs 同步（含删除 TUI / `vendor/tui` 过期文字）；发布物：`GOOS=windows/linux/darwin` 交叉编译；`PI_MOON_BIN` 指向自身。
-- **验收**：`main_wbtest` / `session_cli_wbtest` / `prompt_wbtest` 语料（含 prompt budget ≤ 2150 字符断言）；附录 A 旗标对照表逐项勾选；`pi-moon-go` 与 MoonBit `pi-moon` 对同一 golden 语料跑出相同的 stdout（模型回答）与等价的 stderr 末两行（usage）；阶段 7 验收通过后进入总验收（§5.4），切换随 go-migration → master 的 PR 发生。
+- **验收**：`main_wbtest` / `session_cli_wbtest` / `prompt_wbtest` 语料（含 prompt budget ≤ 2150 字符断言）；附录 A 旗标对照表逐项勾选；`pi-moon-go` 与 MoonBit `pi-moon` 对同一 golden 语料跑出相同的 stdout（模型回答）与等价的 stderr 末两行（usage）；阶段 7 验收通过后进入总验收（§5.4），终局 PR（加入 `go/` 全部代码 + 删除 MoonBit 代码，§5.5）随总验收通过后开启。
 
 ### 3.2 golden 语料设计（阶段 0 落地，各阶段消费）
 
@@ -210,7 +211,7 @@ scripts/record-golden.mjs   录制代理（§3.2）
 
 provider 用例矩阵：两条协议 × `thinkingFormat`（openai / deepseek / zai / qwen / openrouter / together / string-thinking）× 档位（off / low / high，含 `thinkingLevelMap` 显式 null）；Anthropic 预算式 / 自适应 × 工具循环降级；分片工具调用；两拍 usage；mock 的 `--ping` / `--crlf` / `--split` / `--no-stop` / `--status`；流中 `data: {"error"}`；`--max-tokens` 的预算式调整；unattended note 注入。
 
-回放器：Go 测试用 `httptest.Server` 重放 `response.sse`（可按录制的分块与间隔），断言请求体（规范化后）、事件序列、usage、错误分类。录制纪律：`manifest.json` 记二进制 commit；MoonBit 侧行为变更后重录受影响用例。
+回放器：Go 测试用 `httptest.Server` 重放 `response.sse`（可按录制的分块与间隔），断言请求体（规范化后）、事件序列、usage、错误分类。录制纪律：`manifest.json` 记二进制 commit；录制基线 = 冻结后的 master 最终提交（D5），终局 PR 前补录一轮「冻结基线」全量语料，使其与 `pre-go-migration` tag（§5.5）指向的树一致；MoonBit 冻结后不再因行为变更重录（除非录制器本身修正）。
 
 ### 3.3 每阶段的工作循环（GLM-5.4 规划 → pi 编码 → GLM-5.4 评审）
 
@@ -269,16 +270,16 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 
 ### 5.1 分支策略（D4：独立分支体系，最后一次 PR 进 master）
 
-- `master`：迁移全程不动 Go 代码；MoonBit 主线继续可用，但**新功能尽量放缓、以 bugfix 为主**（owner 指示，见 §5.4）。
+- `master`：迁移全程不动 Go 代码；**MoonBit 主线已完全冻结（连 bugfix 也不再，D5）**——在途的 oppi P1–P4 修复收尾后仍合入，其最终实现 = Go 移植的行为规范参照；之后不再有任何 MoonBit 改动。冻结后发现 MoonBit 实现的行为缺陷：不在 MoonBit 修，Go 版按正确行为实现并在 `go-behavior-baseline.md` 登记为「规范偏差」（含理由），golden 语料相应重录或标注。
 - 集成分支 `zt8989/go-migration`（已建并推远端，自主分支切出）：Go 迁移的全部工作在这里汇聚；`go/` 树、`testdata/golden/`、`.github/workflows/go.yml`、行为规范索引都在这条线上。
 - 阶段分支 `zt8989/go-phase<n>`（需拆子分支时 `zt8989/go-phase<n>-<slug>`）：一阶段一分支，阶段内按「可验收的切片」提交，评审前必须 commit（本仓规则）；评审清零后合入集成分支，**不进 master**。
-- **集成分支跟进 master**：每个阶段分支合入集成分支之前，先把 master 最新合入阶段分支（或集成分支），使 go-migration 与 master 的差异始终只有 Go 迁移本身；这样最终 PR 可审、可合。
-- master 上的 MoonBit bug fix 若改变可观测行为（请求体、文案、文件格式），同一 PR 内给集成分支开对应同步提交（或登记到 `go-behavior-baseline.md` 的待同步清单），并在总验收前清零。
+- **集成分支跟进 master**：每个阶段分支合入集成分支之前，先把 master 最新合入阶段分支（或集成分支），使 go-migration 与 master 的差异始终只有 Go 迁移本身；这样终局 PR 可审、可合。
+- master 在冻结后只可能有两类变化：P1–P4 收尾提交（合入即成冻结基线）与非 MoonBit 资产（docs / testdata / scripts）。两者都按「集成分支跟进 master」规则合入集成分支，使终局 PR 的差异只有 Go 迁移本身。
 - 语料：`testdata/golden/` 的变更与产生它的代码在同一提交。
 
-### 5.2 仓库清理建议（切换后，需 owner 另行批准）
+### 5.2 MoonBit 代码的去向
 
-`vendor/tui` 子模块与 `.gitmodules` 条目删除；README 中 TUI / `vendor/tui` 过期文字清理；`scripts/moon.sh`、`scripts/cc-glibc231`、`scripts/embed-*.mjs` 删除；MoonBit 树打 tag `moonbit-final` 后移至 `legacy/moonbit/`（或保留一个发布周期后删除）。
+由终局 PR 一次性删除（不再有「归档到 `legacy/`」的中间态）：删除与保留清单、验证面、不可恢复点见 §5.5。
 
 ### 5.3 CI（GitHub Actions）
 
@@ -288,24 +289,70 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 
 | 项 | 设计 |
 | --- | --- |
-| 触发 | 集成分支上已有的 `go.yml` 目前是 `push: master` + `pull_request`；独立分支体系下需在阶段 0 补 `push` 到 `zt8989/go-migration` 与 `zt8989/go-phase**` 的触发（路径过滤 `go/**`、`testdata/golden/**`、`.github/workflows/go.yml`），最终 go-migration → master 的 PR 由 `pull_request` 触发 |
+| 触发 | 集成分支上已有的 `go.yml` 目前是 `push: master` + `pull_request`；独立分支体系下需在阶段 0 补 `push` 到 `zt8989/go-migration` 与 `zt8989/go-phase**` 的触发（路径过滤 `go/**`、`testdata/golden/**`、`.github/workflows/go.yml`），终局 PR 由 `pull_request` 触发；终局 PR 合并后工作流改造为纯 Go（§5.5）：触发面收回 `push: master` + `pull_request` |
 | 矩阵 | `os: [windows-latest, ubuntu-latest]`（macos-latest 可选，D6）× `go: ['1.26.x', '1.27.x']` |
 | 步骤 | `cd go`；`go build ./...`；`go vet ./...`；`golangci-lint run`（含 staticcheck / errcheck；gofmt 由 `-l` 检查）；`go test -race -count=1 ./...`（windows / ubuntu runner 均有 gcc；若某 runner 无 gcc 则 `-race` 仅在 ubuntu 跑）；交叉编译检查 `GOOS=linux/windows/darwin`；`go mod verify`（校验模块缓存与 `go.sum` 一致，且 `go.mod` 无 `replace`） |
 | 前置 | web 产物：`pnpm --dir web/chat-demo install --frozen-lockfile && pnpm --dir web/chat-demo build`，复制到 `go/internal/web/dist`（CI 用 `--prefer-offline`，与本机约定一致） |
-| 与 MoonBit 门禁的对应 | 「js + native 两 target 都要过」→ Go 的「windows + linux 两平台都要过」+ `-race`；「`moon check --target js` 编译门禁」→ 交叉编译检查 |
+| 与 MoonBit 门禁的对应 | 「js + native 两 target 都要过」→ Go 的「windows + linux 两平台都要过」+ `-race`；「`moon check --target js` 编译门禁」→ 交叉编译检查。MoonBit 门禁随终局 PR 的删除一并消失（`scripts/moon.sh` 不再存在） |
 
-### 5.4 与 MoonBit 主线的并存期（D5：合入 master 时冻结）
+### 5.4 与 MoonBit 主线的并存期（D5：MoonBit 立即完全冻结，终局 PR 删除）
 
 | 时点 | 定义 | MoonBit 树（master） | Go 树（go-migration） | 发布物 |
 | --- | --- | --- | --- | --- |
-| 并存期（阶段 0–7 全程） | go-migration 上按阶段推进，master 不含 Go 代码 | **主线继续可用；新功能尽量放缓、以 bugfix 为主**；行为变更同步规范索引与语料，并跟进到集成分支 | 按阶段建设、评审、合入集成分支 | MoonBit 二进制 |
-| **总验收** | 全部阶段（0–7）完成 | 仍可用；总验收窗口内只接安全修复 | 在集成分支上跑总验收清单（下表）；通过后才开最终 PR | MoonBit 二进制 |
-| **冻结点 / 切换点**（D5） | go-migration → master 一次性 PR 合入 | **冻结**：只接 P1 级 bug fix 与安全修复；W1–W9 已改挂 Go 版（D7），不再接新功能 | 成为 master 主线 | **Go 二进制** |
-| 归档 | 切换后一个发布周期 | §5.2 清理（需批准） | 主线 | Go 二进制 |
+| 并存期（阶段 0–7 全程） | go-migration 上按阶段推进，master 不含 Go 代码 | **已完全冻结：连 bugfix 也不再有**；仅 P1–P4 收尾提交可合入（合入即冻结基线）；已冻结实现 = 行为规范参照，可继续使用 | 按阶段建设、评审、合入集成分支 | MoonBit 二进制 |
+| **总验收** | 全部阶段（0–7）完成 | 不变 | 在集成分支上跑总验收清单（下表）；通过后才开终局 PR | MoonBit 二进制 |
+| **终局 PR**（D4 / D9） | go-migration → master 一次性 PR：加入 `go/` 全部代码 + 删除 MoonBit 代码 + 保留物 / 文档 / CI 改造（§5.5） | 删除（合并前打 `pre-go-migration` tag） | 成为 master 唯一实现 | **Go 二进制** |
 
-**总验收清单**（在集成分支上、最终 PR 之前）：① 全量 golden 语料回放全绿；② magpie 实跑 `reconcile-usage.mjs` 逐字段误差 0；③ 穷举器状态指纹集合与 MoonBit 一致、`go test -race` 全绿；④ Windows + WSL 双平台 T11–T14 运行记录；⑤ 会话文件双向字节级兼容；⑥ vendor 页面浏览器冒烟（含 unattended 与工具卡片）；⑦ 三平台交叉编译与 CI 两档 Go 全绿；⑧ 附录 A 旗标对照表逐项勾选；⑨ 集成分支已合入 master 最新、待同步清单清零；⑩ 附录 C 的有意差异全部在 README 落档。
+**冻结的即时处置**：open PR #79（webui s3 轨迹标签页，MoonBit 侧功能）随冻结关闭，其需求若有必要改挂阶段 5（Web 后端）后续项；#82（W1–W9）已改挂 Go 版（D7）；#71 / #48（js 目标）随 X1 关闭。
 
-并存期双修规则：master 的 MoonBit bug fix 若改变可观测行为（请求体、文案、文件格式），同一 PR 内给集成分支同步（或登记待同步清单），并在总验收前清零。
+**总验收清单**（在集成分支上、终局 PR 之前）：① 全量 golden 语料回放全绿；② magpie 实跑 `reconcile-usage.mjs` 逐字段误差 0；③ 穷举器状态指纹集合与 MoonBit 一致、`go test -race` 全绿；④ Windows + WSL 双平台 T11–T14 运行记录；⑤ 会话文件双向字节级兼容；⑥ vendor 页面浏览器冒烟（含 unattended 与工具卡片）；⑦ 三平台交叉编译与 CI 两档 Go 全绿；⑧ 附录 A 旗标对照表逐项勾选；⑨ 集成分支已合入 master 最新、冻结基线已回写 `go-behavior-baseline.md`；⑩ 附录 C 的有意差异全部在 README 落档；⑪ 删除预演已通过（阶段 5）且 §5.5 清单逐项核对完毕；⑫ `pre-go-migration` tag 已在合并前的 master 上打好。
+
+规范偏差规则：MoonBit 冻结后若发现其实现的行为缺陷（truncate 边界、unattended 时序等与文档不符），不在 MoonBit 修；Go 版按正确行为实现，在 `go-behavior-baseline.md` 登记为「规范偏差」（写清原行为、新行为、理由），golden 语料相应重录或标注。
+
+### 5.5 MoonBit 删除清单（终局 PR 的后半部分）
+
+**终局 PR 定义**：`zt8989/go-migration` → `master` 的一次性 PR 由三部分组成，评审时按 diff 分开看：① 加入 `go/` 全部代码；② 删除 MoonBit 代码；③ 保留物与文档 / CI 的相应改造。
+
+| 类别 | 路径 | 处置 | 说明 |
+| --- | --- | --- | --- |
+| **删除** | `moon.mod`、`moon.work` | 删除 | MoonBit 模块与工作区声明 |
+| | 19 个 `moon.pkg`（`cmd/main`、`cmd/pi-moon`、`core/*` 17 个包） | 删除 | 随目录删除 |
+| | 19 个 `pkg.generated.mbti` | 删除 | 生成物 |
+| | `core/**/*.mbt`（17 个包，含 `*_wbtest.mbt`） | 删除 | 源码 28.8K + 测试 18.1K 行；最终态由 `pre-go-migration` tag 保存 |
+| | `cmd/**/*.mbt`（`cmd/pi-moon`、`cmd/main`） | 删除 | 含 `webpage_data.mbt` 生成物与 `*_js.mbt` |
+| | `core/sys/tty.c` | 删除 | Go 用 `golang.org/x/sys/windows` + `golang.org/x/term` |
+| | `.gitmodules` 与 `vendor/tui` 子模块条目 | 删除 | 自 TUI 移除后未检出 |
+| | `scripts/moon.sh`、`scripts/cc-glibc231/`（`cc`、`ar`） | 删除 | glibc 2.31 包装，Go 静态二进制不需要 |
+| | `.gitignore` 中 `_build/`、`target`、`.mooncakes/`、`.moonagent/` 条目与 embed 相关注释 | 删条目 | 其余条目（`.pi/`、`nul`、chat-demo 产物等）保留 |
+| | `MIGRATION-NOTE.md` | 删除（或归档到 `docs/history/`，owner 勾选） | MoonBit 期 JSONPath 交接笔记，对象已冻结 |
+| **先迁移再删除** | `core/ext/host/ext_host.mjs` | 迁至 `go/internal/ext/host/ext_host.mjs` | bun 宿主脚本，不是 MoonBit 代码；随 `core/` 整目录删除会误删（阶段 6 `go:embed`） |
+| | `core/rtools/host/tool_host.mjs` | 迁至 `go/internal/rtools/host/tool_host.mjs` | 同上 |
+| **保留** | `web/chat-demo/`（`PI_MOON_PATCHES.md`、`package.json`、`pnpm-lock.yaml`、`src/`、`rspack.config.ts`；`dist/` 仍不入库） | 保留 | 前端继续伺服，Go `go:embed` 其 `dist` |
+| | `testdata/golden/` | 保留 | 行为规范语料，Go 测试消费 |
+| | `scripts/record-golden.mjs`、`scripts/mock-anthropic-messages.mjs`、`scripts/reconcile-usage.mjs` | 保留 | 录制 / mock 上游 / 对账工具（后两者的调用对象改为 Go 二进制） |
+| | `scripts/embed-chatpage.mjs`、`scripts/embed-host.mjs` | 在 owner 的「.mjs 工具保留」清单内，但已无调用方（`go:embed` 取代）——**建议一并删除，owner 勾选** | 若保留需在文件头注明「已停用」 |
+| | `AGENTS.md`、`docs/agents/` | 保留 | 与语言无关（issue / 标签 / 领域文档约定） |
+| | `docs/research/go-migration.md`、`docs/plans/go-*.md` | 保留 | 调研、本计划、行为规范索引、各阶段详规 |
+| **docs 更新** | `README.md` | 重写为 Go 版（安装、构建、配置、Web UI）；删除 TUI / `vendor/tui` / `moon run` 过期文字 | 阶段 7 起草，终局 PR 定稿 |
+| | `docs/loop.md`、`provider.md`、`tools.md`、`session.md`、`compact.md`、`context.md`、`async-safety.md`、`extensions.md`、`remote-tools.md` | 保留为行为规范参照；每篇顶部加注「实现已冻结于 `pre-go-migration`，Go 实现见 `go/internal/<pkg>`」，文中 `.mbt` 文件名引用逐篇替换 | 可在终局 PR 前分多次 PR 完成 |
+| | `docs/platform.md`（native ↔ js 双后端） | 删除或改写为 Go 平台层说明（`internal/sys`） | js 后端已舍弃（X1） |
+| | `docs/plans/oppi-p1-p4-notes.md` | 保留（P1–P4 行为规范的运行记录） | 加注冻结说明 |
+| **CI 改造** | `.github/workflows/go.yml` | 改为纯 Go：触发面只留 `push: master` + `pull_request`；步骤不变（build / vet / lint / `-race` / 交叉编译 / `go mod verify`） | 仓库不再有 MoonBit 门禁 |
+| | release 工作流（可选） | 三平台二进制构建 | 阶段 7 评估 |
+
+**删除后的验证面**：
+1. `cd go && go build ./... && go vet ./... && go test -race ./...` 全绿（CI windows + ubuntu 两档 Go）；
+2. 干净克隆后无 MoonBit 残留：`git ls-files | grep -E '\.mbt$|\.mbti$|moon\.(mod|work|pkg)$'` 为空；`rg -n 'moon run|moon test|moon build|\.mbt' --glob '!docs/**' --glob '!testdata/**'` 为空；
+3. `testdata/golden/` 全量回放仍全绿（删除不影响语料）；
+4. **chat-demo 页面手动冒烟**（Windows 与 WSL 各一遍）：`go run ./cmd/pi-moon -i` → 浏览器打开 → 新建会话、发一句看流式回复与模型标注、触发一次 bash 工具看卡片与截断标记、页面「停止」、刷新后会话恢复、删除会话（忙时 409）；
+5. 三平台交叉编译产物可运行（`pi-moon --help` 与附录 A 旗标对照表逐项一致）；
+6. README 的命令逐条可跑。
+
+**不可恢复点提示**：
+- **终局 PR 合并前在 master 上打 tag `pre-go-migration`**（指向合并前的 master 提交）：它包含 MoonBit 树的最终态与 `moon.mod` 的依赖声明（`moonbitlang/async@0.22.11`），是唯一能重新构建 MoonBit 二进制、重录 golden 语料的锚点。tag 注释记录 `moon version` / MoonBit 编译器版本（调研查证日最新为 v1.0.0-rc3）与录制 golden 时的构建命令。
+- 删除是普通提交，历史仍在 git 里；但 MoonBit 工具链（`moon`）与 mooncakes 依赖包会随时间不可得——任何需要「对照运行 MoonBit 版」的验收必须在终局 PR 前完成（总验收清单即为此设）。
+- 回退路径：终局 PR 合并后若需紧急回退，`git revert -m 1 <merge>` 一步恢复全部 MoonBit 代码，Go 侧修复后再重新提交终局 PR。
+- 语料一致性：阶段 0 的 `manifest.json` 已记录制二进制 commit；终局 PR 前补录一轮「冻结基线」全量语料，保证语料与 `pre-go-migration` 指向的树一致（§3.2）。
 
 ## 6. 风险登记
 
@@ -321,10 +368,11 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 | R8 | **SSE 细节**：多行 data、CRLF、心跳、空包续命 | 回合无限挂起（#62 复发）或截断 | 薄层「模型事件」判定；mock 全模式；golden 录制保留分块边界 | `--ping` 用例失败 |
 | R9 | **行为差异被误判为回归**（附录 C）：Go 默认读代理环境变量、rune 截断、Responses 默认、环境变量回落 | 评审争议 | 附录 C 逐条登记并在 `go-behavior-baseline.md` 标注「有意差异」 | 评审清单出现未登记差异 |
 | R10 | **工期与返工**：pi 编码 + GLM 评审循环的返工率；估算 ±40% | 阶段拖期 | 每阶段详规先行；发现按 F1..Fn 编号闭环；阶段验收不过即停 | 单阶段评审轮次 > 3 |
-| R11 | **双栈并行期的维护成本**：并存期现在是整个迁移全程（不是到阶段 5 为止），每个 bug 可能修两遍 | 双修成本随迁移期拉长而上升 | 主线新功能放缓、以 bugfix 为主（D5）；master 修复合入后即刻 merge 进集成分支；待同步清单在总验收前清零 | 并存期超过 6 个月；待同步清单积压 |
-| R14 | **集成分支与 master 长期并行漂移**：最终一次性 PR 的 diff 巨大、冲突多、回归面集中 | 最终 PR 难审难合，切换日风险集中 | 每个阶段合入前先合入 master 最新，使差异只有 Go 迁移本身；CI 在集成分支与阶段分支上跑（§5.3）；总验收清单（§5.4）全绿后才开 PR；任一阶段验收不过则停在集成分支，master 不受影响 | go-migration 与 master 的非 Go 差异开始积压 |
+| R11 | **MoonBit 冻结后的规范偏差**：冻结实现里的行为缺陷只能在 Go 版修，规范文档与 golden 语料可能滞后于「正确行为」 | Go 版与冻结实现不一致被误判为回归 | 规范偏差登记（§5.4）；golden 重录或标注；评审清单 B3 逐条核对 | 规范偏差条目开始积压 |
 | R12 | **文档与心智**：README 的 TUI / `vendor/tui` 过期文字；「同一概念两种实现」期的术语漂移 | 新人困惑 | GLOSSARY 与 ADR 共用；阶段 7 文档同步 | — |
 | R13 | **goai 能力边界**：Responses 新特性（WebSocket 模式、Conversations、服务端工具类型化、服务端 compaction）goai 未提供；OpenAI 线无 body transformer；需求出现时不能靠补丁 | 功能面落后于官方 SDK；部分变通永久降级 | 按 X11 / X12 舍弃并不进迁移范围；需求出现时另立评估，唯一途径是升级上游 tag | 出现 X11 / X12 范围内的需求 |
+| R14 | **集成分支与 master 长期并行漂移**：终局一次性 PR 的 diff 巨大、冲突多、回归面集中 | 终局 PR 难审难合，切换日风险集中 | 每个阶段合入前先合入 master 最新，使差异只有 Go 迁移本身；CI 在集成分支与阶段分支上跑（§5.3）；总验收清单（§5.4）全绿后才开 PR；任一阶段验收不过则停在集成分支，master 不受影响 | go-migration 与 master 的非 Go 差异开始积压 |
+| R15 | **删除误伤**：`core/` 下非 `.mbt` 的 bun 宿主脚本（`ext_host.mjs`、`tool_host.mjs`）随目录删除会丢失；`.gitignore` / 文档里的 MoonBit 残留 | 阶段 6 无宿主脚本可嵌；仓库残留过期内容 | §5.5 清单「先迁移再删除」；阶段 5 删除预演；删除后验证面第 2 条的残留检查；`pre-go-migration` tag 可恢复 | 预演分支 `go build` 失败 |
 
 ## 7. GLM-5.4 review 检查清单模板（阶段级）
 
@@ -369,6 +417,7 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 | **L 文档与收尾** | L1 README / docs 与实现同步 | | |
 | | L2 发现（F1..Fn）全部闭环或登记为后续 issue | | |
 | | L3 本阶段验收命令可一条条复跑，结果记录在 PR 描述 | | |
+| | L4（阶段 5 / 终局 PR）删除预演或删除清单逐项核对：§5.5 表格无缺项，`git ls-files` 无 MoonBit 残留，chat-demo 手动冒烟记录已附，`pre-go-migration` tag 已打 | | |
 
 ## 附录 A · CLI 旗标对照（阶段 7 验收；按 `cmd/pi-moon/main.mbt` 字面量统计）
 
@@ -410,6 +459,7 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 - 代码量（调研 §1.1）：源码 28,832 行 / 测试 18,105 行；测试块统计（`^(async )?test` 粗计，以 `moon test` 实际用例数为准）：provider 83、loop 39、runtime 14、session 88、tools 36、ext 34、context 26、sys 16。
 - 现有 CI：无（`.github/` 不存在；`gh api …/actions/workflows` 为空）；本地门禁 `scripts/moon.sh test`。
 - 本机 Go：go1.25.7（scoop），需升级到 1.26+。
+- 删除范围事实（2027-01-02 盘点）：根目录无 `.mbt`；`moon.pkg` 19 个、`pkg.generated.mbti` 19 个、`moon.mod` / `moon.work` 各 1；`core/` 与 `cmd/` 下的非 MoonBit 文件只有 `core/sys/tty.c` 与两个 bun 宿主脚本 `core/ext/host/ext_host.mjs`、`core/rtools/host/tool_host.mjs`（删除前须迁出）；`.gitmodules` 仍声明未检出的 `vendor/tui`；open PR #79 为 MoonBit 侧 Web UI 功能。
 - W1–W9：issue #82（open，无评论）；#61（OpenAI Responses，open，P2）；#71（js 目标 Web UI，open）；#48（js ToolCallDraft panic）。
 
 ## 附录 E · 修订记录
@@ -418,4 +468,5 @@ openai-go v4 拒绝向非 localhost / 环回地址的 `http://` 明文端点发�
 | --- | --- | --- |
 | 2027-01-02 | r1（9df3bf4） | 初版提案：目标形态、舍弃候选 X1–X10、阶段 0–7、goai 方案甲与备选乙、fork / vendoring 与 5 处补丁、CI、并存期、风险 R1–R12、评审清单模板 |
 | 2027-01-02 | r2（009a21a） | owner 拍板 D1–D8：仓内 `go/` 目录；基座 goai **直接依赖上游 tag、不 fork / 不 vendor / 不打补丁**，不覆盖的特性舍弃（新增 X11 Responses 新特性、X12 五处口径差异的处置，R13 goai 能力边界；§4.3 由 fork / vendoring / 补丁清单改写为依赖锁定与升级策略，五处补丁逐条改为应用层绕过或舍弃；附录 C 补入 8–10）；决策过程中曾两次改向（先官方 SDK 自组装、后 fork+vendor），均经 owner 澄清作废，§4.4 保留 HTTPS 约束备查；其余拍板：js 后端舍弃（确认无用户）、ext / rtools 降级阶段 6、compact 语义全部保留、CI windows + ubuntu 两档 Go、W1–W9 改挂 Go 版、Go 1.26+ 为阶段 0 前置；§0.3 由决策请求改为拍板结果 |
-| 2027-01-02 | r3（本次） | owner 指示落地策略：**废除「Go 版随阶段进 master」**（D4），改为独立分支体系——阶段分支 `zt8989/go-phase<n>` 评审后合入集成分支 `zt8989/go-migration`（已建并推远端），全部阶段完成并总验收后一次性 PR 进 master；**冻结点（D5）相应改为 go-migration 并入 master 时**，此前主线继续可用但新功能尽量放缓、以 bugfix 为主（写进 §5.4 并存期策略）；阶段 5 不再是冻结点；§1.1 / §3.0 / §3.1 阶段 5 与 7 / §3.3 / §5.1 / §5.3（补集成分支与阶段分支的 CI 触发）/ §5.4（新增总验收清单）/ §6（R11 改写，新增 R14 集成分支漂移）/ §7 A2 同步；goai 基座形态（直接依赖上游、不打补丁、缺口舍弃）维持 r2 不变 |
+| 2027-01-02 | r3（d75d8f6） | owner 指示落地策略：**废除「Go 版随阶段进 master」**（D4），改为独立分支体系——阶段分支 `zt8989/go-phase<n>` 评审后合入集成分支 `zt8989/go-migration`（已建并推远端），全部阶段完成并总验收后一次性 PR 进 master；**冻结点（D5）相应改为 go-migration 并入 master 时**，此前主线继续可用但新功能尽量放缓、以 bugfix 为主（写进 §5.4 并存期策略）；阶段 5 不再是冻结点；§1.1 / §3.0 / §3.1 阶段 5 与 7 / §3.3 / §5.1 / §5.3（补集成分支与阶段分支的 CI 触发）/ §5.4（新增总验收清单）/ §6（R11 改写，新增 R14 集成分支漂移）/ §7 A2 同步；goai 基座形态（直接依赖上游、不打补丁、缺口舍弃）维持 r2 不变 |
+| 2027-01-02 | r4（本次） | owner 最终策略：**MoonBit 主线立即完全冻结**（D5，连 bugfix 也不再有；在途 oppi P1–P4 修复收尾后仍合入，定位为 Go 移植的行为规范参照），「以 bugfix 为主」作废；**终局 PR 重定义**（D4 / D9）= 加入 `go/` 全部代码 + 删除 MoonBit 代码（`moon.mod` / `moon.work` / 各 `moon.pkg` / `core/` / `cmd/`）+ 保留 `web/chat-demo`、`testdata/golden`、`scripts` 的 `.mjs` 工具、`docs` 更新、`.github/workflows` 改造为纯 Go；**新增 §5.5「MoonBit 删除清单」**（逐项删除 / 先迁移再删除 / 保留 / docs 更新 / CI 改造，删除后验证面含 Go 全量测试与 chat-demo 手动冒烟，不可恢复点 = 合并前的 `pre-go-migration` tag）；§5.4 改写为「立即冻结 + 终局 PR 删除」并补冻结的即时处置（PR #79 关闭、规范偏差规则），总验收清单增⑪⑫；阶段 5 验收并入「删除预演」；§0.1 / §0.2 ③ / §1.1 / §1.4 / X8 / 阶段 0 项 5 / 阶段 7 / §3.2 录制纪律 / §5.1 / §5.2 / §5.3 同步；§6 R11 改写、新增 R15 删除误伤、R14 理顺到 R13 之后；§7 增 L4；附录 D 补删除范围盘点 |
