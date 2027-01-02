@@ -1,3 +1,4 @@
-// Package trace will port core/trace (trajectory tree, tip rule, stderr
-// rendering per plan §1.2); it lands with the phase-2 kernel translation.
+// Package trace ports core/trace: the trajectory tree, tip rule (only closed
+// conversation-family nodes advance it; errors never do) and the stderr tree
+// rendering. JSONL persistence lands with phase 4.
 package trace

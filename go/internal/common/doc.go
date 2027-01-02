@@ -1,3 +1,4 @@
-// Package common will port core/common (kernel shared primitives); it lands
-// with the phase-2 kernel translation (docs/plans/go-full-migration.md §3.1).
+// Package common ports core/common: the kernel's shared scalar enums (phase,
+// queues, error kinds, stop reasons/causes) and pure policy functions
+// (retryability, error classification, cause text). No package dependencies.
 package common
