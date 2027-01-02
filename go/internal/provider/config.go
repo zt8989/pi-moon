@@ -168,20 +168,6 @@ func fieldObject(obj map[string]any, key string) (map[string]any, bool) {
 	return v, ok
 }
 
-func fieldStringArray(obj map[string]any, key string) ([]string, bool) {
-	arr, ok := obj[key].([]any)
-	if !ok {
-		return nil, false
-	}
-	out := make([]string, 0, len(arr))
-	for _, item := range arr {
-		if s, ok := item.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out, true
-}
-
 // ─── compat inference (same direction as pi-ai's detectCompat, only the
 // knobs this kernel consumes) ───
 

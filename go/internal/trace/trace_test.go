@@ -171,7 +171,7 @@ func TestFormatDuration(t *testing.T) {
 
 func TestMetaGet(t *testing.T) {
 	tree := NewTree("s")
-	tree, node := Append(tree, "", KindUser, StatusOk, "x", 1,
+	_, node := Append(tree, "", KindUser, StatusOk, "x", 1,
 		WithMeta([]MetaPair{{Key: "queued", Value: "steer"}}))
 	if v, ok := MetaGet(node, "queued"); !ok || v != "steer" {
 		t.Fatalf("meta = %v", node.Meta)

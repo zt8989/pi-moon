@@ -203,7 +203,7 @@ func (e *eventCollector) hooks() ProviderHooks {
 
 func readAllBody(t *testing.T, r *http.Request) []byte {
 	t.Helper()
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	buf := &bytes.Buffer{}
 	_, _ = buf.ReadFrom(r.Body)
 	return buf.Bytes()

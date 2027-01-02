@@ -296,8 +296,6 @@ type guard struct {
 	progressDdl time.Time
 }
 
-func (g *guard) initialProgressDeadline() time.Time { return g.startedAt.Add(g.idle) }
-
 // totalFired reports whether the total cap expired (total takes precedence
 // when both deadlines are past — it is the harder constraint).
 func (g *guard) totalFired() bool {
