@@ -1,0 +1,5 @@
+# Go 源与模块文件按 LF 检出：gofmt 把 CRLF 视为未格式化，而 GitHub windows runner 的
+# 系统 gitconfig 设 core.autocrlf=true（本机亦然），不钉属性则 gofmt -l 全量误报。
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
