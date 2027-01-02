@@ -31,6 +31,7 @@
 | [docs/remote-tools.md](../remote-tools.md) | 远程工具 TCP 协议与 --managed（阶段 6） | 209a6c4 |
 | [docs/platform.md](../platform.md) | 平台差异（终端 / 代码页 / 进程树 / 路径语义） | 30dea8f |
 | [docs/plans/oppi-p1-p4-notes.md](oppi-p1-p4-notes.md) | P1–P4 的对账数字、验收口径与 Windows 运行记录格式 | 2963739 |
+| [web/chat-demo/PI_MOON_PATCHES.md](../../web/chat-demo/PI_MOON_PATCHES.md)「未改动的部分（服务端约定）」 | Web 后端契约：路由表、SSE 帧序列、`x-pi-moon-*` 请求头、CSP（§1.3 C5 的规范来源，阶段 5 消费） | e2f194f |
 
 `docs/agents/*`（issue-tracker、triage-labels、domain）是流程文档，不是行为
 规范，不入对照面。
@@ -42,4 +43,4 @@
 
 | 阶段 | 覆盖条目 | golden 用例 | 偏差 |
 | --- | --- | --- | --- |
-| （尚未开始） | | | |
+| 0（2027-01-02） | 索引建立：12 份规范文档冻结提交号（2963739 基线）；语料实录 provider.md 的 anthropic-messages 线格式与错误信封路径、context.md 的 prompt 组装（最小净化配置 + 内置 session 技能物化 + unattended 尾注）、tools.md 的工具 schema 与执行、loop.md 的两轮工具循环与 usage 台账 | `provider/anthropic-basic`（隔离环境录制，字节账本 + 三面交叉锚由 Go 冒烟测试守护） | 录制产物暂不含 events.jsonl（对照物定义留待阶段 1 详规）；CI web 产物步骤留待阶段 5；均为已登记的既定偏差，无新增行为偏差 |
